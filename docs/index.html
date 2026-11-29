@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.0.25</span>
+      <span class="version-pill">v1.0.27</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.25 • C++20 LIBXCB • LIBDBUS-1 • WEBGL2 LIVE ENGINE</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.27 • C++20 LIBXCB • LUNA SHELL • WEBGL2 LIVE ENGINE</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,8 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.0.27</strong></td><td>Integrated <strong>Luna</strong> (native C++20 shell with XCB IPC, truecolor prompt, syntax highlighting, autosuggestions, and <code>z</code> frecency jumper) as the standard <code>lunar-terminal</code> environment, with automatic skin theme sync (<code>shell_theme</code>), OSC 0/7 tab CWD inheritance, and <code>-i</code>/<code>-l</code> login flag support.</td></tr>
+          <tr><td><strong>v1.0.26</strong></td><td>Removed unselected grey backing plates behind desktop icons, fixed <code>picom</code> v10 <code>win_bind_mask</code> crashes (<code>detect-rounded-corners = false</code>), added automatic <code>picom</code> watchdog respawn in <code>lunar-wm</code>, and wired automatic in-place session hot-reload into package upgrades.</td></tr>
           <tr><td><strong>v1.0.25</strong></td><td>Upgraded all 32 existing live wallpapers and added 8 new scenes (<strong>40 total</strong>): GPU-accelerated WebGL GLSL shaders (<em>Gargantua Event Horizon</em>, <em>Plasma Chromatic Vortex</em>, <em>Lunar Eclipse</em>, <em>Aurora Borealis</em>, <em>Ocean Caustics</em>), HiDPI <code>devicePixelRatio</code> scaling, additive bloom Canvas2D layers, and WebKit2 hardware acceleration.</td></tr>
           <tr><td><strong>v1.0.24</strong></td><td>Fixed <code>picom</code> <code>win_bind_mask</code> crash during desktop rubberband drag on 32-bit ARGB overlays, fixed <code>lunar-desktop-overlay</code> Z-order stacking above all multi-monitor live wallpaper windows, and added <code>fcntl.flock</code> daemon locking + orphan cleanup in <code>lunar-live-wallpaper</code>.</td></tr>
           <tr><td><strong>v1.0.23</strong></td><td>4 EWMH virtual workspaces (sticky <code>0xFFFFFFFF</code>, per-workspace focus memory, <code>Super+1..4</code>), numbered <code>lunar-panel</code> workspace pills (occupied/urgent dots + wheel scroll), visual glass <code>Alt+Tab</code> switcher, and MCP workspace tools.</td></tr>
@@ -1231,7 +1233,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.0.25 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.0.27 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
