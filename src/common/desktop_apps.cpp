@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -11,6 +15,7 @@
 #include <fstream>
 #include <png.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_set>
 
@@ -19,6 +24,8 @@ namespace fs = std::filesystem;
 namespace lunar {
 
 namespace {
+
+void png_quiet_warning_cb(png_structp, png_const_charp) {}
 
 std::string trim(const std::string& s) {
     size_t a = 0;
@@ -118,6 +125,311 @@ bool executable_exists(const std::string& bin) {
     return false;
 }
 
+std::string resolve_executable_path(const std::string& bin) {
+    if (bin.empty()) return {};
+    std::error_code ec;
+    if (bin.find('/') != std::string::npos) {
+        if (access(bin.c_str(), X_OK) == 0) {
+            fs::path canon = fs::weakly_canonical(bin, ec);
+            return (!ec && !canon.empty()) ? canon.string() : bin;
+        }
+        return {};
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env || !*path_env) return {};
+    std::string path_str(path_env);
+    size_t start = 0;
+    while (start <= path_str.size()) {
+        size_t end = path_str.find(':', start);
+        if (end == std::string::npos) end = path_str.size();
+        const std::string dir = path_str.substr(start, end - start);
+        const std::string full = (dir.empty() ? "." : dir) + "/" + bin;
+        if (access(full.c_str(), X_OK) == 0) {
+            fs::path canon = fs::weakly_canonical(full, ec);
+            return (!ec && !canon.empty()) ? canon.string() : full;
+        }
+        if (end == path_str.size()) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+std::string icon_cache_dir_path() {
+    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
+    if (xdg_cache && *xdg_cache) {
+        return std::string(xdg_cache) + "/lunar-de/icons";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return std::string(home) + "/.cache/lunar-de/icons";
+    }
+    return "/tmp/lunar-de-icons";
+}
+
+std::string icon_index_cache_path() {
+    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
+    if (xdg_cache && *xdg_cache) {
+        return std::string(xdg_cache) + "/lunar-de/icon-index-v1.tsv";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return std::string(home) + "/.cache/lunar-de/icon-index-v1.tsv";
+    }
+    return "/tmp/lunar-de-icon-index-v1.tsv";
+}
+
+std::string compute_icon_roots_sig(const char* home) {
+    std::vector<std::string> dirs;
+    if (home && *home) {
+        dirs.push_back(std::string(home) + "/.local/share/icons");
+        dirs.push_back(std::string(home) + "/.local/share/flatpak/exports/share/icons");
+    }
+    dirs.emplace_back("/var/lib/flatpak/exports/share/icons/hicolor");
+    dirs.emplace_back("/usr/share/icons");
+    dirs.emplace_back("/usr/share/icons/hicolor");
+    dirs.emplace_back("/usr/share/pixmaps");
+
+    std::string sig;
+    std::error_code ec;
+    for (const auto& d : dirs) {
+        struct stat st{};
+        if (stat(d.c_str(), &st) == 0) {
+            size_t cnt = 0;
+            for (const auto& e : fs::directory_iterator(d, ec)) {
+                (void)e;
+                ++cnt;
+                if (cnt >= 512) break;
+            }
+            sig += d + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+                   std::to_string(st.st_mtim.tv_nsec) + "." + std::to_string(cnt) + ";";
+        } else {
+            sig += d + ":missing;";
+        }
+    }
+    return sig;
+}
+
+std::string resolve_lunar_terminal_bin() {
+    std::error_code ec;
+    const std::string self_exe = resolve_self_exe_path("");
+    if (!self_exe.empty()) {
+        const fs::path exe_dir = fs::path(self_exe).parent_path();
+        const std::array<fs::path, 3> cands = {{
+            exe_dir / "lunar-terminal",
+            exe_dir.parent_path() / "scripts" / "lunar-terminal",
+            fs::path("/usr/bin/lunar-terminal"),
+        }};
+        for (const auto& c : cands) {
+            if (fs::exists(c, ec) && ::access(c.c_str(), X_OK) == 0) {
+                return c.lexically_normal().string();
+            }
+        }
+    }
+    const std::string from_path = resolve_executable_path("lunar-terminal");
+    if (!from_path.empty()) return from_path;
+    return "x-terminal-emulator";
+}
+
+bool has_shell_metacharacters(const std::string& cmd) {
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        const char c = cmd[i];
+        if (std::string("|&;<>()$`*?~=\n\r").find(c) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> parse_simple_argv(const std::string& cmd) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_tok = false;
+    bool in_sq = false;
+    bool in_dq = false;
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (in_sq) {
+            if (c == '\'') {
+                in_sq = false;
+            } else {
+                cur.push_back(c);
+            }
+            in_tok = true;
+            continue;
+        }
+        if (in_dq) {
+            if (c == '"') {
+                in_dq = false;
+            } else if (c == '\\' && i + 1 < cmd.size()) {
+                cur.push_back(cmd[++i]);
+            } else {
+                cur.push_back(c);
+            }
+            in_tok = true;
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (in_tok) {
+                out.push_back(std::move(cur));
+                cur.clear();
+                in_tok = false;
+            }
+            continue;
+        }
+        if (c == '\'') {
+            in_sq = true;
+            in_tok = true;
+        } else if (c == '"') {
+            in_dq = true;
+            in_tok = true;
+        } else if (c == '\\' && i + 1 < cmd.size()) {
+            cur.push_back(cmd[++i]);
+            in_tok = true;
+        } else {
+            cur.push_back(c);
+            in_tok = true;
+        }
+    }
+    if (in_sq || in_dq) return {};
+    if (in_tok) out.push_back(std::move(cur));
+    return out;
+}
+
+void close_inherited_fds_fast() {
+#ifdef SYS_close_range
+    if (::syscall(SYS_close_range, 3, ~0U, 0) == 0) {
+        return;
+    }
+#endif
+    for (int fd = 3; fd < 256; ++fd) {
+        ::close(fd);
+    }
+}
+
+std::string fnv1a_64_hex(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[17]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+std::string strip_icon_ext(std::string s) {
+    const std::string low = to_lower(s);
+    for (const char* ext : {".png", ".svg", ".xpm", ".ico"}) {
+        const size_t elen = std::char_traits<char>::length(ext);
+        if (low.size() > elen && low.compare(low.size() - elen, elen, ext) == 0) {
+            s.resize(s.size() - elen);
+            break;
+        }
+    }
+    return s;
+}
+
+bool is_generic_icon_stem(const std::string& raw_stem) {
+    const std::string low = to_lower(raw_stem);
+    static constexpr std::array<const char*, 9> kGeneric = {
+        "code", "icon", "app", "logo", "default", "application", "favicon", "main", "product"
+    };
+    for (const char* g : kGeneric) {
+        if (low == g) return true;
+    }
+    return false;
+}
+
+bool needs_icon_raster_cache(const std::string& src) {
+    if (src.empty()) return false;
+    if (src.rfind("asar://", 0) == 0) return true;
+    const std::string ext = to_lower(fs::path(src).extension().string());
+    return ext == ".svg" || ext == ".xpm" || ext == ".ico" ||
+           ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
+}
+
+std::string make_icon_cache_path(const std::string& cache_dir, const std::string& app_id,
+                                 const std::string& src) {
+    std::string stem = (src.rfind("asar://", 0) == 0)
+                           ? fs::path(app_id).stem().string()
+                           : fs::path(src).stem().string();
+    std::string clean;
+    clean.reserve(stem.size());
+    for (unsigned char c : stem) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.') {
+            clean.push_back(static_cast<char>(c));
+        } else {
+            clean.push_back('_');
+        }
+    }
+    if (clean.empty()) clean = "icon";
+    return cache_dir + "/" + clean + "_" + fnv1a_64_hex(src) + "_128.png";
+}
+
+int score_icon_file(const fs::path& p, int theme_priority) {
+    const std::string low_path = to_lower(p.string());
+    const std::string low_stem = to_lower(p.stem().string());
+    const std::string ext = to_lower(p.extension().string());
+
+    int score = theme_priority * 10;
+    if (low_path.find("/apps/") != std::string::npos) {
+        score += 400;
+    } else if (low_path.find("/pixmaps/") != std::string::npos) {
+        score += 300;
+    } else if (low_path.find("/categories/") != std::string::npos ||
+               low_path.find("/places/") != std::string::npos ||
+               low_path.find("/devices/") != std::string::npos) {
+        score += 200;
+    } else if (low_path.find("/mimetypes/") != std::string::npos) {
+        score += 120;
+    } else if (low_path.find("/status/") != std::string::npos ||
+               low_path.find("/emblems/") != std::string::npos) {
+        score += 60;
+    } else if (low_path.find("/actions/") != std::string::npos) {
+        score += 20;
+    }
+
+    if ((low_stem.size() >= 9 && low_stem.compare(low_stem.size() - 9, 9, "-symbolic") == 0) ||
+        low_stem.find("-symbolic.") != std::string::npos ||
+        low_path.find("/symbolic/") != std::string::npos) {
+        score -= 500;
+    }
+
+    if (ext == ".png") {
+        if (low_path.find("/128x128") != std::string::npos ||
+            low_path.find("/256x256") != std::string::npos) {
+            score += 180;
+        } else if (low_path.find("/512x512") != std::string::npos ||
+                   low_path.find("/1024x1024") != std::string::npos ||
+                   low_path.find("/64x64") != std::string::npos) {
+            score += 165;
+        } else if (low_path.find("/96x96") != std::string::npos ||
+                   low_path.find("/72x72") != std::string::npos ||
+                   low_path.find("/192x192") != std::string::npos) {
+            score += 155;
+        } else if (low_path.find("/48x48") != std::string::npos) {
+            score += 140;
+        } else if (low_path.find("/36x36") != std::string::npos) {
+            score += 100;
+        } else if (low_path.find("/32x32") != std::string::npos) {
+            score += 80;
+        } else if (low_path.find("/24x24") != std::string::npos ||
+                   low_path.find("/22x22") != std::string::npos ||
+                   low_path.find("/16x16") != std::string::npos) {
+            score += 20;
+        } else {
+            score += 130;
+        }
+    } else if (ext == ".svg") {
+        score += 160;
+    } else if (ext == ".xpm") {
+        score += 10;
+    } else if (ext == ".ico") {
+        score += 5;
+    }
+    return score;
+}
+
 std::string next_exec_token(const std::string& cmd, size_t& pos) {
     while (pos < cmd.size() && std::isspace(static_cast<unsigned char>(cmd[pos]))) ++pos;
     if (pos >= cmd.size()) return {};
@@ -196,6 +508,7 @@ bool parse_desktop_file(const fs::path& path, DesktopApp& out) {
         else if (key == "TryExec" && try_exec.empty()) try_exec = val;
         else if (key == "Path" && out.working_dir.empty()) out.working_dir = val;
         else if (key == "Icon" && out.icon_name.empty()) out.icon_name = val;
+        else if (key == "StartupWMClass" && out.wm_class.empty()) out.wm_class = val;
         else if (key == "Categories" && raw_cats.empty()) raw_cats = val;
         else if (key == "NoDisplay") no_display = (to_lower(val) == "true");
         else if (key == "Hidden") hidden = (to_lower(val) == "true");
@@ -225,7 +538,7 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return out;
 
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_quiet_warning_cb);
     if (!png) {
         std::fclose(fp);
         return out;
@@ -237,6 +550,8 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
         return out;
     }
 
+    std::vector<uint8_t> rgba;
+    std::vector<png_bytep> row_ptrs;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
         std::fclose(fp);
@@ -264,14 +579,14 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
     }
 
     png_read_update_info(png, info);
-    if (src_w == 0 || src_h == 0 || src_w > 2048 || src_h > 2048) {
+    if (src_w == 0 || src_h == 0 || src_w > 4096 || src_h > 4096) {
         png_destroy_read_struct(&png, &info, nullptr);
         std::fclose(fp);
         return out;
     }
 
-    std::vector<uint8_t> rgba(static_cast<size_t>(src_w) * src_h * 4);
-    std::vector<png_bytep> row_ptrs(src_h);
+    rgba.resize(static_cast<size_t>(src_w) * src_h * 4);
+    row_ptrs.resize(src_h);
     for (png_uint_32 y = 0; y < src_h; ++y) {
         row_ptrs[y] = rgba.data() + static_cast<size_t>(y) * src_w * 4;
     }
@@ -282,6 +597,110 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
     out.width = static_cast<uint16_t>(target_size);
     out.height = static_cast<uint16_t>(target_size);
     out.pixels.resize(static_cast<size_t>(target_size) * target_size);
+
+    if (src_w == static_cast<png_uint_32>(target_size) &&
+        src_h == static_cast<png_uint_32>(target_size)) {
+        const size_t n = static_cast<size_t>(target_size) * target_size;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t si = i * 4;
+            out.pixels[i] = (static_cast<uint32_t>(rgba[si + 3]) << 24) |
+                            (static_cast<uint32_t>(rgba[si]) << 16) |
+                            (static_cast<uint32_t>(rgba[si + 1]) << 8) |
+                            static_cast<uint32_t>(rgba[si + 2]);
+        }
+        return out;
+    }
+
+    if (src_w > static_cast<png_uint_32>(target_size) ||
+        src_h > static_cast<png_uint_32>(target_size)) {
+        // Premultiplied separable exact box-filter area downsampling (prevents dark halos & shimmering)
+        const double sx_ratio = static_cast<double>(src_w) / static_cast<double>(target_size);
+        const double sy_ratio = static_cast<double>(src_h) / static_cast<double>(target_size);
+
+        std::vector<int> h_i0(target_size), h_i1(target_size);
+        std::vector<double> h_lw(target_size), h_rw(target_size), h_inv(target_size);
+        for (int x = 0; x < target_size; ++x) {
+            const double s0 = std::clamp(x * sx_ratio, 0.0, static_cast<double>(src_w) - 1e-6);
+            const double s1 = std::clamp((x + 1) * sx_ratio, s0 + 1e-6, static_cast<double>(src_w));
+            const int i0 = std::clamp(static_cast<int>(std::floor(s0)), 0, static_cast<int>(src_w) - 1);
+            const int i1 = std::clamp(static_cast<int>(std::ceil(s1)) - 1, i0, static_cast<int>(src_w) - 1);
+            h_i0[x] = i0;
+            h_i1[x] = i1;
+            h_lw[x] = (i0 == i1) ? (s1 - s0) : (static_cast<double>(i0 + 1) - s0);
+            h_rw[x] = s1 - static_cast<double>(i1);
+            h_inv[x] = 1.0 / (s1 - s0);
+        }
+
+        std::vector<float> horiz(static_cast<size_t>(src_h) * target_size * 4);
+        for (png_uint_32 sy = 0; sy < src_h; ++sy) {
+            const uint8_t* src_row = rgba.data() + static_cast<size_t>(sy) * src_w * 4;
+            float* dst_row = horiz.data() + static_cast<size_t>(sy) * target_size * 4;
+            for (int x = 0; x < target_size; ++x) {
+                const int i0 = h_i0[x];
+                const int i1 = h_i1[x];
+                auto add_px = [&](int sx, double w, double& ar, double& ag, double& ab, double& aa) {
+                    const size_t idx = static_cast<size_t>(sx) * 4;
+                    const double a = src_row[idx + 3];
+                    const double pa = (a / 255.0) * w;
+                    ar += src_row[idx] * pa;
+                    ag += src_row[idx + 1] * pa;
+                    ab += src_row[idx + 2] * pa;
+                    aa += a * w;
+                };
+                double ar = 0.0, ag = 0.0, ab = 0.0, aa = 0.0;
+                add_px(i0, h_lw[x], ar, ag, ab, aa);
+                for (int sx = i0 + 1; sx < i1; ++sx) {
+                    add_px(sx, 1.0, ar, ag, ab, aa);
+                }
+                if (i1 > i0) {
+                    add_px(i1, h_rw[x], ar, ag, ab, aa);
+                }
+                const double inv = h_inv[x];
+                const size_t o = static_cast<size_t>(x) * 4;
+                dst_row[o] = static_cast<float>(ar * inv);
+                dst_row[o + 1] = static_cast<float>(ag * inv);
+                dst_row[o + 2] = static_cast<float>(ab * inv);
+                dst_row[o + 3] = static_cast<float>(aa * inv);
+            }
+        }
+
+        std::vector<float> acc(static_cast<size_t>(target_size) * 4);
+        for (int y = 0; y < target_size; ++y) {
+            const double t0 = std::clamp(y * sy_ratio, 0.0, static_cast<double>(src_h) - 1e-6);
+            const double t1 = std::clamp((y + 1) * sy_ratio, t0 + 1e-6, static_cast<double>(src_h));
+            const int j0 = std::clamp(static_cast<int>(std::floor(t0)), 0, static_cast<int>(src_h) - 1);
+            const int j1 = std::clamp(static_cast<int>(std::ceil(t1)) - 1, j0, static_cast<int>(src_h) - 1);
+            const float inv = static_cast<float>(1.0 / (t1 - t0));
+
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (int sy = j0; sy <= j1; ++sy) {
+                float w = 1.0f;
+                if (j0 == j1) w = static_cast<float>(t1 - t0);
+                else if (sy == j0) w = static_cast<float>(static_cast<double>(j0 + 1) - t0);
+                else if (sy == j1) w = static_cast<float>(t1 - static_cast<double>(j1));
+                const float* hrow = horiz.data() + static_cast<size_t>(sy) * target_size * 4;
+                for (int x = 0; x < target_size * 4; ++x) {
+                    acc[x] += hrow[x] * w;
+                }
+            }
+
+            uint32_t* out_row = out.pixels.data() + static_cast<size_t>(y) * target_size;
+            for (int x = 0; x < target_size; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4;
+                const float out_a_f = std::clamp(acc[o + 3] * inv, 0.0f, 255.0f);
+                const uint32_t a = static_cast<uint32_t>(out_a_f + 0.5f);
+                uint32_t r = 0, g = 0, b = 0;
+                if (out_a_f > 0.5f) {
+                    const float af = out_a_f / 255.0f;
+                    r = static_cast<uint32_t>(std::clamp(static_cast<int>(acc[o] * inv / af + 0.5f), 0, 255));
+                    g = static_cast<uint32_t>(std::clamp(static_cast<int>(acc[o + 1] * inv / af + 0.5f), 0, 255));
+                    b = static_cast<uint32_t>(std::clamp(static_cast<int>(acc[o + 2] * inv / af + 0.5f), 0, 255));
+                }
+                out_row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        return out;
+    }
 
     for (int y = 0; y < target_size; ++y) {
         const double sy = ((y + 0.5) * src_h) / target_size - 0.5;
@@ -305,10 +724,19 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
             const double w01 = (1.0 - fx) * fy;
             const double w11 = fx * fy;
 
-            const uint32_t r = static_cast<uint32_t>(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
-            const uint32_t g = static_cast<uint32_t>(rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11);
-            const uint32_t b = static_cast<uint32_t>(rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11);
-            const uint32_t a = static_cast<uint32_t>(rgba[i00 + 3] * w00 + rgba[i10 + 3] * w10 + rgba[i01 + 3] * w01 + rgba[i11 + 3] * w11);
+            const double a_f = rgba[i00 + 3] * w00 + rgba[i10 + 3] * w10 + rgba[i01 + 3] * w01 + rgba[i11 + 3] * w11;
+            const uint32_t a = static_cast<uint32_t>(std::clamp(static_cast<int>(a_f + 0.5), 0, 255));
+            uint32_t r = 0, g = 0, b = 0;
+            if (a_f > 0.5) {
+                const double pa00 = (rgba[i00 + 3] / 255.0) * w00;
+                const double pa10 = (rgba[i10 + 3] / 255.0) * w10;
+                const double pa01 = (rgba[i01 + 3] / 255.0) * w01;
+                const double pa11 = (rgba[i11 + 3] / 255.0) * w11;
+                const double af = a_f / 255.0;
+                r = static_cast<uint32_t>(std::clamp(static_cast<int>((rgba[i00] * pa00 + rgba[i10] * pa10 + rgba[i01] * pa01 + rgba[i11] * pa11) / af + 0.5), 0, 255));
+                g = static_cast<uint32_t>(std::clamp(static_cast<int>((rgba[i00 + 1] * pa00 + rgba[i10 + 1] * pa10 + rgba[i01 + 1] * pa01 + rgba[i11 + 1] * pa11) / af + 0.5), 0, 255));
+                b = static_cast<uint32_t>(std::clamp(static_cast<int>((rgba[i00 + 2] * pa00 + rgba[i10 + 2] * pa10 + rgba[i01 + 2] * pa01 + rgba[i11 + 2] * pa11) / af + 0.5), 0, 255));
+            }
 
             out.pixels[static_cast<size_t>(y) * target_size + x] =
                 (a << 24) | (r << 16) | (g << 8) | b;
@@ -322,6 +750,8 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
 void AppRegistry::load() {
     apps_.clear();
     icon_paths_.clear();
+    icon_paths_lower_.clear();
+    resolved_app_icons_.clear();
     icon_cache_.clear();
 
     const char* home = std::getenv("HOME");
@@ -376,81 +806,115 @@ void AppRegistry::load() {
         return to_lower(a.name) < to_lower(b.name);
     });
 
-    // Index PNG/SVG/XPM icon files in priority order (PNG preferred over SVG/XPM)
-    if (home && *home) {
-        index_icon_directory(std::string(home) + "/.local/share/icons");
-        index_icon_directory(std::string(home) + "/.local/share/flatpak/exports/share/icons");
-    }
-    const std::array<const char*, 21> icon_dirs = {
-        "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps",
-        "/var/lib/flatpak/exports/share/icons/hicolor/64x64/apps",
-        "/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps",
-        "/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps",
-        "/usr/share/icons/Zorin/128x128/apps",
-        "/usr/share/icons/Zorin/64x64/apps",
-        "/usr/share/icons/Zorin/48x48",
-        "/usr/share/icons/Zorin/512x512/apps",
-        "/usr/share/icons/Zorin/scalable",
-        "/usr/share/icons/ZorinBlue-Light/48x48",
-        "/usr/share/icons/ZorinBlue-Dark/48x48",
-        "/usr/share/icons/hicolor/128x128/apps",
-        "/usr/share/icons/hicolor/64x64/apps",
-        "/usr/share/icons/hicolor/48x48/apps",
-        "/usr/share/icons/hicolor/256x256/apps",
-        "/usr/share/icons/hicolor/512x512/apps",
-        "/usr/share/icons/hicolor/scalable/apps",
-        "/usr/share/icons/Adwaita/48x48",
-        "/usr/share/icons/Adwaita/scalable",
-        "/usr/share/icons/gnome/48x48",
-        "/usr/share/pixmaps",
-    };
-    for (const char* dir : icon_dirs) {
-        index_icon_directory(dir);
+    // Load cached icon index if roots are unchanged; otherwise scan & write cache
+    const std::string idx_cache_file = icon_index_cache_path();
+    const std::string roots_sig = compute_icon_roots_sig(home);
+    bool loaded_icon_cache = false;
+    {
+        std::ifstream cin(idx_cache_file);
+        std::string hdr;
+        if (cin.is_open() && std::getline(cin, hdr) && hdr == ("LIV1\t" + roots_sig)) {
+            std::string line;
+            while (std::getline(cin, line)) {
+                const size_t t1 = line.find('\t');
+                if (t1 == std::string::npos) continue;
+                const size_t t2 = line.find('\t', t1 + 1);
+                if (t2 == std::string::npos) continue;
+                const std::string stem = line.substr(0, t1);
+                const int score = std::atoi(line.substr(t1 + 1, t2 - t1 - 1).c_str());
+                const std::string path_str = line.substr(t2 + 1);
+                if (stem.empty() || path_str.empty()) continue;
+                auto it_exact = icon_paths_.find(stem);
+                if (it_exact == icon_paths_.end() || score > it_exact->second.score) {
+                    icon_paths_[stem] = IndexedIcon{path_str, score};
+                }
+                const std::string low_stem = to_lower(stem);
+                auto it_low = icon_paths_lower_.find(low_stem);
+                if (it_low == icon_paths_lower_.end() || score > it_low->second.score) {
+                    icon_paths_lower_[low_stem] = IndexedIcon{path_str, score};
+                }
+            }
+            loaded_icon_cache = !icon_paths_.empty();
+        }
     }
 
-    // Batch-rasterize any uncached SVG/XPM icons in one fast pass
-    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
-    std::string cache_dir = (xdg_cache && *xdg_cache)
-        ? (std::string(xdg_cache) + "/lunar-de/icons")
-        : ((home && *home) ? (std::string(home) + "/.cache/lunar-de/icons") : "/tmp/lunar-de-icons");
+    if (!loaded_icon_cache) {
+        // Scan complete icon theme roots in priority order with quality scoring
+        if (home && *home) {
+            index_icon_directory(std::string(home) + "/.local/share/icons", 500);
+            index_icon_directory(std::string(home) + "/.local/share/flatpak/exports/share/icons", 500);
+        }
+        struct IconRoot {
+            const char* path;
+            int priority;
+        };
+        static constexpr std::array<IconRoot, 9> kIconRoots = {{
+            {"/var/lib/flatpak/exports/share/icons/hicolor", 450},
+            {"/usr/share/icons/Zorin", 400},
+            {"/usr/share/icons/ZorinBlue-Light", 380},
+            {"/usr/share/icons/ZorinBlue-Dark", 380},
+            {"/usr/share/icons/hicolor", 350},
+            {"/usr/share/icons/Adwaita", 300},
+            {"/usr/share/icons/gnome", 300},
+            {"/usr/share/pixmaps", 250},
+            {"/snap", 0}, // Unused placeholder filtered below
+        }};
+        for (size_t i = 0; i + 1 < kIconRoots.size(); ++i) {
+            index_icon_directory(kIconRoots[i].path, kIconRoots[i].priority);
+        }
 
+        std::error_code ec;
+        fs::create_directories(fs::path(idx_cache_file).parent_path(), ec);
+        const std::string tmp_idx = idx_cache_file + ".tmp." + std::to_string(getpid());
+        std::ofstream cout_idx(tmp_idx, std::ios::trunc);
+        if (cout_idx.is_open()) {
+            cout_idx << "LIV1\t" << roots_sig << '\n';
+            for (const auto& [stem, entry] : icon_paths_) {
+                if (stem.find('\t') != std::string::npos || stem.find('\n') != std::string::npos ||
+                    entry.path.find('\t') != std::string::npos || entry.path.find('\n') != std::string::npos) {
+                    continue;
+                }
+                cout_idx << stem << '\t' << entry.score << '\t' << entry.path << '\n';
+            }
+            cout_idx.close();
+            fs::rename(tmp_idx, idx_cache_file, ec);
+        }
+    }
+
+    const std::string cache_dir = icon_cache_dir_path();
     std::string batch;
+    std::unordered_set<std::string> queued_dsts;
+
     for (const auto& app : apps_) {
-        if (app.icon_name.empty()) continue;
-        std::string src;
-        if (app.icon_name.front() == '/') {
-            std::error_code ec;
-            if (fs::exists(app.icon_name, ec)) {
-                src = app.icon_name;
-            } else {
-                auto it = icon_paths_.find(fs::path(app.icon_name).stem().string());
-                if (it != icon_paths_.end()) src = it->second;
-            }
-        } else {
-            auto it = icon_paths_.find(app.icon_name);
-            if (it != icon_paths_.end()) src = it->second;
-        }
+        const std::string src = resolve_app_icon_source(app);
         if (src.empty()) continue;
-        const std::string ext = to_lower(fs::path(src).extension().string());
-        if (ext == ".svg" || ext == ".xpm") {
-            const std::string stem = fs::path(src).stem().string();
-            const std::string dst = cache_dir + "/" + stem + "_48.png";
+        resolved_app_icons_[app.id] = src;
+
+        if (needs_icon_raster_cache(src)) {
+            const std::string dst = make_icon_cache_path(cache_dir, app.id, src);
             std::error_code ec;
-            if (!fs::exists(dst, ec)) {
-                batch += src + "\t" + dst + "\t48\n";
+            if (!fs::exists(dst, ec) && queued_dsts.insert(dst).second) {
+                batch += src + "\t" + dst + "\t128\n";
             }
         }
     }
+
     if (!batch.empty()) {
         std::error_code ec;
         fs::create_directories(cache_dir, ec);
         std::string helper_script;
         const std::string self_exe = resolve_self_exe_path("");
         if (!self_exe.empty()) {
-            const fs::path exe_cand =
-                fs::path(self_exe).parent_path().parent_path() / "share" / "lunar-de" / "scripts" / "render_icons.py";
-            if (fs::exists(exe_cand, ec)) {
-                helper_script = exe_cand.lexically_normal().string();
+            const fs::path base_dir = fs::path(self_exe).parent_path().parent_path();
+            const std::array<fs::path, 2> exe_cands = {{
+                base_dir / "share" / "lunar-de" / "scripts" / "render_icons.py",
+                base_dir / "scripts" / "render_icons.py",
+            }};
+            for (const fs::path& cand : exe_cands) {
+                if (fs::exists(cand, ec)) {
+                    helper_script = cand.lexically_normal().string();
+                    break;
+                }
             }
         }
         if (helper_script.empty()) {
@@ -467,90 +931,228 @@ void AppRegistry::load() {
             }
         }
         if (!helper_script.empty()) {
-            const std::string helper = "python3 '" + helper_script + "' 2>/dev/null";
-            FILE* pipe = popen(helper.c_str(), "w");
-            if (pipe) {
-                std::fwrite(batch.data(), 1, batch.size(), pipe);
-                pclose(pipe);
+            const std::string batch_file = "/tmp/lunar-icon-batch-" + std::to_string(getpid()) + ".tsv";
+            std::ofstream bout(batch_file, std::ios::trunc);
+            if (bout.is_open()) {
+                bout.write(batch.data(), static_cast<std::streamsize>(batch.size()));
+                bout.close();
+                const pid_t rpid = fork();
+                if (rpid == 0) {
+                    std::signal(SIGPIPE, SIG_DFL);
+                    setsid();
+                    const int in_fd = open(batch_file.c_str(), O_RDONLY);
+                    if (in_fd >= 0) {
+                        dup2(in_fd, STDIN_FILENO);
+                        if (in_fd > STDIN_FILENO) close(in_fd);
+                    }
+                    const int null_fd = open("/dev/null", O_WRONLY);
+                    if (null_fd >= 0) {
+                        dup2(null_fd, STDOUT_FILENO);
+                        dup2(null_fd, STDERR_FILENO);
+                        if (null_fd > STDERR_FILENO) close(null_fd);
+                    }
+                    close_inherited_fds_fast();
+                    auto sh_quote = [](const std::string& s) {
+                        std::string q = "'";
+                        for (char c : s) {
+                            if (c == '\'') q += "'\\''";
+                            else q.push_back(c);
+                        }
+                        q.push_back('\'');
+                        return q;
+                    };
+                    const std::string lock_file = "/tmp/lunar-icon-raster-" + std::to_string(getuid()) + ".lock";
+                    const std::string sh_cmd =
+                        "flock " + sh_quote(lock_file) + " python3 " + sh_quote(helper_script) +
+                        "; rm -f " + sh_quote(batch_file);
+                    const char* argv[] = {"/bin/sh", "-c", sh_cmd.c_str(), nullptr};
+                    execvp(argv[0], const_cast<char* const*>(argv));
+                    _exit(127);
+                }
             }
         }
     }
 }
 
-void AppRegistry::index_icon_directory(const std::string& dir) {
+void AppRegistry::index_icon_directory(const std::string& dir, int theme_priority) {
     std::error_code ec;
     if (!fs::exists(dir, ec)) return;
-    for (const auto& entry : fs::recursive_directory_iterator(
-             dir, fs::directory_options::skip_permission_denied, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const std::string ext = to_lower(entry.path().extension().string());
-        if (ext != ".png" && ext != ".svg" && ext != ".xpm") continue;
-        const std::string stem = entry.path().stem().string();
-        auto it = icon_paths_.find(stem);
-        if (it == icon_paths_.end()) {
-            icon_paths_[stem] = entry.path().string();
-        } else if (ext == ".png" && !to_lower(it->second).ends_with(".png")) {
-            // Upgrade SVG/XPM entry to native PNG when available
-            it->second = entry.path().string();
+    const auto opts = fs::directory_options::skip_permission_denied |
+                      fs::directory_options::follow_directory_symlink;
+    for (auto it = fs::recursive_directory_iterator(dir, opts, ec);
+         !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (it.depth() >= 6) {
+            it.disable_recursion_pending();
+        }
+        if (!it->is_regular_file(ec)) continue;
+        const fs::path& p = it->path();
+        const std::string ext = to_lower(p.extension().string());
+        if (ext != ".png" && ext != ".svg" && ext != ".xpm" && ext != ".ico") continue;
+
+        const int score = score_icon_file(p, theme_priority);
+        const std::string stem = p.stem().string();
+        const std::string low_stem = to_lower(stem);
+        const std::string path_str = p.string();
+
+        auto it_exact = icon_paths_.find(stem);
+        if (it_exact == icon_paths_.end() || score > it_exact->second.score) {
+            icon_paths_[stem] = IndexedIcon{path_str, score};
+        }
+        auto it_low = icon_paths_lower_.find(low_stem);
+        if (it_low == icon_paths_lower_.end() || score > it_low->second.score) {
+            icon_paths_lower_[low_stem] = IndexedIcon{path_str, score};
         }
     }
 }
 
-std::string AppRegistry::find_png_icon(const std::string& icon_name) const {
-    if (icon_name.empty()) return {};
-    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
-    const char* home = std::getenv("HOME");
-    std::string cache_dir = (xdg_cache && *xdg_cache)
-        ? (std::string(xdg_cache) + "/lunar-de/icons")
-        : ((home && *home) ? (std::string(home) + "/.cache/lunar-de/icons") : "/tmp/lunar-de-icons");
+std::string AppRegistry::lookup_indexed_icon(const std::string& raw_name) const {
+    if (raw_name.empty()) return {};
+    const std::string clean = strip_icon_ext(raw_name);
+    auto it = icon_paths_.find(clean);
+    if (it != icon_paths_.end()) return it->second.path;
+    auto it_low = icon_paths_lower_.find(to_lower(clean));
+    if (it_low != icon_paths_lower_.end()) return it_low->second.path;
+    return {};
+}
 
-    std::string resolved;
-    if (icon_name.front() == '/') {
-        std::error_code ec;
-        if (fs::exists(icon_name, ec)) {
-            resolved = icon_name;
+std::string AppRegistry::resolve_app_icon_source(const DesktopApp& app) const {
+    std::error_code ec;
+    if (!app.icon_name.empty()) {
+        if (app.icon_name.front() == '/') {
+            if (fs::exists(app.icon_name, ec) && fs::is_regular_file(app.icon_name, ec)) {
+                return app.icon_name;
+            }
         } else {
-            auto it = icon_paths_.find(fs::path(icon_name).stem().string());
-            if (it != icon_paths_.end()) resolved = it->second;
+            const std::string hit = lookup_indexed_icon(app.icon_name);
+            if (!hit.empty()) return hit;
         }
-    } else {
-        auto it = icon_paths_.find(icon_name);
-        if (it != icon_paths_.end()) resolved = it->second;
+    }
+
+    // Smart app-identity fallback (before risking a wrong stem match)
+    if (!app.id.empty()) {
+        const std::string id_stem = fs::path(app.id).stem().string();
+        const std::string hit = lookup_indexed_icon(id_stem);
+        if (!hit.empty()) return hit;
+    }
+    if (!app.wm_class.empty()) {
+        const std::string hit = lookup_indexed_icon(app.wm_class);
+        if (!hit.empty()) return hit;
+    }
+
+    // Inspect app binary directory (Electron/custom bundles & app.asar resources)
+    const std::string first_bin = extract_first_command_token(app.exec_cmd);
+    const std::string exe_path = resolve_executable_path(first_bin);
+    if (!exe_path.empty()) {
+        const fs::path exe_p(exe_path);
+        const fs::path exe_dir = exe_p.parent_path();
+        const std::string exe_stem = exe_p.stem().string();
+        const std::array<fs::path, 6> cands = {{
+            exe_dir / "resources" / "icon.png",
+            exe_dir / "icon.png",
+            exe_dir / "icon.svg",
+            exe_dir / "resources" / "app" / "icon.png",
+            exe_dir / (exe_stem + ".png"),
+            exe_dir / "resources" / (exe_stem + ".png"),
+        }};
+        for (const fs::path& cand : cands) {
+            if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
+                return cand.string();
+            }
+        }
+        const fs::path asar_path = exe_dir / "resources" / "app.asar";
+        if (fs::exists(asar_path, ec) && fs::is_regular_file(asar_path, ec)) {
+            return "asar://" + asar_path.string();
+        }
+    }
+
+    // Non-generic broken absolute Icon= stem fallback
+    if (!app.icon_name.empty() && app.icon_name.front() == '/') {
+        const std::string stem = fs::path(app.icon_name).stem().string();
+        if (!is_generic_icon_stem(stem)) {
+            const std::string hit = lookup_indexed_icon(stem);
+            if (!hit.empty()) return hit;
+        }
+    }
+    return {};
+}
+
+std::string AppRegistry::find_png_icon(const DesktopApp& app) const {
+    std::string resolved;
+    if (!app.id.empty()) {
+        auto it = resolved_app_icons_.find(app.id);
+        if (it != resolved_app_icons_.end()) resolved = it->second;
+    }
+    if (resolved.empty()) {
+        resolved = resolve_app_icon_source(app);
     }
     if (resolved.empty()) return {};
 
-    const std::string ext = to_lower(fs::path(resolved).extension().string());
-    if (ext == ".png") return resolved;
+    if (!needs_icon_raster_cache(resolved)) {
+        return resolved;
+    }
 
-    const std::string cached = cache_dir + "/" + fs::path(resolved).stem().string() + "_48.png";
+    const std::string cache_dir = icon_cache_dir_path();
+    const std::string cached = make_icon_cache_path(cache_dir, app.id, resolved);
     std::error_code ec;
     if (fs::exists(cached, ec)) return cached;
     return {};
 }
 
-const RgbaIcon& AppRegistry::get_or_load_icon(const std::string& icon_name, int target_size) {
-    auto it = icon_cache_.find(icon_name);
+const RgbaIcon& AppRegistry::get_or_load_icon(const DesktopApp& app, int target_size) {
+    static const RgbaIcon kEmptyIcon{};
+    std::string id_key = !app.id.empty() ? app.id : app.icon_name;
+    const std::string key = id_key + "#" + std::to_string(target_size);
+    auto it = icon_cache_.find(key);
     if (it != icon_cache_.end()) return it->second;
 
-    const std::string path = find_png_icon(icon_name);
+    const std::string path = find_png_icon(app);
+    if (path.empty()) {
+        // Do not negatively cache icons that are still being rasterized asynchronously.
+        std::string resolved;
+        if (!app.id.empty()) {
+            auto rit = resolved_app_icons_.find(app.id);
+            if (rit != resolved_app_icons_.end()) resolved = rit->second;
+        }
+        if (resolved.empty()) resolved = resolve_app_icon_source(app);
+        if (!resolved.empty() && needs_icon_raster_cache(resolved)) {
+            return kEmptyIcon;
+        }
+    }
     RgbaIcon loaded = load_png_scaled(path, target_size);
-    auto [ins_it, ok] = icon_cache_.emplace(icon_name, std::move(loaded));
+    auto [ins_it, ok] = icon_cache_.emplace(key, std::move(loaded));
     (void)ok;
     return ins_it->second;
 }
 
 void AppRegistry::draw_app_icon(ImageBuffer& target, const DesktopApp& app, int x, int y, int size,
                                 const FontRenderer& font_bold) {
-    const RgbaIcon& icon = get_or_load_icon(app.icon_name, size);
+    if (target.pixels.empty() || size <= 0) return;
+    const RgbaIcon& icon = get_or_load_icon(app, size);
     if (!icon.pixels.empty() && icon.width == size && icon.height == size) {
-        for (int py = 0; py < size; ++py) {
-            for (int px = 0; px < size; ++px) {
-                const uint32_t argb = icon.pixels[static_cast<size_t>(py) * size + px];
+        const int rx0 = std::max(0, x);
+        const int ry0 = std::max(0, y);
+        const int rx1 = std::min<int>(target.width, x + size);
+        const int ry1 = std::min<int>(target.height, y + size);
+        if (rx0 >= rx1 || ry0 >= ry1) return;
+
+        for (int dy = ry0; dy < ry1; ++dy) {
+            const uint32_t* srow = icon.pixels.data() + static_cast<size_t>(dy - y) * size - x;
+            uint32_t* drow = target.pixels.data() + static_cast<size_t>(dy) * target.width;
+            for (int dx = rx0; dx < rx1; ++dx) {
+                const uint32_t argb = srow[dx];
                 const uint32_t a = (argb >> 24) & 0xFF;
-                if (a > 0) {
-                    blend_pixel(target, x + px, y + py, argb & 0x00FFFFFF,
-                                static_cast<float>(a) / 255.0f);
+                if (a == 0) continue;
+                if (a == 255) {
+                    drow[dx] = argb & 0x00FFFFFF;
+                    continue;
                 }
+                const uint32_t inv = 255u - a;
+                const uint32_t dst = drow[dx];
+                const uint32_t r = (((argb >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t g = (((argb >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t b = ((argb & 0xFF) * a + (dst & 0xFF) * inv + 128u) >> 8;
+                drow[dx] = (r << 16) | (g << 8) | b;
             }
         }
         return;
@@ -563,11 +1165,14 @@ void AppRegistry::draw_app_icon(ImageBuffer& target, const DesktopApp& app, int 
     const uint32_t badge_col = kPalette[std::hash<std::string>{}(app.name) % kPalette.size()];
     fill_rounded_rect_aa(target, static_cast<float>(x), static_cast<float>(y),
                          static_cast<float>(size), static_cast<float>(size),
-                         7.0f, badge_col, 0.92f);
+                         std::max(5.0f, size * 0.2f), badge_col, 0.92f);
 
-    std::string letter(1, static_cast<char>(std::toupper(static_cast<unsigned char>(app.name[0]))));
-    const int lw = font_bold.measure_text(letter, 16);
-    font_bold.draw_text(target, x + (size - lw) / 2, y + size / 2 + 6, letter, 16, 0xffffff);
+    const int font_px = std::max(10, size * 2 / 5);
+    std::string letter(1, app.name.empty()
+                              ? '?'
+                              : static_cast<char>(std::toupper(static_cast<unsigned char>(app.name[0]))));
+    const int lw = font_bold.measure_text(letter, font_px);
+    font_bold.draw_text(target, x + (size - lw) / 2, y + size / 2 + font_px / 3, letter, font_px, 0xffffff);
 }
 
 void AppRegistry::launch_app(const DesktopApp& app) {
@@ -579,15 +1184,20 @@ void AppRegistry::launch_app(const DesktopApp& app) {
     const size_t fp_pos = cmd.find("flatpak run");
     if (fp_pos != std::string::npos) {
         const size_t insert_at = fp_pos + 11;
-        const std::string extra =
+        std::string extra =
             " --env=DISPLAY=" + display_str +
             " --env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb"
+            " --env=SDL_VIDEODRIVER=x11 --env=SDL_VIDEO_DRIVER=x11"
+            " --env=SDL_MOUSE_FOCUS_CLICKTHROUGH=1 --env=XMODIFIERS=@im=none"
             " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
             " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
             " --env=XDG_CURRENT_DESKTOP=Lunar"
             " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
             " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
             " --unset-env=GIO_USE_VFS";
+        if (has_nvidia_gpu() && cmd.find("WEBKIT_DISABLE_DMABUF_RENDERER") == std::string::npos) {
+            extra += " --env=WEBKIT_DISABLE_DMABUF_RENDERER=1";
+        }
         cmd.insert(insert_at, extra);
     }
 
@@ -603,13 +1213,15 @@ void AppRegistry::launch_app(const DesktopApp& app) {
 
     const pid_t pid = fork();
     if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
         setsid();
         const int devnull_fd = open("/dev/null", O_RDONLY);
         if (devnull_fd >= 0) {
             dup2(devnull_fd, STDIN_FILENO);
             if (devnull_fd > STDERR_FILENO) close(devnull_fd);
         }
-        const int log_fd = open("/tmp/lunar-apps.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        const std::string log_path = "/tmp/lunar-apps-" + std::to_string(getuid()) + ".log";
+        const int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (log_fd >= 0) {
             dup2(log_fd, STDOUT_FILENO);
             dup2(log_fd, STDERR_FILENO);
@@ -630,10 +1242,26 @@ void AppRegistry::launch_app(const DesktopApp& app) {
                 // ignore if directory missing
             }
         }
+        close_inherited_fds_fast();
         if (app.terminal) {
-            const char* argv[] = {"x-terminal-emulator", "-e", "sh", "-c", cmd.c_str(), nullptr};
+            const std::string term_bin = resolve_lunar_terminal_bin();
+            const char* argv[] = {term_bin.c_str(), "-e", "sh", "-c", cmd.c_str(), nullptr};
             execvp(argv[0], const_cast<char* const*>(argv));
+            const char* fb[] = {"x-terminal-emulator", "-e", "sh", "-c", cmd.c_str(), nullptr};
+            execvp(fb[0], const_cast<char* const*>(fb));
         } else {
+            if (!has_shell_metacharacters(cmd)) {
+                auto tokens = parse_simple_argv(cmd);
+                if (!tokens.empty()) {
+                    std::vector<char*> argv;
+                    argv.reserve(tokens.size() + 1);
+                    for (auto& tok : tokens) {
+                        argv.push_back(tok.data());
+                    }
+                    argv.push_back(nullptr);
+                    execvp(argv[0], argv.data());
+                }
+            }
             const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
             execvp(argv[0], const_cast<char* const*>(argv));
         }
@@ -725,6 +1353,224 @@ bool toggle_desktop_icon(const AppRegistry& registry, const DesktopApp& app) {
     icons.push_back(app);
     save_desktop_icons(icons);
     return true;
+}
+
+std::string resolve_desktop_dir() {
+    const char* xdg_cfg = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    std::string cfg_base = (xdg_cfg && *xdg_cfg)
+                               ? std::string(xdg_cfg)
+                               : ((home && *home) ? (std::string(home) + "/.config") : std::string{});
+    const std::string fallback = (home && *home) ? (std::string(home) + "/Desktop") : std::string{};
+
+    if (!cfg_base.empty()) {
+        std::ifstream in(cfg_base + "/user-dirs.dirs");
+        std::string line;
+        while (std::getline(in, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == '#') continue;
+            constexpr const char* kPrefix = "XDG_DESKTOP_DIR=";
+            if (line.rfind(kPrefix, 0) != 0) continue;
+            std::string val = trim(line.substr(std::char_traits<char>::length(kPrefix)));
+            if (val.size() >= 2 &&
+                ((val.front() == '"' && val.back() == '"') ||
+                 (val.front() == '\'' && val.back() == '\''))) {
+                val = val.substr(1, val.size() - 2);
+            }
+            if (val.rfind("$HOME", 0) == 0 && home && *home) {
+                val = std::string(home) + val.substr(5);
+            } else if (val.rfind("${HOME}", 0) == 0 && home && *home) {
+                val = std::string(home) + val.substr(7);
+            }
+            if (!val.empty()) {
+                std::error_code ec;
+                if (fs::exists(val, ec) && fs::is_directory(val, ec)) {
+                    return val;
+                }
+                if (!fallback.empty() && val == fallback) return val;
+            }
+        }
+    }
+    return fallback;
+}
+
+std::string desktop_positions_config_path() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    const char* home = std::getenv("HOME");
+    std::string base;
+    if (xdg && *xdg) {
+        base = xdg;
+    } else if (home && *home) {
+        base = std::string(home) + "/.config";
+    } else {
+        return "/tmp/lunar-de-desktop-positions";
+    }
+    return base + "/lunar-de/desktop_positions";
+}
+
+std::unordered_map<std::string, std::pair<int, int>> load_desktop_positions() {
+    std::unordered_map<std::string, std::pair<int, int>> pos;
+    std::ifstream in(desktop_positions_config_path());
+    std::string line;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        const std::string coord = trim(line.substr(0, eq));
+        const std::string key = trim(line.substr(eq + 1));
+        if (key.empty()) continue;
+        const size_t comma = coord.find(',');
+        if (comma == std::string::npos) continue;
+        try {
+            const int col = std::stoi(coord.substr(0, comma));
+            const int row = std::stoi(coord.substr(comma + 1));
+            if (col >= 0 && row >= 0 && col < 128 && row < 128) {
+                pos[key] = {col, row};
+            }
+        } catch (...) {
+            // Ignore malformed lines
+        }
+    }
+    return pos;
+}
+
+void save_desktop_positions(const std::vector<DesktopItem>& items) {
+    const std::string path = desktop_positions_config_path();
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    const std::string tmp_path = path + ".tmp." + std::to_string(getpid());
+    {
+        std::ofstream out(tmp_path, std::ios::trunc);
+        if (!out.is_open()) return;
+        for (const auto& item : items) {
+            if (item.key.empty() || item.grid_col < 0 || item.grid_row < 0) continue;
+            out << item.grid_col << ',' << item.grid_row << '=' << item.key << '\n';
+        }
+        out.flush();
+        if (out.fail()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return;
+        }
+    }
+    fs::rename(tmp_path, path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+    }
+}
+
+std::vector<DesktopItem> load_desktop_items(const AppRegistry& registry) {
+    std::vector<DesktopItem> items;
+    const auto saved_pos = load_desktop_positions();
+
+    const std::vector<DesktopApp> pinned = load_desktop_icons(registry);
+    for (const auto& app : pinned) {
+        DesktopItem it;
+        it.key = "app:" + (!app.id.empty() ? app.id : app.name);
+        it.kind = DesktopItemKind::PinnedApp;
+        it.name = app.name;
+        it.app = app;
+        if (auto pit = saved_pos.find(it.key); pit != saved_pos.end()) {
+            it.grid_col = pit->second.first;
+            it.grid_row = pit->second.second;
+        }
+        items.push_back(std::move(it));
+    }
+
+    const std::string ddir = resolve_desktop_dir();
+    if (!ddir.empty()) {
+        std::error_code ec;
+        if (fs::exists(ddir, ec) && fs::is_directory(ddir, ec)) {
+            std::vector<DesktopItem> fs_items;
+            for (const auto& entry : fs::directory_iterator(ddir, ec)) {
+                const std::string fname = entry.path().filename().string();
+                if (fname.empty() || fname.front() == '.') continue;
+
+                DesktopItem it;
+                it.key = "fs:" + fname;
+                it.path = entry.path().string();
+
+                std::error_code stat_ec;
+                if (entry.is_directory(stat_ec)) {
+                    it.kind = DesktopItemKind::Folder;
+                    it.name = fname;
+                } else if (to_lower(entry.path().extension().string()) == ".desktop") {
+                    DesktopApp parsed;
+                    if (parse_desktop_file(entry.path(), parsed)) {
+                        it.kind = DesktopItemKind::DesktopEntry;
+                        it.name = parsed.name;
+                        it.app = std::move(parsed);
+                        // Reuse icon_name / id from registry if available
+                        for (const auto& reg_app : registry.apps()) {
+                            if (reg_app.id == it.app.id) {
+                                if (it.app.icon_name.empty()) it.app.icon_name = reg_app.icon_name;
+                                break;
+                            }
+                        }
+                    } else {
+                        it.kind = DesktopItemKind::File;
+                        it.name = fname;
+                    }
+                } else {
+                    it.kind = DesktopItemKind::File;
+                    it.name = fname;
+                }
+
+                if (auto pit = saved_pos.find(it.key); pit != saved_pos.end()) {
+                    it.grid_col = pit->second.first;
+                    it.grid_row = pit->second.second;
+                }
+                fs_items.push_back(std::move(it));
+            }
+
+            std::sort(fs_items.begin(), fs_items.end(),
+                      [](const DesktopItem& a, const DesktopItem& b) {
+                          const bool a_dir = (a.kind == DesktopItemKind::Folder);
+                          const bool b_dir = (b.kind == DesktopItemKind::Folder);
+                          if (a_dir != b_dir) return a_dir > b_dir;
+                          return to_lower(a.name) < to_lower(b.name);
+                      });
+            for (auto& fi : fs_items) {
+                items.push_back(std::move(fi));
+            }
+        }
+    }
+    return items;
+}
+
+void open_desktop_item(const DesktopItem& item) {
+    if (item.kind == DesktopItemKind::PinnedApp || item.kind == DesktopItemKind::DesktopEntry) {
+        AppRegistry::launch_app(item.app);
+        return;
+    }
+    if (item.path.empty()) return;
+
+    const pid_t pid = fork();
+    if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
+        setsid();
+        const int devnull_fd = open("/dev/null", O_RDONLY);
+        if (devnull_fd >= 0) {
+            dup2(devnull_fd, STDIN_FILENO);
+            if (devnull_fd > STDERR_FILENO) close(devnull_fd);
+        }
+        const std::string log_path = "/tmp/lunar-apps-" + std::to_string(getuid()) + ".log";
+        const int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (log_fd >= 0) {
+            dup2(log_fd, STDOUT_FILENO);
+            dup2(log_fd, STDERR_FILENO);
+            if (log_fd > STDERR_FILENO) close(log_fd);
+        }
+        prepare_x11_app_env();
+        const char* argv[] = {"xdg-open", item.path.c_str(), nullptr};
+        execvp(argv[0], const_cast<char* const*>(argv));
+        if (item.kind == DesktopItemKind::Folder) {
+            const char* nargv[] = {"nautilus", item.path.c_str(), nullptr};
+            execvp(nargv[0], const_cast<char* const*>(nargv));
+        }
+        _exit(127);
+    }
 }
 
 std::string taskbar_pins_config_path() {

@@ -1,0 +1,1935 @@
+#!/usr/bin/env python3
+"""Lunar DE Connect — Desktop companion API, LAN discovery, pairing & QR code daemon."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from typing import Any
+
+VERSION = "1.0.22"
+DEFAULT_HTTP_PORT = 17161
+DISCOVERY_UDP_PORT = 17160
+
+_TS_LOCK = threading.Lock()
+_TS_CACHE: tuple[float, dict[str, Any]] | None = None
+_TS_TTL_SEC = 15.0
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def settings_ini_path() -> Path:
+    return config_dir() / "settings.ini"
+
+
+def connect_state_path() -> Path:
+    return config_dir() / "connect.json"
+
+
+def runtime_dir() -> Path:
+    return Path(os.environ.get("LUNAR_LIVE_TMP_DIR") or "/tmp")
+
+
+def pid_file_path() -> Path:
+    return runtime_dir() / f"lunar-connect-{os.getuid()}.pid"
+
+
+def read_connect_settings() -> tuple[bool, int, str]:
+    enabled = False
+    port = DEFAULT_HTTP_PORT
+    remote_url = ""
+    p = settings_ini_path()
+    if p.is_file():
+        try:
+            for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";") or line.startswith("["):
+                    continue
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k == "connect_enabled":
+                    enabled = v.lower() in ("1", "true", "yes", "on")
+                elif k == "connect_port":
+                    try:
+                        port = max(1024, min(65535, int(v)))
+                    except ValueError:
+                        pass
+                elif k == "connect_remote_url":
+                    remote_url = v.rstrip("/")
+        except Exception:
+            pass
+    return enabled, port, remote_url
+
+
+def _extract_serve_funnel_url(raw_json: str, port: int) -> str:
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    allow_funnel = data.get("AllowFunnel") or {}
+    web = data.get("Web") or {}
+    for host_port, handlers_obj in web.items():
+        if not isinstance(handlers_obj, dict):
+            continue
+        handlers = handlers_obj.get("Handlers") or {}
+        if not isinstance(handlers, dict):
+            continue
+        for h in handlers.values():
+            if not isinstance(h, dict):
+                continue
+            proxy = str(h.get("Proxy") or "")
+            if f":{port}" in proxy:
+                host = str(host_port).split(":", 1)[0].rstrip(".")
+                if host:
+                    # Prefer when funnel enabled, still valid HTTPS URL if Serve/Funnel active
+                    _ = allow_funnel.get(host_port, False)
+                    return f"https://{host}"
+    return ""
+
+
+def get_tailscale_info(force_refresh: bool = False) -> dict[str, Any]:
+    global _TS_CACHE
+    now = time.monotonic()
+    with _TS_LOCK:
+        if not force_refresh and _TS_CACHE is not None and (now - _TS_CACHE[0]) < _TS_TTL_SEC:
+            return dict(_TS_CACHE[1])
+
+    ts_bin = shutil.which("tailscale")
+    info: dict[str, Any] = {
+        "available": bool(ts_bin),
+        "running": False,
+        "ip": "",
+        "dns": "",
+        "funnel_url": "",
+        "peers": [],
+    }
+
+    if ts_bin:
+        try:
+            res = subprocess.run([ts_bin, "status", "--json"], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                info["running"] = data.get("BackendState") == "Running"
+                for candidate in data.get("TailscaleIPs") or []:
+                    s = str(candidate).strip()
+                    if s and ":" not in s:
+                        info["ip"] = s
+                        break
+                self_obj = data.get("Self") or {}
+                if isinstance(self_obj, dict):
+                    info["dns"] = str(self_obj.get("DNSName") or "").strip().rstrip(".")
+                    if not info["ip"]:
+                        for candidate in self_obj.get("TailscaleIPs") or []:
+                            s = str(candidate).strip()
+                            if s and ":" not in s:
+                                info["ip"] = s
+                                break
+                peers_out: list[dict[str, Any]] = []
+                peer_map = data.get("Peer") or {}
+                if isinstance(peer_map, dict):
+                    for pobj in peer_map.values():
+                        if not isinstance(pobj, dict):
+                            continue
+                        pip = ""
+                        for candidate in pobj.get("TailscaleIPs") or []:
+                            s = str(candidate).strip()
+                            if s and ":" not in s:
+                                pip = s
+                                break
+                        peers_out.append({
+                            "hostname": str(pobj.get("HostName") or pobj.get("DNSName") or "").strip().rstrip("."),
+                            "os": str(pobj.get("OS") or "").strip(),
+                            "ip": pip,
+                            "online": bool(pobj.get("Online", False)),
+                        })
+                        if len(peers_out) >= 12:
+                            break
+                info["peers"] = peers_out
+        except Exception:
+            pass
+
+    # Fallback via tailscale0 interface if CLI unavailable or timed out
+    if not info["ip"]:
+        try:
+            r = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", "tailscale0"], capture_output=True, text=True, timeout=0.8)
+            if r.returncode == 0:
+                for tok in r.stdout.split():
+                    if "/" in tok and "." in tok:
+                        ip_cand = tok.split("/", 1)[0].strip()
+                        if ip_cand.startswith("100."):
+                            info["ip"] = ip_cand
+                            info["available"] = True
+                            info["running"] = True
+                            break
+        except Exception:
+            pass
+
+    if info["running"] and ts_bin:
+        try:
+            _, cfg_port, _ = read_connect_settings()
+            sr = subprocess.run([ts_bin, "serve", "status", "--json"], capture_output=True, text=True, timeout=1.0)
+            if sr.returncode == 0 and sr.stdout.strip():
+                info["funnel_url"] = _extract_serve_funnel_url(sr.stdout, cfg_port)
+        except Exception:
+            pass
+
+    with _TS_LOCK:
+        _TS_CACHE = (time.monotonic(), dict(info))
+    return info
+
+
+def build_endpoints(port: int, remote_url: str = "") -> dict[str, Any]:
+    lan_ip = get_lan_ip()
+    ts = get_tailscale_info()
+    eff_remote = (remote_url or ts.get("funnel_url") or "").strip().rstrip("/")
+    return {
+        "lan_ip": lan_ip,
+        "port": port,
+        "tailscale_ip": ts.get("ip", ""),
+        "tailscale_dns": ts.get("dns", ""),
+        "tailscale_running": bool(ts.get("running", False)),
+        "tailscale_available": bool(ts.get("available", False)),
+        "remote_url": eff_remote,
+        "lan_url": f"http://{lan_ip}:{port}" if lan_ip else "",
+        "tailscale_url": f"http://{ts['ip']}:{port}" if ts.get("ip") else "",
+        "tailscale_dns_url": f"http://{ts['dns']}:{port}" if ts.get("dns") else "",
+        "peers": ts.get("peers", []),
+    }
+
+
+def get_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    try:
+        host = socket.gethostname()
+        ip = socket.gethostbyname(host)
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def load_or_create_store() -> dict[str, Any]:
+    p = connect_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    changed = False
+    if not isinstance(data, dict):
+        data = {}
+        changed = True
+    if not data.get("device_id"):
+        data["device_id"] = secrets.token_hex(6)
+        changed = True
+    if not data.get("pin") or not str(data["pin"]).isdigit() or len(str(data["pin"])) != 6:
+        data["pin"] = f"{secrets.randbelow(900000) + 100000}"
+        changed = True
+    if not isinstance(data.get("tokens"), dict):
+        data["tokens"] = {}
+        changed = True
+    if changed:
+        save_store(data)
+    return data
+
+
+def save_store(data: dict[str, Any]) -> None:
+    p = connect_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+
+
+def resolve_tool(name: str) -> str:
+    here = Path(__file__).resolve()
+    for cand in (
+        here.parent / name,
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return shutil.which(name) or name
+
+
+# --- Pure-Python ISO/IEC 18004 QR Code Generator (Versions 2..13, EC Level L) ---
+_QR_SPECS = [
+    # (version, num_blocks, block_dcw, block_ecc, align_positions, version_bits)
+    (2, 1, 34, 10, [6, 18], 0),
+    (3, 1, 55, 15, [6, 22], 0),
+    (4, 1, 80, 20, [6, 26], 0),
+    (5, 1, 108, 26, [6, 30], 0),
+    (6, 2, 68, 18, [6, 34], 0),
+    (7, 2, 78, 20, [6, 22, 38], 0x07C94),
+    (8, 2, 97, 24, [6, 24, 42], 0x085BC),
+    (9, 2, 116, 30, [6, 26, 46], 0x09A99),
+    (11, 4, 81, 20, [6, 30, 54], 0x0BBF6),
+    (13, 4, 107, 26, [6, 34, 62], 0x0D8F0),
+]
+
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x
+    _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_encode(data: list[int], n_ec: int) -> list[int]:
+    gen = [1]
+    for i in range(n_ec):
+        nxt = [0] * (len(gen) + 1)
+        g1 = _GF_EXP[i]
+        for j, coef in enumerate(gen):
+            nxt[j] ^= coef
+            nxt[j + 1] ^= _gf_mul(coef, g1)
+        gen = nxt
+    msg = list(data) + [0] * n_ec
+    for i in range(len(data)):
+        coef = msg[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                msg[i + j] ^= _gf_mul(gen[j], coef)
+    return msg[len(data):]
+
+
+def _format_bits(mask: int) -> int:
+    # Level L (0b01) + 3-bit mask -> 15-bit BCH + 0x5412 XOR mask
+    val = (0b01 << 3) | (mask & 0x7)
+    d = val << 10
+    for bit in range(14, 9, -1):
+        if (d >> bit) & 1:
+            d ^= 0x537 << (bit - 10)
+    return ((val << 10) | d) ^ 0x5412
+
+
+def make_qr_matrix(text: str) -> list[list[bool]]:
+    raw = text.encode("utf-8")
+    spec = None
+    for ver, num_blk, blk_dcw, blk_ecc, align, ver_bits in _QR_SPECS:
+        total_dcw = num_blk * blk_dcw
+        cnt_bits = 8 if ver <= 9 else 16
+        max_bytes = (total_dcw * 8 - 4 - cnt_bits) // 8
+        if len(raw) <= max_bytes:
+            spec = (ver, num_blk, blk_dcw, blk_ecc, align, ver_bits)
+            break
+    if spec is None:
+        last_spec = _QR_SPECS[-1]
+        total_dcw_max = last_spec[1] * last_spec[2]
+        cnt_bits_max = 8 if last_spec[0] <= 9 else 16
+        raw = raw[: (total_dcw_max * 8 - 4 - cnt_bits_max) // 8]
+        spec = last_spec
+
+    ver, num_blk, blk_dcw, blk_ecc, align, ver_bits = spec
+    dcw = num_blk * blk_dcw
+    size = ver * 4 + 17
+    count_bits = 8 if ver <= 9 else 16
+
+    bits: list[int] = []
+
+    def push_bits(val: int, length: int) -> None:
+        for b in range(length - 1, -1, -1):
+            bits.append((val >> b) & 1)
+
+    push_bits(0b0100, 4)  # Byte mode
+    push_bits(len(raw), count_bits)
+    for byte in raw:
+        push_bits(byte, 8)
+    max_bits = dcw * 8
+    term = min(4, max_bits - len(bits))
+    push_bits(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    pad_bytes = [0xEC, 0x11]
+    pi = 0
+    while len(bits) < max_bits:
+        push_bits(pad_bytes[pi & 1], 8)
+        pi ^= 1
+
+    data_cw = []
+    for i in range(0, len(bits), 8):
+        v = 0
+        for b in bits[i:i + 8]:
+            v = (v << 1) | b
+        data_cw.append(v)
+
+    blocks = [data_cw[b * blk_dcw : (b + 1) * blk_dcw] for b in range(num_blk)]
+    ec_blocks = [_rs_encode(blk, blk_ecc) for blk in blocks]
+    interleaved_cw: list[int] = []
+    for k in range(blk_dcw):
+        for b in range(num_blk):
+            interleaved_cw.append(blocks[b][k])
+    for k in range(blk_ecc):
+        for b in range(num_blk):
+            interleaved_cw.append(ec_blocks[b][k])
+
+    all_bits: list[int] = []
+    for cw in interleaved_cw:
+        for b in range(7, -1, -1):
+            all_bits.append((cw >> b) & 1)
+
+    mat = [[False] * size for _ in range(size)]
+    res = [[False] * size for _ in range(size)]
+
+    def set_fn(r: int, c: int, val: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = val
+            res[r][c] = True
+
+    # Finders + separators
+    for fr, fc in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                rr, cc = fr + dr, fc + dc
+                if not (0 <= rr < size and 0 <= cc < size):
+                    continue
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    dark = dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    set_fn(rr, cc, dark)
+                else:
+                    set_fn(rr, cc, False)
+
+    # Alignment patterns
+    for ar in align:
+        for ac in align:
+            if (ar == 6 and ac == 6) or (ar == 6 and ac == size - 7) or (ar == size - 7 and ac == 6):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) == 2 or (dr == 0 and dc == 0)
+                    set_fn(ar + dr, ac + dc, dark)
+
+    # Timing patterns & dark module
+    for i in range(8, size - 8):
+        if not res[6][i]:
+            set_fn(6, i, (i & 1) == 0)
+        if not res[i][6]:
+            set_fn(i, 6, (i & 1) == 0)
+    set_fn(size - 8, 8, True)
+
+    # Reserve format strip cells
+    for i in range(9):
+        if i != 6:
+            res[8][i] = True
+            res[i][8] = True
+    for i in range(8):
+        res[8][size - 1 - i] = True
+    for i in range(7):
+        res[size - 1 - i][8] = True
+
+    # Reserve version info blocks (versions >= 7)
+    if ver_bits:
+        for i in range(6):
+            for j in range(3):
+                vbit = bool((ver_bits >> (i * 3 + j)) & 1)
+                set_fn(size - 11 + j, i, vbit)
+                set_fn(i, size - 11 + j, vbit)
+
+    # Place data bits
+    bi = 0
+    col = size - 1
+    up = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for r in rows:
+            for c in (col, col - 1):
+                if not res[r][c]:
+                    mat[r][c] = bool(all_bits[bi]) if bi < len(all_bits) else False
+                    bi += 1
+        up = not up
+        col -= 2
+
+    # Choose best mask (evaluate 0 and 2 quickly, Mask 0 already clean; check 0..7)
+    def masked_grid(mask_id: int) -> list[list[bool]]:
+        g = [row[:] for row in mat]
+        for r in range(size):
+            for c in range(size):
+                if res[r][c]:
+                    continue
+                flip = False
+                if mask_id == 0:
+                    flip = ((r + c) % 2) == 0
+                elif mask_id == 1:
+                    flip = (r % 2) == 0
+                elif mask_id == 2:
+                    flip = (c % 3) == 0
+                elif mask_id == 3:
+                    flip = ((r + c) % 3) == 0
+                elif mask_id == 4:
+                    flip = (((r // 2) + (c // 3)) % 2) == 0
+                elif mask_id == 5:
+                    flip = (((r * c) % 2) + ((r * c) % 3)) == 0
+                elif mask_id == 6:
+                    flip = ((((r * c) % 2) + ((r * c) % 3)) % 2) == 0
+                else:
+                    flip = ((((r + c) % 2) + ((r * c) % 3)) % 2) == 0
+                if flip:
+                    g[r][c] = not g[r][c]
+        fmt = _format_bits(mask_id)
+        for i in range(15):
+            bit = bool((fmt >> (14 - i)) & 1)
+            # Top-left horizontal
+            if i < 6:
+                g[8][i] = bit
+            elif i < 8:
+                g[8][i + 1] = bit
+            elif i == 8:
+                g[7][8] = bit
+            else:
+                g[14 - i][8] = bit
+            # Top-right / bottom-left
+            if i < 7:
+                g[size - 1 - i][8] = bit
+            else:
+                g[8][size - 15 + i] = bit
+        return g
+
+    def score_grid(g: list[list[bool]]) -> int:
+        pen = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if g[r][c] == g[r][c - 1]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for c in range(size):
+            run = 1
+            for r in range(1, size):
+                if g[r][c] == g[r - 1][c]:
+                    run += 1
+                    if run == 5:
+                        pen += 3
+                    elif run > 5:
+                        pen += 1
+                else:
+                    run = 1
+        for r in range(size - 1):
+            for c in range(size - 1):
+                b = g[r][c]
+                if g[r][c + 1] == b and g[r + 1][c] == b and g[r + 1][c + 1] == b:
+                    pen += 3
+        dark = sum(1 for r in g for x in r if x)
+        pen += abs((dark * 100 // (size * size)) - 50) // 5 * 10
+        return pen
+
+    best_g = masked_grid(0)
+    best_s = score_grid(best_g)
+    for m in range(1, 8):
+        cand = masked_grid(m)
+        sc = score_grid(cand)
+        if sc < best_s:
+            best_s = sc
+            best_g = cand
+    return best_g
+
+
+def qr_svg_string(text: str, module_px: int = 8, margin: int = 3) -> str:
+    mat = make_qr_matrix(text)
+    n = len(mat)
+    total = (n + 2 * margin) * module_px
+    rects = []
+    for r, row in enumerate(mat):
+        for c, val in enumerate(row):
+            if val:
+                x = (c + margin) * module_px
+                y = (r + margin) * module_px
+                rects.append(f'<rect x="{x}" y="{y}" width="{module_px}" height="{module_px}"/>')
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" '
+        f'width="{total}" height="{total}">'
+        f'<rect width="100%" height="100%" fill="#ffffff"/>'
+        f'<g fill="#0b101b">{"".join(rects)}</g></svg>'
+    )
+
+
+def pair_uri_for(
+    store: dict[str, Any],
+    port: int,
+    remote_url: str = "",
+    prefer_tailscale: bool = False,
+) -> str:
+    ep = build_endpoints(port, remote_url=remote_url)
+    lan_ip = ep["lan_ip"]
+    ts_ip = ep["tailscale_ip"]
+    ts_dns = ep["tailscale_dns"]
+    eff_remote = ep["remote_url"]
+
+    primary = ts_ip if ((prefer_tailscale and ts_ip) or (lan_ip == "127.0.0.1" and ts_ip)) else lan_ip
+    host_name = urllib.parse.quote(socket.gethostname(), safe="")
+    params = [
+        f"pin={store['pin']}",
+        f"id={store['device_id']}",
+        f"name={host_name}",
+    ]
+    if ts_ip:
+        params.append(f"ts={urllib.parse.quote(ts_ip, safe='')}")
+    if ts_dns:
+        params.append(f"dns={urllib.parse.quote(ts_dns, safe='')}")
+    if lan_ip and lan_ip != "127.0.0.1" and primary != lan_ip:
+        params.append(f"lan={urllib.parse.quote(lan_ip, safe='')}")
+    if eff_remote:
+        params.append(f"remote={urllib.parse.quote(eff_remote, safe='')}")
+    return f"lunar-connect://{primary}:{port}?{'&'.join(params)}"
+
+
+def read_system_status(port: int = DEFAULT_HTTP_PORT, remote_url: str = "") -> dict[str, Any]:
+    vol = 70
+    muted = False
+    try:
+        r = subprocess.run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=0.8)
+        for tok in r.stdout.split():
+            if tok.endswith("%") and tok[:-1].isdigit():
+                vol = max(0, min(100, int(tok[:-1])))
+                break
+        m = subprocess.run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=0.8)
+        muted = "yes" in m.stdout.lower()
+    except Exception:
+        pass
+
+    mem_total_mb = 0
+    mem_avail_mb = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_mb = int(line.split()[1]) // 1024
+            elif line.startswith("MemAvailable:"):
+                mem_avail_mb = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+
+    load_1m = 0.0
+    try:
+        load_1m = float(Path("/proc/loadavg").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        pass
+
+    live_wp: dict[str, Any] = {"active": False}
+    try:
+        disp = os.environ.get("DISPLAY", ":0").lstrip(":").split(".")[0] or "0"
+        st_path = runtime_dir() / f"lunar-live-wallpaper-{disp}.json"
+        if st_path.is_file():
+            raw = json.loads(st_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                live_wp = {"active": True, **raw}
+    except Exception:
+        pass
+
+    active_window = ""
+    try:
+        r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=0.6)
+        if r.returncode == 0:
+            active_window = r.stdout.strip()
+    except Exception:
+        pass
+
+    ep = build_endpoints(port, remote_url=remote_url)
+    return {
+        "hostname": socket.gethostname(),
+        "version": VERSION,
+        "lan_ip": ep["lan_ip"],
+        "tailscale_ip": ep["tailscale_ip"],
+        "tailscale_dns": ep["tailscale_dns"],
+        "tailscale_running": ep["tailscale_running"],
+        "remote_url": ep["remote_url"],
+        "endpoints": ep,
+        "volume": vol,
+        "muted": muted,
+        "mem_total_mb": mem_total_mb,
+        "mem_used_mb": max(0, mem_total_mb - mem_avail_mb),
+        "load_1m": load_1m,
+        "active_window": active_window,
+        "live_wallpaper": live_wp,
+        "display": os.environ.get("DISPLAY", ":0"),
+        "unread_notifications": notify_ipc_call({"cmd": "get_state"}, timeout=0.35).get("unread_count", 0),
+    }
+
+
+def notify_runtime_dir() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and os.path.isdir(rt):
+        return Path(rt)
+    return Path(f"/tmp/lunar-de-{os.getuid()}")
+
+
+def notify_ipc_call(payload: dict[str, Any], timeout: float = 1.0) -> dict[str, Any]:
+    rt = notify_runtime_dir()
+    sock_path = rt / "lunar-notify.sock"
+    if sock_path.exists():
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(str(sock_path))
+                s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+                buf = b""
+                while b"\n" not in buf and len(buf) < 262144:
+                    chunk = s.recv(8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                line = buf.split(b"\n", 1)[0].decode("utf-8", errors="ignore").strip()
+                if line:
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        return {
+                            "dnd": bool(data.get("dnd", False)),
+                            "unread_count": int(data.get("unread_count", 0)),
+                            "notifications": list(data.get("notifications", [])),
+                        }
+        except Exception:
+            pass
+    # Fallback to atomic state file for read queries
+    if payload.get("cmd") == "get_state":
+        st_path = rt / "lunar-notify-state.json"
+        if st_path.is_file():
+            try:
+                data = json.loads(st_path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    return {
+                        "dnd": bool(data.get("dnd", False)),
+                        "unread_count": int(data.get("unread_count", 0)),
+                        "notifications": list(data.get("notifications", [])),
+                    }
+            except Exception:
+                pass
+    return {"dnd": False, "unread_count": 0, "notifications": []}
+
+
+def list_desktop_apps() -> list[dict[str, str]]:
+    apps: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for base in (Path.home() / ".local/share/applications", Path("/usr/share/applications")):
+        if not base.is_dir():
+            continue
+        for df in sorted(base.glob("*.desktop"))[:80]:
+            try:
+                txt = df.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            name, exec_cmd, nodisp = "", "", False
+            in_entry = False
+            for line in txt.splitlines():
+                s = line.strip()
+                if s == "[Desktop Entry]":
+                    in_entry = True
+                    continue
+                if s.startswith("[") and in_entry:
+                    break
+                if not in_entry or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k == "Name" and not name:
+                    name = v.strip()
+                elif k == "Exec" and not exec_cmd:
+                    exec_cmd = v.strip()
+                elif k == "NoDisplay" and v.strip().lower() == "true":
+                    nodisp = True
+            if nodisp or not name or not exec_cmd:
+                continue
+            key = name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            clean_exec = " ".join(tok for tok in exec_cmd.split() if not tok.startswith("%"))
+            apps.append({"id": df.stem, "name": name, "exec": clean_exec})
+            if len(apps) >= 32:
+                return apps
+    return apps
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+    ]
+
+
+class FastX11Bridge:
+    """In-process persistent X11/XTest input + screen capture bridge (zero fork/exec lag)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cap_lock = threading.Lock()
+        self._x11: Any = None
+        self._xtst: Any = None
+        self._err_cb: Any = None
+        self._dpy: int = 0
+        self._cap_dpy: int = 0
+        self._mon_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._init_libs()
+
+    def _init_libs(self) -> None:
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+            xtst = ctypes.CDLL("libXtst.so.6")
+
+            err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            self._err_cb = err_cb_type(lambda _d, _e: 0)
+            x11.XSetErrorHandler.argtypes = [err_cb_type]
+            x11.XSetErrorHandler.restype = ctypes.c_void_p
+            x11.XSetErrorHandler(self._err_cb)
+
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.restype = ctypes.c_int
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XFlush.restype = ctypes.c_int
+            x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+            x11.XStringToKeysym.restype = ctypes.c_ulong
+            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XKeysymToKeycode.restype = ctypes.c_uint
+            x11.XGetGeometry.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ]
+            x11.XGetGeometry.restype = ctypes.c_int
+            x11.XQueryPointer.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            x11.XQueryPointer.restype = ctypes.c_int
+            x11.XGetImage.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+                ctypes.c_ulong, ctypes.c_int,
+            ]
+            x11.XGetImage.restype = ctypes.POINTER(_XImage)
+            x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+
+            xtst.XTestFakeRelativeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeRelativeMotionEvent.restype = ctypes.c_int
+            xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeMotionEvent.restype = ctypes.c_int
+            xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeButtonEvent.restype = ctypes.c_int
+            xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+            xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+
+            self._x11 = x11
+            self._xtst = xtst
+        except Exception:
+            self._x11 = None
+            self._xtst = None
+
+    def _ensure_dpy(self) -> int:
+        if self._dpy:
+            return self._dpy
+        if not self._x11:
+            return 0
+        disp = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
+        self._dpy = int(self._x11.XOpenDisplay(disp) or 0)
+        return self._dpy
+
+    def _ensure_cap_dpy(self) -> int:
+        if self._cap_dpy:
+            return self._cap_dpy
+        if not self._x11:
+            return 0
+        disp = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
+        self._cap_dpy = int(self._x11.XOpenDisplay(disp) or 0)
+        return self._cap_dpy
+
+    def close(self) -> None:
+        with self._lock:
+            if self._dpy and self._x11:
+                try:
+                    self._x11.XCloseDisplay(self._dpy)
+                except Exception:
+                    pass
+                self._dpy = 0
+        with self._cap_lock:
+            if self._cap_dpy and self._x11:
+                try:
+                    self._x11.XCloseDisplay(self._cap_dpy)
+                except Exception:
+                    pass
+                self._cap_dpy = 0
+
+    def move_rel(self, dx: int, dy: int) -> bool:
+        if dx == 0 and dy == 0:
+            return True
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            self._xtst.XTestFakeRelativeMotionEvent(dpy, int(dx), int(dy), 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def move_abs(self, x: int, y: int) -> bool:
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def click(self, button: int) -> bool:
+        btn = max(1, min(9, int(button)))
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+            self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def click_at(self, x: int, y: int, button: int = 1) -> bool:
+        btn = max(1, min(9, int(button)))
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            self._xtst.XTestFakeMotionEvent(dpy, -1, int(x), int(y), 0)
+            if btn > 0:
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def scroll(self, dy: int) -> bool:
+        if dy == 0:
+            return True
+        btn = 4 if dy > 0 else 5
+        reps = max(1, min(12, abs(int(dy))))
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            for _ in range(reps):
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 1, 0)
+                self._xtst.XTestFakeButtonEvent(dpy, btn, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def key_simple(self, key_name: str) -> bool:
+        k = key_name.strip()
+        if not k or "+" in k or " " in k:
+            return False
+        # Do not strip Shift for uppercase/symbol single characters — let xdotool handle shifted keysyms
+        if len(k) == 1 and not (k.islower() or k.isdigit()):
+            return False
+        with self._lock:
+            dpy = self._ensure_dpy()
+            if not dpy or not self._xtst:
+                return False
+            ks = int(self._x11.XStringToKeysym(k.encode("utf-8")))
+            if not ks:
+                return False
+            kc = int(self._x11.XKeysymToKeycode(dpy, ks))
+            if not kc:
+                return False
+            self._xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)
+            self._xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)
+            self._x11.XFlush(dpy)
+            return True
+
+    def root_size(self) -> tuple[int, int]:
+        with self._cap_lock:
+            dpy = self._ensure_cap_dpy()
+            if not dpy or not self._x11:
+                return 1920, 1080
+            root = int(self._x11.XDefaultRootWindow(dpy))
+            r_ret = ctypes.c_ulong(0)
+            gx, gy = ctypes.c_int(0), ctypes.c_int(0)
+            gw, gh = ctypes.c_uint(0), ctypes.c_uint(0)
+            bw, dp = ctypes.c_uint(0), ctypes.c_uint(0)
+            if self._x11.XGetGeometry(
+                dpy, root, ctypes.byref(r_ret), ctypes.byref(gx), ctypes.byref(gy),
+                ctypes.byref(gw), ctypes.byref(gh), ctypes.byref(bw), ctypes.byref(dp),
+            ):
+                return max(1, int(gw.value)), max(1, int(gh.value))
+            return 1920, 1080
+
+    def list_monitors(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if not force_refresh and self._mon_cache is not None and (now - self._mon_cache[0]) < 5.0:
+            return list(self._mon_cache[1])
+        mons: list[dict[str, Any]] = []
+        try:
+            r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=1.2)
+            if r.returncode == 0:
+                pat = re.compile(r"^(\S+)\s+connected\s+(primary\s+)?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+                for line in r.stdout.splitlines():
+                    m = pat.match(line.strip())
+                    if m:
+                        mons.append({
+                            "id": len(mons),
+                            "name": m.group(1),
+                            "primary": bool(m.group(2)),
+                            "width": int(m.group(3)),
+                            "height": int(m.group(4)),
+                            "x": int(m.group(5)),
+                            "y": int(m.group(6)),
+                        })
+        except Exception:
+            pass
+        if not mons:
+            rw, rh = self.root_size()
+            mons.append({"id": 0, "name": "Display 1", "primary": True, "x": 0, "y": 0, "width": rw, "height": rh})
+        self._mon_cache = (now, list(mons))
+        return mons
+
+    def capture_jpeg(self, monitor_id: int = 0, max_w: int = 960, quality: int = 55) -> tuple[bytes, dict[str, int]]:
+        mons = self.list_monitors()
+        rw, rh = self.root_size()
+        if monitor_id < 0 or monitor_id >= len(mons):
+            cx, cy, cw, ch = 0, 0, rw, rh
+        else:
+            m = mons[monitor_id]
+            cx = max(0, min(rw - 1, int(m["x"])))
+            cy = max(0, min(rh - 1, int(m["y"])))
+            cw = max(1, min(rw - cx, int(m["width"])))
+            ch = max(1, min(rh - cy, int(m["height"])))
+
+        max_w = max(320, min(1920, int(max_w)))
+        quality = max(20, min(88, int(quality)))
+        rect = {"x": cx, "y": cy, "w": cw, "h": ch}
+
+        try:
+            from PIL import Image, ImageDraw
+            with self._cap_lock:
+                dpy = self._ensure_cap_dpy()
+                if not dpy or not self._x11:
+                    raise RuntimeError("No X11 display")
+                root = int(self._x11.XDefaultRootWindow(dpy))
+                # Query live cursor position to overlay a subtle pointer dot
+                r_w, c_w = ctypes.c_ulong(0), ctypes.c_ulong(0)
+                px, py = ctypes.c_int(-1), ctypes.c_int(-1)
+                wx, wy = ctypes.c_int(0), ctypes.c_int(0)
+                mask = ctypes.c_uint(0)
+                have_ptr = bool(self._x11.XQueryPointer(
+                    dpy, root, ctypes.byref(r_w), ctypes.byref(c_w),
+                    ctypes.byref(px), ctypes.byref(py), ctypes.byref(wx), ctypes.byref(wy),
+                    ctypes.byref(mask),
+                ))
+                ximg_p = self._x11.XGetImage(dpy, root, cx, cy, cw, ch, 0xFFFFFFFF, 2)
+                if not ximg_p:
+                    raise RuntimeError("XGetImage failed")
+                try:
+                    xi = ximg_p.contents
+                    if xi.bits_per_pixel != 32:
+                        raise RuntimeError(f"Unsupported bpp {xi.bits_per_pixel}")
+                    raw = ctypes.string_at(xi.data, xi.bytes_per_line * xi.height)
+                    img = Image.frombuffer("RGB", (xi.width, xi.height), raw, "raw", "BGRX", xi.bytes_per_line, 1).copy()
+                finally:
+                    self._x11.XDestroyImage(ximg_p)
+
+            if cw > max_w:
+                new_h = max(1, int(round(ch * (max_w / float(cw)))))
+                img = img.resize((max_w, new_h), Image.Resampling.BILINEAR)
+
+            if have_ptr and cx <= px.value < cx + cw and cy <= py.value < cy + ch:
+                scale_x = img.width / float(cw)
+                scale_y = img.height / float(ch)
+                dx = int(round((px.value - cx) * scale_x))
+                dy = int(round((py.value - cy) * scale_y))
+                draw = ImageDraw.Draw(img)
+                draw.ellipse((dx - 6, dy - 6, dx + 6, dy + 6), fill=(56, 189, 248), outline=(255, 255, 255), width=2)
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=False)
+            return buf.getvalue(), rect
+        except Exception:
+            # Fallback via ImageMagick `import`
+            cmd = ["import", "-window", "root", "-crop", f"{cw}x{ch}+{cx}+{cy}", "+repage", "-resize", f"{max_w}x>", "-quality", str(quality), "jpeg:-"]
+            data = subprocess.check_output(cmd, timeout=3.0)
+            return data, rect
+
+
+def run_daemon(port: int, remote_url: str = "") -> int:
+    store_lock = threading.Lock()
+    store_mtime_ns = 0
+    pair_fail_lock = threading.Lock()
+    pair_failures: dict[str, list[float]] = {}
+    stop_event = threading.Event()
+    store = load_or_create_store()
+    try:
+        store_mtime_ns = connect_state_path().stat().st_mtime_ns
+    except OSError:
+        store_mtime_ns = 0
+    fast_x11 = FastX11Bridge()
+    pid_file_path().write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    def reload_store_if_changed_locked() -> None:
+        nonlocal store_mtime_ns
+        p = connect_state_path()
+        try:
+            st_ns = p.stat().st_mtime_ns
+        except OSError:
+            return
+        if st_ns != store_mtime_ns:
+            fresh = load_or_create_store()
+            store.clear()
+            store.update(fresh)
+            store_mtime_ns = st_ns
+
+    # Low-latency UDP fast-path input thread on UDP `port` (same port as HTTP TCP — zero handshake lag!)
+    def udp_fast_input_loop() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.5)
+        try:
+            sock.bind(("0.0.0.0", port))
+        except OSError:
+            sock.close()
+            return
+        while not stop_event.is_set():
+            try:
+                raw, _addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                pkt = json.loads(raw.decode("utf-8"))
+                if not isinstance(pkt, dict):
+                    continue
+                tok = str(pkt.get("tok", "")).strip()
+                if not tok:
+                    continue
+                with store_lock:
+                    reload_store_if_changed_locked()
+                    if tok not in store.get("tokens", {}):
+                        continue
+                kind = pkt.get("k", "")
+                if kind == "m":
+                    fast_x11.move_rel(int(pkt.get("dx", 0)), int(pkt.get("dy", 0)))
+                elif kind == "c":
+                    fast_x11.click(int(pkt.get("b", 1)))
+                elif kind == "s":
+                    fast_x11.scroll(int(pkt.get("dy", 0)))
+                elif kind == "a":
+                    fast_x11.click_at(int(pkt.get("x", 0)), int(pkt.get("y", 0)), int(pkt.get("b", 1)))
+            except Exception:
+                continue
+        sock.close()
+
+    udp_fast_thr = threading.Thread(target=udp_fast_input_loop, daemon=True)
+    udp_fast_thr.start()
+
+    # UDP discovery thread on 17160
+    def udp_discovery_loop() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.6)
+        try:
+            sock.bind(("0.0.0.0", DISCOVERY_UDP_PORT))
+        except OSError:
+            sock.close()
+            return
+        while not stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if b"LUNAR_DISCOVER" in data:
+                with store_lock:
+                    dev_id = store["device_id"]
+                ep = build_endpoints(port, remote_url=remote_url)
+                beacon = json.dumps({
+                    "service": "lunar-connect",
+                    "version": VERSION,
+                    "hostname": socket.gethostname(),
+                    "ip": ep["lan_ip"],
+                    "port": port,
+                    "device_id": dev_id,
+                    "tailscale_ip": ep["tailscale_ip"],
+                    "tailscale_dns": ep["tailscale_dns"],
+                    "tailscale_running": ep["tailscale_running"],
+                    "remote_url": ep["remote_url"],
+                }).encode("utf-8")
+                try:
+                    sock.sendto(beacon, addr)
+                except OSError:
+                    pass
+        sock.close()
+
+    udp_thr = threading.Thread(target=udp_discovery_loop, daemon=True)
+    udp_thr.start()
+
+    class ConnectHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_bytes(self, code: int, ctype: str, data: bytes, extra_headers: dict[str, str] | None = None) -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "keep-alive")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _read_json_body(self) -> dict[str, Any]:
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                return {}
+            if n <= 0 or n > 262144:
+                return {}
+            raw = self.rfile.read(n)
+            try:
+                val = json.loads(raw.decode("utf-8"))
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+        def _reload_store_locked(self) -> None:
+            reload_store_if_changed_locked()
+
+        def _check_auth(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            tok = ""
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+            if not tok:
+                tok = self.headers.get("X-Lunar-Token", "").strip()
+            if not tok:
+                return False
+            with store_lock:
+                self._reload_store_locked()
+                return tok in store.get("tokens", {})
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/info":
+                with store_lock:
+                    dev_id = store["device_id"]
+                    n_paired = len(store.get("tokens", {}))
+                ep = build_endpoints(port, remote_url=remote_url)
+                self._send_json(200, {
+                    "ok": True,
+                    "service": "lunar-connect",
+                    "version": VERSION,
+                    "hostname": socket.gethostname(),
+                    "ip": ep["lan_ip"],
+                    "port": port,
+                    "device_id": dev_id,
+                    "paired_count": n_paired,
+                    "tailscale_ip": ep["tailscale_ip"],
+                    "tailscale_dns": ep["tailscale_dns"],
+                    "tailscale_running": ep["tailscale_running"],
+                    "remote_url": ep["remote_url"],
+                    "endpoints": ep,
+                    "udp_input": True,
+                    "udp_input_port": port,
+                    "capabilities": ["media", "input", "udp_input", "screen", "notifications", "lunar-win", "clipboard", "apps", "action", "notify", "tailscale"],
+                })
+                return
+
+            if not self._check_auth():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+
+            if path == "/status":
+                self._send_json(200, {"ok": True, **read_system_status(port=port, remote_url=remote_url)})
+            elif path == "/monitors":
+                self._send_json(200, {"ok": True, "monitors": fast_x11.list_monitors(force_refresh=True)})
+            elif path == "/screen":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                try:
+                    mon_id = int((qs.get("monitor") or ["0"])[0])
+                except ValueError:
+                    mon_id = 0
+                try:
+                    max_w = int((qs.get("max_w") or ["960"])[0])
+                except ValueError:
+                    max_w = 960
+                try:
+                    qual = int((qs.get("quality") or ["55"])[0])
+                except ValueError:
+                    qual = 55
+                try:
+                    jpg, rect = fast_x11.capture_jpeg(monitor_id=mon_id, max_w=max_w, quality=qual)
+                    self._send_bytes(200, "image/jpeg", jpg, {
+                        "X-Screen-X": str(rect["x"]),
+                        "X-Screen-Y": str(rect["y"]),
+                        "X-Screen-W": str(rect["w"]),
+                        "X-Screen-H": str(rect["h"]),
+                    })
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+            elif path == "/clipboard":
+                txt = ""
+                if shutil.which("xclip"):
+                    r = subprocess.run(["xclip", "-o", "-selection", "clipboard"], capture_output=True, text=True, timeout=1.0)
+                    if r.returncode == 0:
+                        txt = r.stdout
+                self._send_json(200, {"ok": True, "text": txt})
+            elif path == "/apps":
+                self._send_json(200, {"ok": True, "apps": list_desktop_apps()})
+            elif path == "/notifications":
+                nst = notify_ipc_call({"cmd": "get_state"})
+                self._send_json(200, {"ok": True, **nst})
+            else:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            body = self._read_json_body()
+
+            if path == "/pair":
+                client_ip = str(self.client_address[0] if self.client_address else "unknown")
+                if client_ip in ("127.0.0.1", "::1"):
+                    xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                    if xff:
+                        client_ip = f"proxy:{xff}"
+                now_ts = time.monotonic()
+                with pair_fail_lock:
+                    hist = [ts for ts in pair_failures.get(client_ip, []) if now_ts - ts < 60.0]
+                    pair_failures[client_ip] = hist
+                    if len(hist) >= 5:
+                        self._send_json(429, {"ok": False, "error": "too_many_attempts"})
+                        return
+
+                pin = str(body.get("pin", "")).strip()
+                dev_name = str(body.get("device_name", "Android Device")).strip()[:64] or "Android Device"
+                with store_lock:
+                    self._reload_store_locked()
+                    if not pin or pin != str(store.get("pin", "")):
+                        with pair_fail_lock:
+                            pair_failures.setdefault(client_ip, []).append(now_ts)
+                        self._send_json(403, {"ok": False, "error": "invalid_pin"})
+                        return
+                    tok = secrets.token_hex(24)
+                    store.setdefault("tokens", {})[tok] = {
+                        "device_name": dev_name,
+                        "paired_at": int(time.time()),
+                    }
+                    save_store(store)
+                    dev_id = store["device_id"]
+                with pair_fail_lock:
+                    pair_failures.pop(client_ip, None)
+                ep = build_endpoints(port, remote_url=remote_url)
+                self._send_json(200, {
+                    "ok": True,
+                    "token": tok,
+                    "device_id": dev_id,
+                    "hostname": socket.gethostname(),
+                    "ip": ep["lan_ip"],
+                    "port": port,
+                    "tailscale_ip": ep["tailscale_ip"],
+                    "tailscale_dns": ep["tailscale_dns"],
+                    "tailscale_running": ep["tailscale_running"],
+                    "remote_url": ep["remote_url"],
+                    "endpoints": ep,
+                })
+                return
+
+            if not self._check_auth():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+
+            if path == "/media":
+                act = str(body.get("action", "")).strip()
+                if act in ("play_pause", "next", "prev"):
+                    if not shutil.which("playerctl"):
+                        self._send_json(501, {"ok": False, "error": "playerctl_not_installed"})
+                        return
+                    arg_map = {"play_pause": "play-pause", "next": "next", "prev": "previous"}
+                    try:
+                        subprocess.Popen(["playerctl", arg_map[act]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                elif act == "mute_toggle":
+                    try:
+                        subprocess.Popen(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                elif act == "volume_set":
+                    v = max(0, min(100, int(body.get("volume", 70))))
+                    try:
+                        subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                elif act == "volume_delta":
+                    dv = int(body.get("delta", 5))
+                    sign = "+" if dv >= 0 else "-"
+                    try:
+                        subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{sign}{abs(dv)}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/input":
+                kind = str(body.get("kind", "")).strip()
+                target = str(body.get("target", "")).strip()
+                if target:
+                    lw = resolve_tool("lunar-win")
+                    if kind == "text":
+                        subprocess.Popen([lw, "type", target, "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "key":
+                        subprocess.Popen([lw, "key", target, str(body.get("key", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "click":
+                        btn = str(int(body.get("button", 1)))
+                        x = str(int(body.get("x", 100)))
+                        y = str(int(body.get("y", 100)))
+                        subprocess.Popen([lw, "click", target, x, y, "--button", btn], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    if kind == "move":
+                        dx, dy = int(body.get("dx", 0)), int(body.get("dy", 0))
+                        if not fast_x11.move_rel(dx, dy):
+                            subprocess.Popen(["xdotool", "mousemove_relative", "--", str(dx), str(dy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "move_abs":
+                        x, y = int(body.get("x", 0)), int(body.get("y", 0))
+                        if not fast_x11.move_abs(x, y):
+                            subprocess.Popen(["xdotool", "mousemove", str(x), str(y)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "click_at":
+                        x, y = int(body.get("x", 0)), int(body.get("y", 0))
+                        btn = int(body.get("button", 1))
+                        if not fast_x11.click_at(x, y, btn):
+                            subprocess.Popen(["xdotool", "mousemove", str(x), str(y), "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "click":
+                        btn = int(body.get("button", 1))
+                        if not fast_x11.click(btn):
+                            subprocess.Popen(["xdotool", "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "scroll":
+                        dy = int(body.get("dy", 0))
+                        if not fast_x11.scroll(dy):
+                            b = "4" if dy > 0 else "5"
+                            subprocess.Popen(["xdotool", "click", "--repeat", str(max(1, min(10, abs(dy)))), b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "text":
+                        subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif kind == "key":
+                        k = str(body.get("key", ""))
+                        if not fast_x11.key_simple(k):
+                            subprocess.Popen(["xdotool", "key", "--clearmodifiers", k], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/clipboard":
+                txt = str(body.get("text", ""))
+                if shutil.which("xclip"):
+                    try:
+                        p = subprocess.Popen(
+                            ["xclip", "-i", "-selection", "clipboard"],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        p.communicate(txt.encode("utf-8"), timeout=1.5)
+                    except Exception:
+                        pass
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/apps/launch":
+                import shlex
+                req_id = str(body.get("id", "")).strip()
+                req_exec = str(body.get("exec", "")).strip()
+                if not req_id and not req_exec:
+                    self._send_json(400, {"ok": False, "error": "missing_app"})
+                    return
+                catalog = list_desktop_apps()
+                matched_exec = ""
+                for app in catalog:
+                    if req_id and app.get("id") == req_id:
+                        matched_exec = app.get("exec", "")
+                        break
+                    if req_exec and app.get("exec") == req_exec:
+                        matched_exec = app.get("exec", "")
+                        break
+                if not matched_exec:
+                    self._send_json(403, {"ok": False, "error": "app_not_allowed"})
+                    return
+                try:
+                    argv = shlex.split(matched_exec)
+                    if not argv:
+                        self._send_json(400, {"ok": False, "error": "empty_exec"})
+                        return
+                    subprocess.Popen(
+                        argv,
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except OSError as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/action":
+                act = str(body.get("action", "")).strip()
+                if act == "screenshot":
+                    subprocess.Popen([resolve_tool("lunar-capture"), "screen"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "toggle_live":
+                    subprocess.Popen([resolve_tool("lunar-live-wallpaper"), "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "next_live":
+                    subprocess.Popen([resolve_tool("lunar-live-wallpaper"), "next"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "lock":
+                    subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "open_testing":
+                    subprocess.Popen([resolve_tool("lunar-settings"), "--page", "testing"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "open_terminal":
+                    subprocess.Popen([resolve_tool("lunar-terminal")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                elif act == "set_layout":
+                    valid_layouts = {"top", "taskbar", "taskbar-top", "floating-dock", "classic-bottom", "compact-bottom"}
+                    layout = str(body.get("layout", "taskbar")).strip().lower()
+                    if layout not in valid_layouts:
+                        self._send_json(400, {"ok": False, "error": "invalid_layout"})
+                        return
+                    cdir = config_dir()
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    ini = cdir / "settings.ini"
+                    lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines() if ini.is_file() else []
+                    out_lines: list[str] = []
+                    replaced = False
+                    for ln in lines:
+                        s = ln.strip()
+                        if s and not s.startswith(("#", ";", "[")) and "=" in s and s.split("=", 1)[0].strip().lower() == "panel_layout":
+                            out_lines.append(f"panel_layout={layout}")
+                            replaced = True
+                            continue
+                        out_lines.append(ln)
+                    if not replaced:
+                        out_lines.append(f"panel_layout={layout}")
+                    tmp_ini = ini.with_name(f"{ini.name}.tmp.{os.getpid()}")
+                    tmp_ini.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+                    os.replace(tmp_ini, ini)
+                    (cdir / "panel_layout").write_text(layout + "\n", encoding="utf-8")
+                    # Signal lunar-panel (12) and lunar-wm (6) to reload settings
+                    try:
+                        import ctypes
+                        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+                        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                        x11.XOpenDisplay.restype = ctypes.c_void_p
+                        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+                        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+                        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+                        x11.XInternAtom.restype = ctypes.c_ulong
+                        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+                        x11.XGetWindowProperty.argtypes = [
+                            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+                            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+                        ]
+                        x11.XFree.argtypes = [ctypes.c_void_p]
+                        x11.XFlush.argtypes = [ctypes.c_void_p]
+                        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                        disp_str = os.environ.get("DISPLAY") or ":0"
+                        dpy = x11.XOpenDisplay(disp_str.encode("utf-8"))
+                        if dpy:
+                            try:
+                                root = x11.XDefaultRootWindow(dpy)
+
+                                class _XData(ctypes.Union):
+                                    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+                                class _XClientEv(ctypes.Structure):
+                                    _fields_ = [
+                                        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                                        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+                                        ("message_type", ctypes.c_ulong), ("format", ctypes.c_int), ("data", _XData),
+                                    ]
+
+                                class _XEv(ctypes.Union):
+                                    _fields_ = [("xclient", _XClientEv), ("pad", ctypes.c_long * 24)]
+
+                                def _send_cm(target_w: int, atom_nm: bytes, d0: int, mask: int) -> None:
+                                    ev = _XEv()
+                                    ev.xclient.type = 33
+                                    ev.xclient.window = target_w
+                                    ev.xclient.message_type = x11.XInternAtom(dpy, atom_nm, 0)
+                                    ev.xclient.format = 32
+                                    ev.xclient.data.l[0] = d0
+                                    x11.XSendEvent(dpy, root if mask else target_w, 0, mask, ctypes.byref(ev))
+
+                                _send_cm(root, b"_LUNAR_WM_ACTION", 6, (1 << 20) | (1 << 19))
+                                pa = x11.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+                                at = ctypes.c_ulong()
+                                af = ctypes.c_int()
+                                ni = ctypes.c_ulong()
+                                ba = ctypes.c_ulong()
+                                pr = ctypes.c_void_p()
+                                if x11.XGetWindowProperty(dpy, root, pa, 0, 1, 0, 33, ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pr)) == 0 and pr.value:
+                                    if ni.value >= 1:
+                                        pwin = ctypes.cast(pr, ctypes.POINTER(ctypes.c_ulong)).contents.value
+                                        if pwin:
+                                            _send_cm(pwin, b"_LUNAR_PANEL_ACTION", 12, 0)
+                                    x11.XFree(pr)
+                                x11.XFlush(dpy)
+                            finally:
+                                x11.XCloseDisplay(dpy)
+                    except Exception:
+                        pass
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/notify":
+                title = str(body.get("title", "Lunar DE Connect")).strip()[:100]
+                msg = str(body.get("message", "")).strip()[:280]
+                if shutil.which("notify-send"):
+                    subprocess.Popen(["notify-send", "-a", "Lunar Connect", title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._send_json(200, {"ok": True})
+                return
+
+            if path == "/notifications/dismiss":
+                try:
+                    nid = int(body.get("id", 0))
+                except (TypeError, ValueError):
+                    nid = 0
+                if nid <= 0:
+                    self._send_json(400, {"ok": False, "error": "invalid_id"})
+                    return
+                nst = notify_ipc_call({"cmd": "dismiss", "id": nid})
+                self._send_json(200, {"ok": True, **nst})
+                return
+
+            if path == "/notifications/clear":
+                nst = notify_ipc_call({"cmd": "clear_all"})
+                self._send_json(200, {"ok": True, **nst})
+                return
+
+            if path == "/notifications/dnd":
+                dnd_val = bool(body.get("dnd", False))
+                nst = notify_ipc_call({"cmd": "set_dnd", "dnd": dnd_val})
+                self._send_json(200, {"ok": True, **nst})
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+    class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = ReuseThreadingHTTPServer(("0.0.0.0", port), ConnectHandler)
+    server.timeout = 0.5
+
+    def handle_sig(_s: int, _f: Any) -> None:
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        server.serve_forever()
+    finally:
+        stop_event.set()
+        server.server_close()
+        fast_x11.close()
+        try:
+            if pid_file_path().is_file() and pid_file_path().read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def _find_daemon_pids() -> list[int]:
+    my_pid = os.getpid()
+    my_uid = os.getuid()
+    found: set[int] = set()
+    pf = pid_file_path()
+    if pf.is_file():
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            if pid > 1 and pid != my_pid:
+                os.kill(pid, 0)
+                found.add(pid)
+        except Exception:
+            pass
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != my_uid:
+                    continue
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if "lunar-connect" in cmd and " daemon" in cmd:
+                    found.add(pid)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return sorted(found)
+
+
+def read_running_pid() -> int:
+    pf = pid_file_path()
+    if pf.is_file():
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            os.kill(pid, 0)
+            return pid
+        except Exception:
+            pf.unlink(missing_ok=True)
+    pids = _find_daemon_pids()
+    return pids[0] if pids else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lunar DE Connect companion daemon")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_d = sub.add_parser("daemon", help="Run daemon in foreground")
+    p_d.add_argument("--port", type=int, default=0)
+    p_d.add_argument("--remote-url", default="")
+
+    p_st = sub.add_parser("start", help="Start daemon in background")
+    p_st.add_argument("--port", type=int, default=0)
+    p_st.add_argument("--remote-url", default="")
+
+    sub.add_parser("stop", help="Stop background daemon")
+
+    p_stat = sub.add_parser("status", help="Show daemon status")
+    p_stat.add_argument("--json", action="store_true")
+
+    p_pi = sub.add_parser("pair-info", help="Print pairing PIN, URI and paired devices")
+    p_pi.add_argument("--json", action="store_true")
+
+    p_ts = sub.add_parser("tailscale-info", help="Show live Tailscale mesh connectivity details")
+    p_ts.add_argument("--json", action="store_true")
+
+    sub.add_parser("rotate-pin", help="Generate a fresh 6-digit pairing PIN")
+    p_qr = sub.add_parser("qr-svg", help="Output pairing QR code SVG")
+    p_qr.add_argument("--tailscale", action="store_true")
+
+    args = parser.parse_args(argv)
+    _enabled, cfg_port, cfg_remote_url = read_connect_settings()
+    port = getattr(args, "port", 0) or cfg_port
+    remote_url = (getattr(args, "remote_url", "") or cfg_remote_url).strip().rstrip("/")
+
+    if args.cmd == "daemon":
+        return run_daemon(port, remote_url=remote_url)
+
+    if args.cmd == "start":
+        pid = read_running_pid()
+        if pid:
+            print(f"lunar-connect already running (pid {pid})")
+            return 0
+        cmd = [sys.executable, str(Path(__file__).resolve()), "daemon", "--port", str(port)]
+        if remote_url:
+            cmd.extend(["--remote-url", remote_url])
+        log_path = runtime_dir() / f"lunar-connect-{os.getuid()}.log"
+        with open(log_path, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        print(f"lunar-connect started (pid {proc.pid}, port {port})")
+        return 0
+
+    if args.cmd == "stop":
+        pids = _find_daemon_pids()
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if pids:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                alive = []
+                for pid in pids:
+                    try:
+                        os.kill(pid, 0)
+                        alive.append(pid)
+                    except OSError:
+                        pass
+                if not alive:
+                    break
+                time.sleep(0.05)
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        pid_file_path().unlink(missing_ok=True)
+        print("lunar-connect stopped")
+        return 0
+
+    if args.cmd == "rotate-pin":
+        store = load_or_create_store()
+        store["pin"] = f"{secrets.randbelow(900000) + 100000}"
+        save_store(store)
+        print(store["pin"])
+        return 0
+
+    if args.cmd == "qr-svg":
+        store = load_or_create_store()
+        print(qr_svg_string(pair_uri_for(store, port, remote_url=remote_url, prefer_tailscale=bool(getattr(args, "tailscale", False)))))
+        return 0
+
+    if args.cmd == "tailscale-info":
+        ts = get_tailscale_info(force_refresh=True)
+        if args.json:
+            print(json.dumps(ts))
+        else:
+            for k, v in ts.items():
+                print(f"{k}: {v}")
+        return 0
+
+    if args.cmd == "pair-info":
+        store = load_or_create_store()
+        ep = build_endpoints(port, remote_url=remote_url)
+        uri = pair_uri_for(store, port, remote_url=remote_url, prefer_tailscale=False)
+        ts_uri = pair_uri_for(store, port, remote_url=remote_url, prefer_tailscale=True) if ep["tailscale_ip"] else ""
+        out = {
+            "pin": store["pin"],
+            "device_id": store["device_id"],
+            "hostname": socket.gethostname(),
+            "ip": ep["lan_ip"],
+            "port": port,
+            "tailscale_ip": ep["tailscale_ip"],
+            "tailscale_dns": ep["tailscale_dns"],
+            "tailscale_running": ep["tailscale_running"],
+            "tailscale_available": ep["tailscale_available"],
+            "tailscale_peers": ep["peers"],
+            "remote_url": ep["remote_url"],
+            "uri": uri,
+            "tailscale_uri": ts_uri,
+            "paired_count": len(store.get("tokens", {})),
+            "running": read_running_pid() > 0,
+        }
+        if args.json:
+            print(json.dumps(out))
+        else:
+            for k, v in out.items():
+                print(f"{k}: {v}")
+        return 0
+
+    # Default / status
+    pid = read_running_pid()
+    store = load_or_create_store()
+    ep = build_endpoints(port, remote_url=remote_url)
+    out = {
+        "running": pid > 0,
+        "pid": pid,
+        "port": port,
+        "ip": ep["lan_ip"],
+        "tailscale_ip": ep["tailscale_ip"],
+        "tailscale_dns": ep["tailscale_dns"],
+        "tailscale_running": ep["tailscale_running"],
+        "remote_url": ep["remote_url"],
+        "pin": store["pin"],
+        "paired_count": len(store.get("tokens", {})),
+    }
+    if getattr(args, "json", False) or args.cmd == "status":
+        print(json.dumps(out) if getattr(args, "json", False) else f"running={out['running']} pid={pid} port={port} ip={out['ip']}")
+    else:
+        parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

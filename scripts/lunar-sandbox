@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Lunar Sandbox — Isolated Xephyr VM showcase runner for Testing Lunar DE safely."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+SCENARIOS: list[dict[str, Any]] = [
+    {
+        "id": "whats_new_v119",
+        "title": "What's New in v1.0.20 Tour",
+        "category": "Showcase",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Starts Neon Cyber Rain live wallpaper, enables translucent Glass Taskbar, launches Cyber Lunar Terminal, and opens About v1.0.20.",
+    },
+    {
+        "id": "live_wallpapers_new",
+        "title": "32 Live Wallpapers & Picker",
+        "category": "Wallpapers",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Applies new live wallpaper #20 Hyperspace Warp and opens the Appearance -> Live (32+) Picker in the sandbox panel.",
+    },
+    {
+        "id": "per_monitor_pause",
+        "title": "Per-Monitor Fullscreen Pause",
+        "category": "Multi-Monitor",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 2,
+        "description": "Launches a 2-head sandbox: maximizing/fullscreening on Monitor 1 pauses ONLY Monitor 1 while Monitor 2 stays animated.",
+    },
+    {
+        "id": "frosted_app_grid",
+        "title": "Frosted Live App Menu & Glass Bar",
+        "category": "Compositor",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Activates Deep Bioluminescence live wallpaper with translucent panel style and opens the Frosted Super Full-Screen App Grid.",
+    },
+    {
+        "id": "lunar_terminal_skin",
+        "title": "Lunar Terminal (5 Custom Skins)",
+        "category": "Apps",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Opens multiple skinned Lunar Terminal windows showcasing Aurora & Cyber RGBA transparency and custom prompt.",
+    },
+    {
+        "id": "connect_demo",
+        "title": "Lunar DE Connect (QR & Android API)",
+        "category": "Mobile",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Starts the sandbox Lunar Connect daemon and opens Lunar Settings -> Connect tab with scannable QR code & PIN.",
+    },
+    {
+        "id": "ai_capabilities",
+        "title": "Expanded AI & Background Tooling",
+        "category": "AI",
+        "is_new": True,
+        "badge": "NEW IN v1.0.20",
+        "recommended_monitors": 1,
+        "description": "Demonstrates new AI automation: settings control, background capture readiness, and desktop file/folder creation inside sandbox.",
+    },
+    {
+        "id": "layouts_and_aero_snap",
+        "title": "6 Panel Layouts & Aero Snap",
+        "category": "Core DE",
+        "is_new": False,
+        "badge": "CORE DE",
+        "recommended_monitors": 1,
+        "description": "Opens two demo windows snapped side-by-side and displays Appearance -> 6 Panel Layouts switcher.",
+    },
+    {
+        "id": "bg_virtual_input",
+        "title": "Background App Virtual Input (lunar-win)",
+        "category": "Core DE",
+        "is_new": False,
+        "badge": "CORE DE",
+        "recommended_monitors": 1,
+        "description": "Types text into a background sandbox window via lunar-win while keeping another window focused in the foreground.",
+    },
+    {
+        "id": "bg_apps_and_palette",
+        "title": "Alt+F2 Palette & Background Apps",
+        "category": "Core DE",
+        "is_new": False,
+        "badge": "CORE DE",
+        "recommended_monitors": 1,
+        "description": "Opens Command Palette (Alt+F2) and Background Apps quick-close tray drawer.",
+    },
+    {
+        "id": "desktop_icons_borders",
+        "title": "Desktop Icons, Folders & Borderless Windows",
+        "category": "Core DE",
+        "is_new": False,
+        "badge": "CORE DE",
+        "recommended_monitors": 1,
+        "description": "Creates sample Desktop folders/files inside the ephemeral sandbox HOME and previews borderless windows.",
+    },
+]
+
+
+def sandbox_dir() -> Path:
+    return Path(f"/tmp/lunar-sandbox-{os.getuid()}")
+
+
+def sock_path() -> Path:
+    return sandbox_dir() / "control.sock"
+
+
+def state_path() -> Path:
+    return sandbox_dir() / "state.json"
+
+
+def resolve_bin(name: str) -> str:
+    here = Path(__file__).resolve()
+    root = here.parent.parent
+    cands = [
+        root / "build" / name,
+        here.parent / name,
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+        Path("/home/lunar/Lunar_DE/build") / name,
+        Path("/home/lunar/Lunar_DE/scripts") / name,
+    ]
+    for c in cands:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return shutil.which(name) or name
+
+
+def find_picom_conf() -> str:
+    here = Path(__file__).resolve()
+    for c in (
+        here.parent.parent / "config" / "picom.conf",
+        Path("/usr/share/lunar-de/config/picom.conf"),
+        Path("/etc/lunar-de/picom.conf"),
+        Path("/home/lunar/Lunar_DE/config/picom.conf"),
+    ):
+        if c.is_file():
+            return str(c)
+    return ""
+
+
+def find_free_display(start: int = 12, end: int = 39) -> int:
+    for d in range(start, end + 1):
+        if Path(f"/tmp/.X11-unix/X{d}").exists() or Path(f"/tmp/.X{d}-lock").exists():
+            continue
+        return d
+    return 19
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_state() -> dict[str, Any]:
+    sp = state_path()
+    if not sp.is_file():
+        return {"running": False}
+    try:
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        if not is_pid_alive(int(st.get("supervisor_pid", 0))) or not is_pid_alive(int(st.get("xephyr_pid", 0))):
+            return {"running": False}
+        st["running"] = True
+        return st
+    except Exception:
+        return {"running": False}
+
+
+def sandbox_env(disp_str: str) -> dict[str, str]:
+    sd = sandbox_dir()
+    env = os.environ.copy()
+    env["DISPLAY"] = disp_str
+    env["HOME"] = str(sd / "home")
+    env["XDG_CONFIG_HOME"] = str(sd / "xdg_config")
+    env["XDG_CACHE_HOME"] = str(sd / "xdg_cache")
+    env["XDG_DATA_HOME"] = str(sd / "xdg_data")
+    env["LUNAR_LIVE_TMP_DIR"] = str(sd / "tmp")
+    env["LUNAR_XEPHYR"] = "1"
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    return env
+
+
+_X11_ERR_CB: Any = None
+
+
+def send_panel_action(disp_str: str, action: int, arg1: int = 0) -> None:
+    global _X11_ERR_CB
+    try:
+        xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        if _X11_ERR_CB is None:
+            err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
+            xlib.XSetErrorHandler.argtypes = [err_cb_type]
+            xlib.XSetErrorHandler.restype = ctypes.c_void_p
+            xlib.XSetErrorHandler(_X11_ERR_CB)
+        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xlib.XOpenDisplay.restype = ctypes.c_void_p
+        xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+        xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        xlib.XInternAtom.restype = ctypes.c_ulong
+        xlib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        xlib.XGetWindowProperty.restype = ctypes.c_int
+        xlib.XFree.argtypes = [ctypes.c_void_p]
+        xlib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        xlib.XFlush.argtypes = [ctypes.c_void_p]
+        xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class _Data(ctypes.Union):
+            _fields_ = [("l", ctypes.c_long * 5)]
+
+        class _Ev(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong), ("format", ctypes.c_int), ("data", _Data),
+            ]
+
+        dpy = xlib.XOpenDisplay(disp_str.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = xlib.XDefaultRootWindow(dpy)
+            pprop = xlib.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+            pact = xlib.XInternAtom(dpy, b"_LUNAR_PANEL_ACTION", 0)
+            wm_act = xlib.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+            at, af, ni, aft = ctypes.c_ulong(0), ctypes.c_int(0), ctypes.c_ulong(0), ctypes.c_ulong(0)
+            pdata = ctypes.c_void_p(0)
+            if xlib.XGetWindowProperty(dpy, root, pprop, 0, 1, 0, 0, ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(aft), ctypes.byref(pdata)) == 0 and pdata.value:
+                pwin = int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0])
+                xlib.XFree(pdata)
+                if pwin:
+                    ev = _Ev()
+                    ev.type = 33
+                    ev.display = dpy
+                    ev.window = pwin
+                    ev.message_type = pact
+                    ev.format = 32
+                    ev.data.l[0] = action
+                    ev.data.l[1] = arg1
+                    xlib.XSendEvent(dpy, pwin, 0, 0, ctypes.byref(ev))
+            if action == 12:
+                ev2 = _Ev()
+                ev2.type = 33
+                ev2.display = dpy
+                ev2.window = root
+                ev2.message_type = wm_act
+                ev2.format = 32
+                ev2.data.l[0] = 6  # kWmReloadSettings
+                xlib.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev2))
+            xlib.XFlush(dpy)
+        finally:
+            xlib.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def update_sandbox_ini(env: dict[str, str], updates: dict[str, str]) -> None:
+    ini = Path(env["XDG_CONFIG_HOME"]) / "lunar-de" / "settings.ini"
+    ini.parent.mkdir(parents=True, exist_ok=True)
+    raw_lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines() if ini.is_file() else []
+    norm_updates = {k.strip().lower(): str(v).strip() for k, v in updates.items()}
+    seen: set[str] = set()
+    out_lines: list[str] = []
+    for ln in raw_lines:
+        s = ln.strip()
+        if s and not s.startswith(("#", ";", "[")) and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            if k in norm_updates:
+                out_lines.append(f"{k}={norm_updates[k]}")
+                seen.add(k)
+                continue
+        out_lines.append(ln)
+    for k, v in norm_updates.items():
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+    tmp = ini.with_name(f"{ini.name}.tmp.{os.getpid()}")
+    tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, ini)
+
+
+def run_demo_window(title: str, subtitle: str, fullscreen: bool = False, width: int = 560, height: int = 360) -> int:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_title(title)
+    win.set_default_size(width, height)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box.set_margin_top(20)
+    box.set_margin_bottom(20)
+    box.set_margin_start(20)
+    box.set_margin_end(20)
+    lbl = Gtk.Label()
+    lbl.set_markup(f"<big><b>{title}</b></big>\n<span foreground='#94a3b8'>{subtitle}</span>")
+    lbl.set_line_wrap(True)
+    box.pack_start(lbl, False, False, 0)
+    tv = Gtk.TextView()
+    tv.get_buffer().set_text("Sandbox target buffer — virtual input arrives here safely:\n")
+    scr = Gtk.ScrolledWindow()
+    scr.set_min_content_height(160)
+    scr.add(tv)
+    box.pack_start(scr, True, True, 0)
+    fs_btn = Gtk.Button(label="Toggle Fullscreen")
+    fs_state = {"fs": fullscreen}
+    def on_fs(_b: Any) -> None:
+        if fs_state["fs"]:
+            win.unfullscreen()
+            fs_state["fs"] = False
+        else:
+            win.fullscreen()
+            fs_state["fs"] = True
+    fs_btn.connect("clicked", on_fs)
+    box.pack_start(fs_btn, False, False, 0)
+    win.add(box)
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+    win.show_all()
+    if fullscreen:
+        win.fullscreen()
+    Gtk.main()
+    return 0
+
+
+def execute_scenario_inside(scenario_id: str, env: dict[str, str], spawned_demos: list[subprocess.Popen[bytes]]) -> dict[str, Any]:
+    disp = env["DISPLAY"]
+    lwp = resolve_bin("lunar-live-wallpaper")
+    lterm = resolve_bin("lunar-terminal")
+    lsettings = resolve_bin("lunar-settings")
+    lwin = resolve_bin("lunar-win")
+    self_py = str(Path(__file__).resolve())
+
+    def spawn(cmd: list[str]) -> subprocess.Popen[bytes]:
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        spawned_demos.append(p)
+        return p
+
+    if scenario_id == "whats_new_v119":
+        update_sandbox_ini(env, {"panel_live_wallpaper_style": "true", "terminal_theme": "cyber"})
+        send_panel_action(disp, 12)
+        spawn([lwp, "start", "18_neon_cyber_rain"])
+        spawn([lterm, "--theme", "cyber"])
+        spawn([lsettings, "--page", "about"])
+    elif scenario_id == "live_wallpapers_new":
+        update_sandbox_ini(env, {"panel_live_wallpaper_style": "true"})
+        spawn([lwp, "start", "20_hyperspace_warp"])
+        time.sleep(0.4)
+        send_panel_action(disp, 5)
+    elif scenario_id == "per_monitor_pause":
+        spawn([lwp, "start", "17_arctic_snowfall"])
+        time.sleep(0.4)
+        spawn([sys.executable, self_py, "--demo-window", "Monitor 1 Occluder (Sandbox)", "Fullscreen here pauses ONLY Monitor 1 live wallpaper while Monitor 2 stays active.", "--fullscreen"])
+    elif scenario_id == "frosted_app_grid":
+        update_sandbox_ini(env, {"panel_live_wallpaper_style": "true"})
+        send_panel_action(disp, 12)
+        spawn([lwp, "start", "08_deep_bioluminescence"])
+        time.sleep(0.6)
+        send_panel_action(disp, 10)
+    elif scenario_id == "lunar_terminal_skin":
+        spawn([lterm, "--theme", "aurora", "--opacity", "88"])
+        spawn([lterm, "--theme", "midnight", "--opacity", "92"])
+    elif scenario_id == "connect_demo":
+        update_sandbox_ini(env, {"connect_enabled": "true", "connect_port": "17261"})
+        lc = resolve_bin("lunar-connect")
+        spawn([lc, "daemon", "--port", "17261"])
+        time.sleep(0.3)
+        spawn([lsettings, "--page", "connect"])
+    elif scenario_id == "ai_capabilities":
+        desk = Path(env["HOME"]) / "Desktop"
+        desk.mkdir(parents=True, exist_ok=True)
+        (desk / "ai_sandbox_note.txt").write_text("Created inside isolated Lunar Sandbox VM!\n", encoding="utf-8")
+        spawn([lterm, "--theme", "frost", "-e", "bash", "-c", f"{resolve_bin('lunar-live-wallpaper')} list; read -n 1 -s -p 'Press key to close...'"])
+    elif scenario_id == "layouts_and_aero_snap":
+        spawn([sys.executable, self_py, "--demo-window", "Left Tile Demo", "Use Super+Left / Super+Right to snap windows."])
+        time.sleep(0.25)
+        send_panel_action(disp, 8)
+    elif scenario_id == "bg_virtual_input":
+        spawn([sys.executable, self_py, "--demo-window", "Background Target App", "Watch virtual keystrokes appear here WITHOUT stealing foreground focus!"])
+        spawn([sys.executable, self_py, "--demo-window", "Foreground Work App", "Keep typing/working here while lunar-win drives the background window."])
+        time.sleep(0.9)
+        subprocess.run([lwin, "type", "Background Target App", "Hello from lunar-win in background!"], env=env, check=False)
+    elif scenario_id == "bg_apps_and_palette":
+        send_panel_action(disp, 13)
+        time.sleep(0.2)
+        send_panel_action(disp, 9)
+    elif scenario_id == "desktop_icons_borders":
+        desk = Path(env["HOME"]) / "Desktop"
+        (desk / "Sandbox Project").mkdir(parents=True, exist_ok=True)
+        (desk / "readme.txt").write_text("Sandbox Desktop test file\n", encoding="utf-8")
+        update_sandbox_ini(env, {"show_window_borders": "false"})
+        send_panel_action(disp, 12)
+        spawn([sys.executable, self_py, "--demo-window", "Borderless Window Demo", "Window borders toggled off cleanly inside sandbox."])
+    else:
+        return {"ok": False, "error": f"Unknown scenario '{scenario_id}'"}
+    return {"ok": True, "scenario": scenario_id, "display": disp}
+
+
+def start_supervisor(monitors: int, initial_scenario: str | None) -> int:
+    sd = sandbox_dir()
+    if sd.exists():
+        shutil.rmtree(sd, ignore_errors=True)
+    for sub in ("home/Desktop", "xdg_config/lunar-de", "xdg_cache", "xdg_data", "tmp", "logs"):
+        (sd / sub).mkdir(parents=True, exist_ok=True)
+
+    d_num = find_free_display()
+    disp_str = f":{d_num}"
+    env = sandbox_env(disp_str)
+
+    # Default clean sandbox settings
+    update_sandbox_ini(env, {
+        "panel_layout": "taskbar",
+        "accent_color": "sky",
+        "panel_live_wallpaper_style": "true",
+        "live_wallpaper_enabled": "false",
+    })
+
+    xephyr_cmd = ["Xephyr", disp_str, "-ac", "-noreset"]
+    if monitors >= 2:
+        xephyr_cmd += ["-screen", "1720x560"]
+    else:
+        xephyr_cmd += ["-screen", "1280x720"]
+
+    with open(sd / "logs" / "xephyr.log", "wb") as lf:
+        xephyr_proc = subprocess.Popen(
+            xephyr_cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+        )
+
+    ready = False
+    for _ in range(40):
+        time.sleep(0.15)
+        if xephyr_proc.poll() is not None:
+            break
+        if subprocess.run(["xdpyinfo", "-display", disp_str], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            ready = True
+            break
+
+    if not ready:
+        xephyr_proc.terminate()
+        sys.stderr.write("lunar-sandbox: Xephyr failed to initialize\n")
+        return 1
+
+    if monitors >= 2 and shutil.which("xrandr"):
+        subprocess.run(
+            ["xrandr", "--display", disp_str, "--setmonitor", "LUNAR-LEFT", "860/228x560/148+0+0", "screen"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        subprocess.run(
+            ["xrandr", "--display", disp_str, "--setmonitor", "LUNAR-RIGHT", "860/228x560/148+860+0", "none"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+
+    procs: list[subprocess.Popen[bytes]] = [xephyr_proc]
+    demos: list[subprocess.Popen[bytes]] = []
+
+    pconf = find_picom_conf()
+    if shutil.which("picom") and pconf:
+        with open(sd / "logs" / "picom.log", "wb") as lf:
+            procs.append(subprocess.Popen(
+                ["picom", "--config", pconf, "--backend", "xrender", "--no-vsync"],
+                env=env, stdout=lf, stderr=subprocess.STDOUT,
+            ))
+        time.sleep(0.2)
+
+    with open(sd / "logs" / "wm.log", "wb") as lf:
+        procs.append(subprocess.Popen(
+            [resolve_bin("lunar-wm")], env=env,
+            stdout=lf, stderr=subprocess.STDOUT,
+        ))
+    time.sleep(0.25)
+    with open(sd / "logs" / "panel.log", "wb") as lf:
+        procs.append(subprocess.Popen(
+            [resolve_bin("lunar-panel")], env=env,
+            stdout=lf, stderr=subprocess.STDOUT,
+        ))
+    time.sleep(0.35)
+
+    st = {
+        "running": True,
+        "display": disp_str,
+        "monitors": monitors,
+        "supervisor_pid": os.getpid(),
+        "xephyr_pid": xephyr_proc.pid,
+        "sandbox_dir": str(sd),
+    }
+    state_path().write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+    if initial_scenario:
+        execute_scenario_inside(initial_scenario, env, demos)
+
+    sp = sock_path()
+    sp.unlink(missing_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sp))
+    srv.listen(8)
+    srv.settimeout(0.5)
+
+    stop_flag = threading.Event()
+
+    def handle_sig(_s: int, _f: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        while not stop_flag.is_set():
+            if xephyr_proc.poll() is not None:
+                break
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                req = json.loads(conn.recv(4096).decode("utf-8") or "{}")
+                sc = str(req.get("scenario", "")).strip()
+                res = execute_scenario_inside(sc, env, demos)
+                conn.sendall((json.dumps(res) + "\n").encode("utf-8"))
+            except Exception as exc:
+                try:
+                    conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+    finally:
+        srv.close()
+        sp.unlink(missing_ok=True)
+        try:
+            subprocess.run(
+                [resolve_bin("lunar-live-wallpaper"), "stop"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False,
+            )
+        except Exception:
+            pass
+        for p in demos + list(reversed(procs)):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=0.6)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+        shutil.rmtree(sd, ignore_errors=True)
+    return 0
+
+
+def stop_sandbox() -> None:
+    st = read_state()
+    pid = int(st.get("supervisor_pid", 0) or 0)
+    if pid > 1:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                if not is_pid_alive(pid):
+                    break
+                time.sleep(0.1)
+        except OSError:
+            pass
+    shutil.rmtree(sandbox_dir(), ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Support hidden internal --demo-window mode
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "--demo-window":
+        title = argv[1] if len(argv) > 1 else "Lunar Sandbox Demo"
+        sub = argv[2] if len(argv) > 2 else "Isolated VM showcase window"
+        fs = "--fullscreen" in argv
+        return run_demo_window(title, sub, fullscreen=fs)
+
+    parser = argparse.ArgumentParser(description="Lunar DE Isolated Testing Sandbox VM")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_sc = sub.add_parser("scenarios", help="List available showcase scenarios")
+    p_sc.add_argument("--json", action="store_true")
+    p_sc.add_argument("--latest-only", action="store_true")
+
+    p_st = sub.add_parser("start", help="Launch isolated sandbox Xephyr VM")
+    p_st.add_argument("--monitors", type=int, default=1, choices=[1, 2])
+    p_st.add_argument("--latest-only", action="store_true")
+    p_st.add_argument("--scenario", default="")
+    p_st.add_argument("--foreground", action="store_true")
+
+    p_run = sub.add_parser("run", help="Trigger a scenario inside running sandbox (auto-starts if stopped)")
+    p_run.add_argument("scenario_id")
+    p_run.add_argument("--monitors", type=int, default=1, choices=[1, 2])
+
+    p_stat = sub.add_parser("status", help="Inspect sandbox VM state")
+    p_stat.add_argument("--json", action="store_true")
+
+    sub.add_parser("stop", help="Stop sandbox VM cleanly")
+    p_rst = sub.add_parser("reset", help="Reset sandbox VM environment")
+    p_rst.add_argument("--monitors", type=int, default=1, choices=[1, 2])
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "scenarios":
+        items = [s for s in SCENARIOS if not args.latest_only or s["is_new"]]
+        if args.json:
+            print(json.dumps({
+                "total": len(SCENARIOS),
+                "new_count": sum(1 for s in SCENARIOS if s["is_new"]),
+                "scenarios": items,
+            }, indent=2))
+        else:
+            for s in items:
+                tag = "[NEW v1.0.20]" if s["is_new"] else "[Core]       "
+                print(f"{s['id']:<24} {tag}  {s['title']}")
+        return 0
+
+    if args.cmd == "status":
+        st = read_state()
+        if args.json:
+            print(json.dumps(st))
+        else:
+            print(f"running={st.get('running')} display={st.get('display', '')} monitors={st.get('monitors', 0)}")
+        return 0
+
+    if args.cmd == "stop":
+        stop_sandbox()
+        print(json.dumps({"ok": True, "stopped": True}))
+        return 0
+
+    if args.cmd == "reset":
+        stop_sandbox()
+        args.cmd = "start"
+        args.scenario = ""
+        args.foreground = False
+
+    if args.cmd == "start":
+        if args.foreground:
+            return start_supervisor(args.monitors, args.scenario or None)
+        cur = read_state()
+        if cur.get("running") and int(cur.get("monitors", 1)) == args.monitors:
+            if args.scenario:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3.0)
+                    s.connect(str(sock_path()))
+                    s.sendall((json.dumps({"scenario": args.scenario}) + "\n").encode("utf-8"))
+                    print(s.recv(4096).decode("utf-8").strip())
+            else:
+                print(json.dumps(cur))
+            return 0
+        if cur.get("running"):
+            stop_sandbox()
+        cmd = [sys.executable, str(Path(__file__).resolve()), "start", "--foreground", "--monitors", str(args.monitors)]
+        if args.scenario:
+            cmd += ["--scenario", args.scenario]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(35):
+            time.sleep(0.15)
+            st = read_state()
+            if st.get("running"):
+                print(json.dumps(st))
+                return 0
+        print(json.dumps({"ok": False, "error": "Sandbox startup timeout"}))
+        return 1
+
+    if args.cmd == "run":
+        sc_info = next((s for s in SCENARIOS if s["id"] == args.scenario_id), None)
+        want_mon = max(args.monitors, int(sc_info.get("recommended_monitors", 1))) if sc_info else args.monitors
+        cur = read_state()
+        if not cur.get("running") or (sc_info and int(cur.get("monitors", 1)) < want_mon):
+            rc = main(["start", "--monitors", str(want_mon), "--scenario", args.scenario_id])
+            return rc
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(4.0)
+                s.connect(str(sock_path()))
+                s.sendall((json.dumps({"scenario": args.scenario_id}) + "\n").encode("utf-8"))
+                print(s.recv(4096).decode("utf-8").strip())
+                return 0
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 1
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

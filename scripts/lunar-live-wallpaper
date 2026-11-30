@@ -1,0 +1,1620 @@
+#!/usr/bin/env python3
+"""Built-in Live Wallpaper Service for Lunar DE (WebKit2 HTML/Canvas/WebGL + MPV video)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+
+VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".ogv", ".gif", ".m3u", ".m3u8", ".mpv"}
+HTML_EXTS = {".html", ".htm"}
+
+
+def display_tag() -> str:
+    disp = os.environ.get("DISPLAY", ":0")
+    if ":" in disp:
+        disp = disp.split(":", 1)[1]
+    if "." in disp:
+        disp = disp.split(".", 1)[0]
+    clean = "".join(c for c in disp if c.isalnum() or c in "-_")
+    return clean or "0"
+
+
+def pid_file_path() -> Path:
+    return Path(f"/tmp/lunar-live-wallpaper-{display_tag()}.pid")
+
+
+def state_file_path() -> Path:
+    return Path(f"/tmp/lunar-live-wallpaper-{display_tag()}.json")
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "lunar-de"
+    return Path.home() / ".config" / "lunar-de"
+
+
+def custom_live_dir() -> Path:
+    return config_dir() / "live-wallpapers"
+
+
+def bundled_live_dirs() -> list[Path]:
+    return [
+        Path(__file__).resolve().parent.parent / "assets" / "live-wallpapers",
+        Path("/usr/share/lunar-de/assets/live-wallpapers"),
+        Path("/usr/local/share/lunar-de/assets/live-wallpapers"),
+    ]
+
+
+def user_live_dirs() -> list[Path]:
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    data_dir = (Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")) / "lunar-de" / "live-wallpapers"
+    return [custom_live_dir(), data_dir]
+
+
+def read_settings_map() -> dict[str, str]:
+    p = config_dir() / "settings.ini"
+    out: dict[str, str] = {}
+    if not p.exists():
+        return out
+    try:
+        for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";", "[")) or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    except Exception:
+        pass
+    return out
+
+
+def update_settings_keys(updates: dict[str, str]) -> None:
+    cdir = config_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    ini_path = cdir / "settings.ini"
+    lines: list[str] = []
+    if ini_path.exists():
+        lines = ini_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if s and not s.startswith(("#", ";", "[")) and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                seen.add(k)
+                continue
+        new_lines.append(raw)
+
+    for k, v in updates.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+
+    tmp = cdir / f"settings.ini.tmp.{os.getpid()}"
+    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, ini_path)
+
+
+def collect_live_wallpapers() -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def scan_root(root: Path, is_custom: bool) -> None:
+        if not root.is_dir():
+            return
+        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                mpath = entry / "manifest.json"
+                meta: dict[str, Any] = {}
+                if mpath.is_file():
+                    try:
+                        meta = json.loads(mpath.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                wid = str(meta.get("id") or entry.name)
+                if wid in seen_ids:
+                    continue
+                entry_rel = str(meta.get("entry") or "index.html")
+                source_url = str(meta.get("url") or "")
+                media_path = entry / entry_rel
+                if source_url:
+                    resolved = source_url
+                elif media_path.exists():
+                    resolved = str(media_path.resolve())
+                else:
+                    # Look for any media/html file inside dir
+                    found = next(
+                        (
+                            p
+                            for p in sorted(entry.iterdir())
+                            if p.is_file() and p.suffix.lower() in (HTML_EXTS | VIDEO_EXTS)
+                        ),
+                        None,
+                    )
+                    if not found:
+                        continue
+                    resolved = str(found.resolve())
+
+                mtype = str(meta.get("type") or "")
+                if not mtype:
+                    ext = Path(resolved.split("?", 1)[0]).suffix.lower()
+                    mtype = "video" if ext in VIDEO_EXTS else "html"
+
+                thumb = entry / str(meta.get("thumbnail") or "preview.png")
+                seen_ids.add(wid)
+                items.append(
+                    {
+                        "id": wid,
+                        "title": str(meta.get("title") or wid.replace("_", " ").title()),
+                        "category": str(meta.get("category") or ("Custom" if is_custom else "Bundled")),
+                        "description": str(meta.get("description") or ""),
+                        "type": mtype,
+                        "path": resolved,
+                        "dir": str(entry),
+                        "thumbnail": str(thumb) if thumb.is_file() else "",
+                        "custom": is_custom,
+                    }
+                )
+            elif entry.is_file():
+                ext = entry.suffix.lower()
+                if ext not in (HTML_EXTS | VIDEO_EXTS):
+                    continue
+                wid = f"custom_{entry.stem}"
+                if wid in seen_ids:
+                    continue
+                seen_ids.add(wid)
+                thumb_cand = entry.with_suffix(".png")
+                items.append(
+                    {
+                        "id": wid,
+                        "title": entry.stem.replace("_", " ").replace("-", " ").title(),
+                        "category": "Custom" if is_custom else "Bundled",
+                        "description": entry.name,
+                        "type": "video" if ext in VIDEO_EXTS else "html",
+                        "path": str(entry.resolve()),
+                        "dir": str(entry.parent),
+                        "thumbnail": str(thumb_cand) if thumb_cand.is_file() else "",
+                        "custom": is_custom,
+                    }
+                )
+
+    for b in bundled_live_dirs():
+        scan_root(b, False)
+    for u in user_live_dirs():
+        scan_root(u, True)
+    return items
+
+
+def resolve_source(source: str) -> dict[str, Any]:
+    src = source.strip()
+    catalog = collect_live_wallpapers()
+
+    if not src:
+        if catalog:
+            return catalog[0]
+        raise FileNotFoundError("No bundled or custom live wallpapers found")
+
+    # 1. Exact ID or case-insensitive title/ID match
+    low = src.lower()
+    for it in catalog:
+        if it["id"] == src or it["id"].lower() == low or it["title"].lower() == low:
+            return it
+
+    # 2. URL (http/https/file)
+    if src.startswith(("http://", "https://", "file://")):
+        clean_path = src
+        ext = Path(urllib.parse.urlparse(src).path).suffix.lower()
+        return {
+            "id": src,
+            "title": Path(urllib.parse.urlparse(src).path).name or src,
+            "category": "Custom",
+            "description": src,
+            "type": "video" if ext in VIDEO_EXTS else "html",
+            "path": clean_path,
+            "dir": "",
+            "thumbnail": "",
+            "custom": True,
+        }
+
+    # 3. Local file or directory path
+    p = Path(src).expanduser()
+    if not p.exists():
+        # Prefix match on catalog
+        for it in catalog:
+            if it["id"].lower().startswith(low) or low in it["title"].lower():
+                return it
+        raise FileNotFoundError(f"Live wallpaper not found: {src}")
+
+    if p.is_dir():
+        idx = p / "index.html"
+        target = idx if idx.is_file() else next(
+            (f for f in sorted(p.iterdir()) if f.is_file() and f.suffix.lower() in (HTML_EXTS | VIDEO_EXTS)),
+            None,
+        )
+        if not target:
+            raise FileNotFoundError(f"No HTML or video file inside directory: {p}")
+        p = target
+
+    ext = p.suffix.lower()
+    return {
+        "id": str(p.resolve()),
+        "title": p.stem.replace("_", " ").replace("-", " ").title(),
+        "category": "Custom",
+        "description": str(p.resolve()),
+        "type": "video" if ext in VIDEO_EXTS else "html",
+        "path": str(p.resolve()),
+        "dir": str(p.parent),
+        "thumbnail": "",
+        "custom": True,
+    }
+
+
+def detect_engine(item: dict[str, Any], requested: str) -> str:
+    req = (requested or "auto").strip().lower()
+    if req == "mpv":
+        return "mpv" if shutil.which("mpv") else "webkit"
+    if req == "webkit":
+        return "webkit"
+    # Auto: prefer mpv for video formats when mpv is installed; webkit for html/url
+    if item["type"] == "video":
+        return "mpv" if shutil.which("mpv") else "webkit"
+    return "webkit"
+
+
+class _XClientMessageData(ctypes.Union):
+    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", _XClientMessageData),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
+
+
+def notify_wm_reload_wallpaper() -> None:
+    disp = os.environ.get("DISPLAY", ":0")
+    try:
+        lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+        dpy = lib.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = lib.XDefaultRootWindow(dpy)
+            atom = lib.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+            ev = _XEvent()
+            ev.xclient.type = 33
+            ev.xclient.display = dpy
+            ev.xclient.window = root
+            ev.xclient.message_type = atom
+            ev.xclient.format = 32
+            ev.xclient.data.l[0] = 2  # kWmReloadWallpaper
+            lib.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+
+            # Also notify lunar-panel so taskbar strip & Frosted App Grid update immediately
+            panel_prop = lib.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+            panel_act = lib.XInternAtom(dpy, b"_LUNAR_PANEL_ACTION", 0)
+            at = ctypes.c_ulong(0)
+            af = ctypes.c_int(0)
+            ni = ctypes.c_ulong(0)
+            aft = ctypes.c_ulong(0)
+            pdata = ctypes.c_void_p(0)
+            if lib.XGetWindowProperty(
+                dpy, root, panel_prop, 0, 1, 0, 0,
+                ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(aft), ctypes.byref(pdata)
+            ) == 0 and pdata.value:
+                if ni.value >= 1 and af.value == 32:
+                    pwin = int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0])
+                    if pwin:
+                        pev = _XEvent()
+                        pev.xclient.type = 33
+                        pev.xclient.display = dpy
+                        pev.xclient.window = pwin
+                        pev.xclient.message_type = panel_act
+                        pev.xclient.format = 32
+                        pev.xclient.data.l[0] = 6  # kPanelReloadWallpaper
+                        lib.XSendEvent(dpy, pwin, 0, 0, ctypes.byref(pev))
+                lib.XFree(pdata)
+
+            lib.XFlush(dpy)
+        finally:
+            lib.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_running_pid() -> int:
+    pf = pid_file_path()
+    if not pf.is_file():
+        return 0
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except Exception:
+        return 0
+    if is_pid_alive(pid):
+        return pid
+    pf.unlink(missing_ok=True)
+    return 0
+
+
+@contextlib.contextmanager
+def _daemon_lock():
+    lock_path = f"/tmp/lunar-live-wallpaper-{display_tag()}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _find_foreground_pids_for_display() -> list[int]:
+    """Find any stray lunar-live-wallpaper --foreground processes on this DISPLAY."""
+    my_pid = os.getpid()
+    target_tag = display_tag()
+    found: list[int] = []
+    for entry in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            pid = int(entry.split("/")[2])
+        except (IndexError, ValueError):
+            continue
+        if pid == my_pid:
+            continue
+        try:
+            raw_cmd = Path(entry).read_bytes()
+        except OSError:
+            continue
+        args = [p.decode("utf-8", "ignore") for p in raw_cmd.split(b"\x00") if p]
+        if not any("lunar-live-wallpaper" in a for a in args) or "--foreground" not in args:
+            continue
+        try:
+            raw_env = Path(f"/proc/{pid}/environ").read_bytes()
+            disp = ":0"
+            for item in raw_env.split(b"\x00"):
+                if item.startswith(b"DISPLAY="):
+                    disp = item[8:].decode("utf-8", "ignore")
+                    break
+            d = disp.split(":", 1)[1] if ":" in disp else disp
+            d = d.split(".", 1)[0] if "." in d else d
+            clean = "".join(c for c in d if c.isalnum() or c in "-_") or "0"
+            if clean == target_tag:
+                found.append(pid)
+        except OSError:
+            continue
+    return found
+
+
+def _kill_pids(pids: list[int]) -> bool:
+    alive: list[int] = []
+    for p in pids:
+        if p > 1 and is_pid_alive(p):
+            try:
+                os.kill(p, signal.SIGTERM)
+                alive.append(p)
+            except OSError:
+                pass
+    if not alive:
+        return False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        alive = [p for p in alive if is_pid_alive(p)]
+        if not alive:
+            break
+        time.sleep(0.05)
+    for p in alive:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+    if alive:
+        time.sleep(0.05)
+    return True
+
+
+def _stop_daemon_unlocked(update_ini: bool = True) -> dict[str, Any]:
+    pids: list[int] = []
+    pid = read_running_pid()
+    if pid > 0:
+        pids.append(pid)
+    for stray in _find_foreground_pids_for_display():
+        if stray not in pids:
+            pids.append(stray)
+    stopped = _kill_pids(pids)
+    pid_file_path().unlink(missing_ok=True)
+    state_file_path().unlink(missing_ok=True)
+    for sock in glob.glob(f"/tmp/lunar-lw-mpv-{display_tag()}-*.sock"):
+        try:
+            os.unlink(sock)
+        except OSError:
+            pass
+    if update_ini:
+        update_settings_keys({"live_wallpaper_enabled": "false"})
+        notify_wm_reload_wallpaper()
+    return {"ok": True, "stopped": stopped}
+
+
+def stop_daemon(update_ini: bool = True) -> dict[str, Any]:
+    with _daemon_lock():
+        return _stop_daemon_unlocked(update_ini=update_ini)
+
+
+def _check_occluded_monitors(
+    lib: Any,
+    dpy: Any,
+    atoms: dict[str, int],
+    monitors: list[tuple[int, int, int, int]],
+) -> list[bool]:
+    result = [False] * max(1, len(monitors))
+    if not dpy:
+        return result
+    root = lib.XDefaultRootWindow(dpy)
+    actual_t = ctypes.c_ulong(0)
+    actual_f = ctypes.c_int(0)
+    n_items = ctypes.c_ulong(0)
+    after = ctypes.c_ulong(0)
+
+    def _window_is_withdrawn_or_iconic(wid: int) -> bool:
+        wm_state_atom = atoms.get("wm_state", 0)
+        if not wid or not wm_state_atom:
+            return False
+        d_ws = ctypes.c_void_p(0)
+        is_hidden_state = False
+        if lib.XGetWindowProperty(
+            dpy,
+            wid,
+            wm_state_atom,
+            0,
+            2,
+            0,
+            0,
+            ctypes.byref(actual_t),
+            ctypes.byref(actual_f),
+            ctypes.byref(n_items),
+            ctypes.byref(after),
+            ctypes.byref(d_ws),
+        ) == 0 and d_ws.value:
+            if actual_f.value == 32 and n_items.value >= 1:
+                ws = int(ctypes.cast(d_ws, ctypes.POINTER(ctypes.c_ulong))[0])
+                # ICCCM WM_STATE: 0 = WithdrawnState, 3 = IconicState
+                if ws in (0, 3):
+                    is_hidden_state = True
+            lib.XFree(d_ws)
+        return is_hidden_state
+
+    def _window_is_fs_or_max(wid: int) -> bool:
+        if not wid:
+            return False
+        data2 = ctypes.c_void_p(0)
+        rc2 = lib.XGetWindowProperty(
+            dpy,
+            wid,
+            atoms["state"],
+            0,
+            16,
+            0,
+            0,
+            ctypes.byref(actual_t),
+            ctypes.byref(actual_f),
+            ctypes.byref(n_items),
+            ctypes.byref(after),
+            ctypes.byref(data2),
+        )
+        has_fs = False
+        has_max_h = False
+        has_max_v = False
+        has_hidden = False
+        if rc2 == 0 and data2.value:
+            if actual_f.value == 32 and n_items.value > 0:
+                arr = ctypes.cast(data2, ctypes.POINTER(ctypes.c_ulong))
+                fs_atom = atoms["fs"]
+                max_h_atom = atoms.get("max_h", 0)
+                max_v_atom = atoms.get("max_v", 0)
+                hidden_atom = atoms.get("hidden", 0)
+                for i in range(n_items.value):
+                    v = arr[i]
+                    if v == fs_atom:
+                        has_fs = True
+                    elif max_h_atom and v == max_h_atom:
+                        has_max_h = True
+                    elif max_v_atom and v == max_v_atom:
+                        has_max_v = True
+                    elif hidden_atom and v == hidden_atom:
+                        has_hidden = True
+            lib.XFree(data2)
+        if has_hidden:
+            return False
+        return has_fs or (has_max_h and has_max_v)
+
+    def _window_root_geometry(wid: int) -> tuple[int, int, int, int] | None:
+        r_ret = ctypes.c_ulong(0)
+        gx = ctypes.c_int(0)
+        gy = ctypes.c_int(0)
+        gw = ctypes.c_uint(0)
+        gh = ctypes.c_uint(0)
+        bw = ctypes.c_uint(0)
+        dp = ctypes.c_uint(0)
+        if lib.XGetGeometry(
+            dpy, wid, ctypes.byref(r_ret),
+            ctypes.byref(gx), ctypes.byref(gy),
+            ctypes.byref(gw), ctypes.byref(gh),
+            ctypes.byref(bw), ctypes.byref(dp),
+        ) == 0:
+            return None
+        w, h = int(gw.value), int(gh.value)
+        if w <= 0 or h <= 0:
+            return None
+        rx = ctypes.c_int(0)
+        ry = ctypes.c_int(0)
+        child = ctypes.c_ulong(0)
+        if lib.XTranslateCoordinates(dpy, wid, root, 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child)) == 0:
+            return (int(gx.value), int(gy.value), w, h)
+        return (int(rx.value), int(ry.value), w, h)
+
+    data = ctypes.c_void_p(0)
+    rc = lib.XGetWindowProperty(
+        dpy, root, atoms["active"], 0, 1, 0, 0,
+        ctypes.byref(actual_t), ctypes.byref(actual_f),
+        ctypes.byref(n_items), ctypes.byref(after), ctypes.byref(data),
+    )
+    active_win = 0
+    if rc == 0 and data.value:
+        if n_items.value >= 1 and actual_f.value == 32:
+            active_win = int(ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[0])
+        lib.XFree(data)
+
+    cur_desk = -1
+    cur_desk_atom = atoms.get("cur_desk", 0)
+    wm_desk_atom = atoms.get("wm_desk", 0)
+    if cur_desk_atom:
+        d_cd = ctypes.c_void_p(0)
+        if lib.XGetWindowProperty(
+            dpy, root, cur_desk_atom, 0, 1, 0, 0,
+            ctypes.byref(actual_t), ctypes.byref(actual_f),
+            ctypes.byref(n_items), ctypes.byref(after), ctypes.byref(d_cd),
+        ) == 0 and d_cd.value:
+            if n_items.value >= 1 and actual_f.value == 32:
+                cur_desk = int(ctypes.cast(d_cd, ctypes.POINTER(ctypes.c_ulong))[0])
+            lib.XFree(d_cd)
+
+    clients_atom = atoms.get("clients", 0)
+    wids: list[int] = []
+    seen: set[int] = set()
+    if active_win:
+        wids.append(active_win)
+        seen.add(active_win)
+    if clients_atom:
+        d_cl = ctypes.c_void_p(0)
+        if lib.XGetWindowProperty(
+            dpy, root, clients_atom, 0, 256, 0, 0,
+            ctypes.byref(actual_t), ctypes.byref(actual_f),
+            ctypes.byref(n_items), ctypes.byref(after), ctypes.byref(d_cl),
+        ) == 0 and d_cl.value:
+            if actual_f.value == 32 and n_items.value > 0:
+                arr = ctypes.cast(d_cl, ctypes.POINTER(ctypes.c_ulong))
+                for i in range(n_items.value):
+                    wid = int(arr[i])
+                    if wid and wid not in seen:
+                        seen.add(wid)
+                        wids.append(wid)
+            lib.XFree(d_cl)
+
+    for wid in wids:
+        if cur_desk >= 0 and wm_desk_atom and wid != active_win:
+            d_wd = ctypes.c_void_p(0)
+            w_desk = cur_desk
+            if lib.XGetWindowProperty(
+                dpy, wid, wm_desk_atom, 0, 1, 0, 0,
+                ctypes.byref(actual_t), ctypes.byref(actual_f),
+                ctypes.byref(n_items), ctypes.byref(after), ctypes.byref(d_wd),
+            ) == 0 and d_wd.value:
+                if n_items.value >= 1 and actual_f.value == 32:
+                    w_desk = int(ctypes.cast(d_wd, ctypes.POINTER(ctypes.c_ulong))[0])
+                lib.XFree(d_wd)
+            if w_desk not in (cur_desk, 0xFFFFFFFF):
+                continue
+        if _window_is_withdrawn_or_iconic(wid):
+            continue
+        if not _window_is_fs_or_max(wid):
+            continue
+        if not monitors:
+            result[0] = True
+            break
+        rect = _window_root_geometry(wid)
+        if rect is None:
+            continue
+        wx, wy, ww, wh = rect
+        for idx, (mx, my, mw, mh) in enumerate(monitors):
+            if mw <= 0 or mh <= 0:
+                continue
+            ix = max(0, min(wx + ww, mx + mw) - max(wx, mx))
+            iy = max(0, min(wy + wh, my + mh) - max(wy, my))
+            if ix * iy >= int(0.55 * mw * mh):
+                result[idx] = True
+    return result
+
+
+def _mpv_ipc_set_pause(sock_path: str, paused: bool) -> None:
+    if not sock_path or not os.path.exists(sock_path):
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(sock_path)
+            payload = json.dumps({"command": ["set_property", "pause", bool(paused)]}) + "\n"
+            s.sendall(payload.encode("utf-8"))
+    except Exception:
+        pass
+
+
+def _eval_js(wv: Any, js: str) -> None:
+    if wv is None:
+        return
+    try:
+        if hasattr(wv, "evaluate_javascript"):
+            wv.evaluate_javascript(js, -1, None, None, None, None, None)
+        else:
+            wv.run_javascript(js, None, None, None)
+    except Exception:
+        pass
+
+
+def run_daemon(
+    source: str,
+    engine_pref: str,
+    mute: bool,
+    pause_fullscreen: bool,
+) -> int:
+    # Must configure environment BEFORE importing GTK / WebKit2!
+    os.environ["GDK_BACKEND"] = "x11"
+    is_xephyr = os.environ.get("LUNAR_XEPHYR") == "1"
+    has_nvidia = os.path.exists("/dev/nvidiactl") or os.path.exists("/sys/module/nvidia")
+    if has_nvidia or is_xephyr:
+        os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    if is_xephyr:
+        os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+
+    item = resolve_source(source)
+    engine = detect_engine(item, engine_pref)
+
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import Gdk, GdkX11, GLib, Gtk
+
+    WebKit2 = None
+    if engine == "webkit":
+        for ver in ("4.1", "4.0"):
+            try:
+                gi.require_version("WebKit2", ver)
+                from gi.repository import WebKit2 as _WK  # type: ignore
+                WebKit2 = _WK
+                break
+            except ValueError:
+                continue
+        if WebKit2 is None:
+            if shutil.which("mpv"):
+                engine = "mpv"
+            else:
+                sys.stderr.write("lunar-live-wallpaper: WebKit2 and mpv are both unavailable.\n")
+                return 1
+
+    try:
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+    except Exception:
+        pass
+
+    try:
+        screen_css = Gdk.Screen.get_default()
+        if screen_css is not None:
+            css = Gtk.CssProvider()
+            css.load_from_data(b"window, webview { background-color: #070b14; }")
+            Gtk.StyleContext.add_provider_for_screen(
+                screen_css, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+    except Exception:
+        pass
+
+    windows: list[Gtk.Window] = []
+    webviews: list[Any] = []
+    mpv_procs: list[tuple[subprocess.Popen[bytes], str]] = []
+    monitor_slots: list[dict[str, Any]] = []
+    tag = display_tag()
+    state_payload: dict[str, Any] = {
+        "pid": os.getpid(),
+        "id": item["id"],
+        "title": item["title"],
+        "type": item["type"],
+        "path": item["path"],
+        "thumbnail": item.get("thumbnail", ""),
+        "engine": engine,
+        "mute": bool(mute),
+        "pause_fullscreen": bool(pause_fullscreen),
+        "paused": False,
+        "paused_monitors": [],
+        "monitors": 0,
+        "loaded": (engine == "mpv"),
+        "display": os.environ.get("DISPLAY", ":0"),
+    }
+
+    def write_state() -> None:
+        try:
+            state_file_path().write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def cleanup_all() -> None:
+        for proc, sock_p in mpv_procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if sock_p:
+                try:
+                    os.unlink(sock_p)
+                except OSError:
+                    pass
+        mpv_procs.clear()
+        for w in windows:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        windows.clear()
+        webviews.clear()
+        monitor_slots.clear()
+
+    def apply_input_passthrough(win: Gtk.Window) -> None:
+        gdk_w = win.get_window()
+        if gdk_w is not None:
+            gdk_w.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+            gdk_w.input_shape_combine_region(cairo.Region(), 0, 0)
+            gdk_w.lower()
+
+    def make_video_html_wrapper(media_path: str) -> str:
+        import html as _html
+        ext = Path(media_path.split("?", 1)[0]).suffix.lower()
+        uri = media_path if media_path.startswith(("http://", "https://", "file://")) else Path(media_path).as_uri()
+        safe_uri = _html.escape(uri, quote=True)
+        muted_attr = "muted" if mute else ""
+        if ext == ".gif":
+            body = f'<img src="{safe_uri}" style="width:100vw;height:100vh;object-fit:cover;display:block;">'
+            script = ""
+        else:
+            body = (
+                f'<video id="v" src="{safe_uri}" autoplay loop {muted_attr} playsinline '
+                'style="width:100vw;height:100vh;object-fit:cover;display:block;"></video>'
+            )
+            script = """
+<script>
+Object.defineProperty(window, '__lunarPaused', {
+  set(val) {
+    const v = document.getElementById('v');
+    if (v) { if (val) v.pause(); else v.play().catch(()=>{}); }
+  }
+});
+</script>"""
+        return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>html,body{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#070b14;}}</style>
+</head><body>{body}{script}</body></html>"""
+
+    def load_into_webview(wv: Any) -> None:
+        src_path = item["path"]
+        if item["type"] == "video":
+            html_str = make_video_html_wrapper(src_path)
+            base_uri = (
+                src_path
+                if src_path.startswith(("http://", "https://", "file://"))
+                else Path(src_path).parent.as_uri() + "/"
+            )
+            wv.load_html(html_str, base_uri)
+        elif src_path.startswith(("http://", "https://", "file://")):
+            wv.load_uri(src_path)
+        else:
+            wv.load_uri(Path(src_path).as_uri())
+
+    def build_windows() -> None:
+        cleanup_all()
+        display = Gdk.Display.get_default()
+        monitors: list[tuple[int, int, int, int]] = []
+        if display is not None:
+            n_mon = display.get_n_monitors()
+            for i in range(n_mon):
+                mon = display.get_monitor(i)
+                geo = mon.get_geometry()
+                if geo.width > 0 and geo.height > 0:
+                    monitors.append((geo.x, geo.y, geo.width, geo.height))
+        if not monitors:
+            scr = Gdk.Screen.get_default()
+            monitors.append((0, 0, scr.get_width() if scr else 1920, scr.get_height() if scr else 1080))
+
+        for idx, (mx, my, mw, mh) in enumerate(monitors):
+            win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+            win.set_title("lunar-live-wallpaper")
+            win.set_role("lunar-live-wallpaper")
+            win.set_decorated(False)
+            win.set_skip_taskbar_hint(True)
+            win.set_skip_pager_hint(True)
+            win.set_accept_focus(False)
+            win.set_focus_on_map(False)
+            win.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+            win.set_default_size(mw, mh)
+            win.resize(mw, mh)
+            win.move(mx, my)
+
+            win.connect("realize", lambda w: apply_input_passthrough(w))
+            win.connect("map", lambda w: apply_input_passthrough(w))
+
+            if engine == "mpv":
+                da = Gtk.DrawingArea()
+                da.set_size_request(mw, mh)
+                da.modify_bg(Gtk.StateType.NORMAL, Gdk.Color(0, 0, 0))
+                win.add(da)
+                win.show_all()
+                apply_input_passthrough(win)
+                gdk_w = win.get_window()
+                if gdk_w is not None:
+                    xid = gdk_w.get_xid()
+                    sock_p = f"/tmp/lunar-lw-mpv-{tag}-{idx}-{os.getpid()}.sock"
+                    cmd = [
+                        "mpv",
+                        f"--wid={xid}",
+                        "--loop-file=inf",
+                        "--panscan=1.0",
+                        "--keep-open=yes",
+                        "--no-osc",
+                        "--no-osd-bar",
+                        "--no-input-default-bindings",
+                        "--really-quiet",
+                        f"--input-ipc-server={sock_p}",
+                    ]
+                    if is_xephyr:
+                        cmd += ["--vo=x11", "--hwdec=no", "--profile=fast"]
+                    else:
+                        cmd += ["--vo=gpu,x11", "--hwdec=auto-safe", "--profile=fast", "--interpolation=no", "--vd-lavc-threads=2"]
+                    if mute:
+                        cmd.append("--no-audio")
+                    cmd.append(item["path"])
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    mpv_procs.append((proc, sock_p))
+                    monitor_slots.append({
+                        "idx": idx,
+                        "rect": (mx, my, mw, mh),
+                        "win": win,
+                        "wv": None,
+                        "mpv_sock": sock_p,
+                        "paused": False,
+                    })
+                else:
+                    monitor_slots.append({
+                        "idx": idx,
+                        "rect": (mx, my, mw, mh),
+                        "win": win,
+                        "wv": None,
+                        "mpv_sock": "",
+                        "paused": False,
+                    })
+            else:
+                wv = WebKit2.WebView()
+                settings = wv.get_settings()
+                try:
+                    settings.set_enable_webgl(True)
+                    if hasattr(WebKit2, "HardwareAccelerationPolicy"):
+                        settings.set_hardware_acceleration_policy(
+                            WebKit2.HardwareAccelerationPolicy.ALWAYS
+                        )
+                    settings.set_enable_media_stream(False)
+                    settings.set_media_playback_requires_user_gesture(False)
+                    settings.set_allow_file_access_from_file_urls(False)
+                    settings.set_allow_universal_access_from_file_urls(False)
+                except Exception:
+                    pass
+                try:
+                    wv.set_background_color(Gdk.RGBA(0.027, 0.043, 0.078, 1.0))
+                except Exception:
+                    pass
+                try:
+                    wv.set_is_muted(bool(mute))
+                except Exception:
+                    pass
+
+                reload_times: list[float] = []
+                slot: dict[str, Any] = {
+                    "idx": idx,
+                    "rect": (mx, my, mw, mh),
+                    "win": win,
+                    "wv": wv,
+                    "mpv_sock": "",
+                    "paused": False,
+                }
+
+                def _force_paint(
+                    target_wv: Any = wv,
+                    target_win: Gtk.Window = win,
+                    target_slot: dict[str, Any] = slot,
+                ) -> None:
+                    paused_lit = "true" if target_slot["paused"] else "false"
+                    _eval_js(
+                        target_wv,
+                        f"window.__lunarPaused = {paused_lit};"
+                        "if (typeof window.__lunarForceRedraw === 'function') window.__lunarForceRedraw();",
+                    )
+                    try:
+                        target_wv.queue_draw()
+                        target_win.queue_draw()
+                    except Exception:
+                        pass
+
+                def on_load_changed(
+                    _view: Any,
+                    load_ev: Any,
+                    target_win: Gtk.Window = win,
+                    target_slot: dict[str, Any] = slot,
+                ) -> None:
+                    if load_ev == WebKit2.LoadEvent.FINISHED:
+                        state_payload["loaded"] = True
+                        write_state()
+                        _force_paint(_view, target_win, target_slot)
+                        GLib.timeout_add(
+                            80,
+                            lambda v=_view, w=target_win, s=target_slot: (_force_paint(v, w, s), False)[1],
+                        )
+
+                def on_configure_event(
+                    _win: Any,
+                    _ev: Any,
+                    target_wv: Any = wv,
+                    target_win: Gtk.Window = win,
+                    target_slot: dict[str, Any] = slot,
+                ) -> bool:
+                    _force_paint(target_wv, target_win, target_slot)
+                    return False
+
+                def on_web_process_terminated(_view: Any, reason: Any) -> None:
+                    now = time.monotonic()
+                    reload_times[:] = [ts for ts in reload_times if now - ts < 300.0]
+                    sys.stderr.write(
+                        f"lunar-live-wallpaper: web process terminated ({reason}); reload {len(reload_times) + 1}/6\n"
+                    )
+                    sys.stderr.flush()
+                    if len(reload_times) < 6:
+                        reload_times.append(now)
+                        state_payload["loaded"] = False
+                        write_state()
+                        GLib.timeout_add(200, lambda: (load_into_webview(_view), False)[1])
+
+                wv.connect("load-changed", on_load_changed)
+                wv.connect("web-process-terminated", on_web_process_terminated)
+                win.connect("configure-event", on_configure_event)
+                load_into_webview(wv)
+
+                win.add(wv)
+                win.show_all()
+                apply_input_passthrough(win)
+                webviews.append(wv)
+                monitor_slots.append(slot)
+
+            windows.append(win)
+
+        state_payload["monitors"] = len(monitor_slots)
+        state_payload["paused_monitors"] = [bool(s["paused"]) for s in monitor_slots]
+        state_payload["paused"] = bool(monitor_slots and all(s["paused"] for s in monitor_slots))
+
+    build_windows()
+
+    # Reconfigure cleanly on monitor hotplug/resize (debounced to coalesce RandR bursts)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        _mon_debounce: list[int] = [0]
+
+        def _on_monitors_changed(*_args: Any) -> None:
+            if _mon_debounce[0]:
+                try:
+                    GLib.source_remove(_mon_debounce[0])
+                except Exception:
+                    pass
+                _mon_debounce[0] = 0
+
+            def _apply_rebuild() -> bool:
+                _mon_debounce[0] = 0
+                build_windows()
+                write_state()
+                return False
+
+            _mon_debounce[0] = GLib.timeout_add(150, _apply_rebuild)
+
+        screen.connect("monitors-changed", _on_monitors_changed)
+
+    # Write PID & status files after windows are mapped
+    pid_file_path().write_text(f"{os.getpid()}\n", encoding="utf-8")
+    write_state()
+    notify_wm_reload_wallpaper()
+
+    # Setup lightweight X11 connection for per-monitor fullscreen auto-pause
+    x11_state: dict[str, Any] = {"lib": None, "dpy": None, "atoms": {}, "err_cb": None}
+    if pause_fullscreen:
+        try:
+            xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+            _err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            _err_cb = _err_cb_type(lambda _d, _e: 0)
+            xlib.XSetErrorHandler.argtypes = [_err_cb_type]
+            xlib.XSetErrorHandler.restype = ctypes.c_void_p
+            xlib.XSetErrorHandler(_err_cb)
+            x11_state["err_cb"] = _err_cb
+            xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            xlib.XOpenDisplay.restype = ctypes.c_void_p
+            xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+            xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            xlib.XInternAtom.restype = ctypes.c_ulong
+            xlib.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+                ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+            ]
+            xlib.XGetWindowProperty.restype = ctypes.c_int
+            xlib.XGetGeometry.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ]
+            xlib.XGetGeometry.restype = ctypes.c_int
+            xlib.XTranslateCoordinates.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+            ]
+            xlib.XTranslateCoordinates.restype = ctypes.c_int
+            xlib.XFree.argtypes = [ctypes.c_void_p]
+            xlib.XFree.restype = ctypes.c_int
+            xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            xlib.XCloseDisplay.restype = ctypes.c_int
+            dpy = xlib.XOpenDisplay(os.environ.get("DISPLAY", ":0").encode("utf-8"))
+            if dpy:
+                x11_state["lib"] = xlib
+                x11_state["dpy"] = dpy
+                x11_state["atoms"] = {
+                    "active": xlib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0),
+                    "state": xlib.XInternAtom(dpy, b"_NET_WM_STATE", 0),
+                    "fs": xlib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0),
+                    "max_h": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0),
+                    "max_v": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0),
+                    "hidden": xlib.XInternAtom(dpy, b"_NET_WM_STATE_HIDDEN", 0),
+                    "clients": xlib.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0),
+                    "cur_desk": xlib.XInternAtom(dpy, b"_NET_CURRENT_DESKTOP", 0),
+                    "wm_desk": xlib.XInternAtom(dpy, b"_NET_WM_DESKTOP", 0),
+                    "wm_state": xlib.XInternAtom(dpy, b"WM_STATE", 0),
+                }
+        except Exception:
+            pass
+
+    def poll_fullscreen() -> bool:
+        if not pause_fullscreen or not x11_state["dpy"]:
+            return False
+        try:
+            rects = [tuple(s["rect"]) for s in monitor_slots]
+            want_list = _check_occluded_monitors(
+                x11_state["lib"], x11_state["dpy"], x11_state["atoms"], rects
+            )
+            changed = False
+            for idx, slot in enumerate(monitor_slots):
+                want_p = bool(want_list[idx]) if idx < len(want_list) else False
+                if want_p != slot["paused"]:
+                    slot["paused"] = want_p
+                    changed = True
+                    if engine == "mpv":
+                        _mpv_ipc_set_pause(slot["mpv_sock"], want_p)
+                    elif slot["wv"] is not None:
+                        js = (
+                            f"window.__lunarPaused = {'true' if want_p else 'false'};"
+                            "if (typeof window.__lunarForceRedraw === 'function') window.__lunarForceRedraw();"
+                        )
+                        _eval_js(slot["wv"], js)
+                        try:
+                            slot["wv"].queue_draw()
+                            if slot["win"] is not None:
+                                slot["win"].queue_draw()
+                        except Exception:
+                            pass
+            if changed:
+                state_payload["paused_monitors"] = [bool(s["paused"]) for s in monitor_slots]
+                state_payload["paused"] = bool(monitor_slots and all(s["paused"] for s in monitor_slots))
+                write_state()
+        except Exception:
+            pass
+        return True
+
+    if pause_fullscreen:
+        GLib.timeout_add(1000, poll_fullscreen)
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(lambda: (Gtk.main_quit(), False)[1])
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        Gtk.main()
+    finally:
+        cleanup_all()
+        if x11_state["lib"] and x11_state["dpy"]:
+            try:
+                x11_state["lib"].XCloseDisplay(x11_state["dpy"])
+            except Exception:
+                pass
+        if read_running_pid() == os.getpid():
+            pid_file_path().unlink(missing_ok=True)
+            state_file_path().unlink(missing_ok=True)
+    return 0
+
+
+def launch_background(
+    source: str,
+    engine_pref: str,
+    mute: bool,
+    pause_fullscreen: bool,
+) -> dict[str, Any]:
+    item = resolve_source(source)
+    update_settings_keys(
+        {
+            "live_wallpaper_enabled": "true",
+            "live_wallpaper_source": item["id"],
+            "live_wallpaper_engine": engine_pref,
+            "live_wallpaper_mute": "true" if mute else "false",
+            "live_wallpaper_pause_fullscreen": "true" if pause_fullscreen else "false",
+        }
+    )
+    with _daemon_lock():
+        _stop_daemon_unlocked(update_ini=False)
+
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "start",
+            item["id"],
+            "--foreground",
+            "--engine",
+            engine_pref,
+            "--mute" if mute else "--unmute",
+            "--pause-fullscreen" if pause_fullscreen else "--no-pause-fullscreen",
+        ]
+        log_path = f"/tmp/lunar-live-wallpaper-{display_tag()}.log"
+        with open(log_path, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=lf,
+                start_new_session=True,
+            )
+        # Wait briefly for PID file & window readiness
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if pid_file_path().is_file() and state_file_path().is_file():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+
+    notify_wm_reload_wallpaper()
+    return {
+        "ok": proc.poll() is None,
+        "pid": proc.pid,
+        "id": item["id"],
+        "title": item["title"],
+        "type": item["type"],
+        "engine": detect_engine(item, engine_pref),
+    }
+
+
+def make_custom_thumbnail(media_path: Path, is_video: bool, out_png: Path, title: str) -> None:
+    if is_video and shutil.which("ffmpeg"):
+        for ss in ("00:00:01", "00:00:00"):
+            rc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    ss,
+                    "-i",
+                    str(media_path),
+                    "-vframes",
+                    "1",
+                    "-vf",
+                    "scale=320:180:force_original_aspect_ratio=increase,crop=320:180",
+                    str(out_png),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            if rc == 0 and out_png.is_file() and out_png.stat().st_size > 100:
+                return
+
+    # Crisp Cairo generated thumbnail fallback for HTML / URLs / short clips
+    try:
+        import cairo
+
+        w, h = 320, 180
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surf)
+        pat = cairo.LinearGradient(0, 0, w, h)
+        pat.add_color_stop_rgb(0, 0.06, 0.11, 0.20)
+        pat.add_color_stop_rgb(1, 0.10, 0.20, 0.34)
+        cr.set_source(pat)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+        cr.set_source_rgba(0.22, 0.74, 0.97, 0.22)
+        cr.arc(w * 0.5, h * 0.48, 46, 0, 6.283)
+        cr.fill()
+
+        cr.set_source_rgb(0.95, 0.97, 1.0)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(14)
+        label = ("VIDEO" if is_video else "HTML5")
+        ext_t = cr.text_extents(label)
+        cr.move_to((w - ext_t.width) * 0.5, h * 0.44)
+        cr.show_text(label)
+
+        cr.set_source_rgb(0.58, 0.69, 0.82)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(12)
+        tshort = title[:28]
+        t_ext = cr.text_extents(tshort)
+        cr.move_to((w - t_ext.width) * 0.5, h * 0.64)
+        cr.show_text(tshort)
+        surf.write_to_png(str(out_png))
+    except Exception:
+        pass
+
+
+def cmd_add(source: str, custom_title: str) -> dict[str, Any]:
+    croot = custom_live_dir()
+    croot.mkdir(parents=True, exist_ok=True)
+    src = source.strip()
+    is_url = src.startswith(("http://", "https://"))
+
+    if is_url:
+        raw_name = custom_title or urllib.parse.urlparse(src).netloc or "web_wallpaper"
+        slug = "custom_" + re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_name).strip("_").lower()[:40]
+        dest_dir = croot / slug
+        idx = 2
+        while dest_dir.exists():
+            dest_dir = croot / f"{slug}_{idx}"
+            idx += 1
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        ext = Path(urllib.parse.urlparse(src).path).suffix.lower()
+        mtype = "video" if ext in VIDEO_EXTS else "html"
+        thumb = dest_dir / "preview.png"
+        make_custom_thumbnail(dest_dir, mtype == "video", thumb, custom_title or raw_name)
+        manifest = {
+            "id": dest_dir.name,
+            "title": custom_title or raw_name,
+            "category": "Custom",
+            "description": src,
+            "type": mtype,
+            "url": src,
+            "thumbnail": "preview.png",
+        }
+        (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return {"ok": True, **manifest, "dir": str(dest_dir)}
+
+    p = Path(src).expanduser().resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"Media file not found: {source}")
+
+    base_title = custom_title or p.stem.replace("_", " ").replace("-", " ").title()
+    slug = "custom_" + re.sub(r"[^a-zA-Z0-9_-]+", "_", p.stem).strip("_").lower()[:40]
+    if slug == "custom_":
+        slug = "custom_media"
+    dest_dir = croot / slug
+    idx = 2
+    while dest_dir.exists():
+        dest_dir = croot / f"{slug}_{idx}"
+        idx += 1
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if p.is_dir():
+        idx_html = p / "index.html"
+        if not idx_html.is_file():
+            raise FileNotFoundError(f"Directory does not contain index.html: {p}")
+        shutil.copytree(p, dest_dir, dirs_exist_ok=True)
+        entry_name = "index.html"
+        mtype = "html"
+        thumb = dest_dir / "preview.png"
+        if not thumb.is_file():
+            make_custom_thumbnail(idx_html, False, thumb, base_title)
+        manifest = {
+            "id": dest_dir.name,
+            "title": base_title,
+            "category": "Custom",
+            "description": str(p),
+            "type": mtype,
+            "entry": entry_name,
+            "thumbnail": "preview.png",
+        }
+        (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return {"ok": True, **manifest, "dir": str(dest_dir)}
+
+    ext = p.suffix.lower()
+    if ext not in (HTML_EXTS | VIDEO_EXTS):
+        raise ValueError(f"Unsupported live wallpaper format '{ext}'. Supported: html, htm, mp4, webm, mkv, mov, avi, gif, m3u8, mpv")
+
+    mtype = "video" if ext in VIDEO_EXTS else "html"
+    # Copy files up to 250 MiB for self-containment; link large videos by URL/path
+    if p.stat().st_size <= 250 * 1024 * 1024:
+        entry_name = f"media{ext}" if ext != ".html" else "index.html"
+        dst_file = dest_dir / entry_name
+        shutil.copy2(p, dst_file)
+        media_ref = dst_file
+        url_override = ""
+    else:
+        entry_name = ""
+        media_ref = p
+        url_override = p.as_uri()
+
+    thumb = dest_dir / "preview.png"
+    make_custom_thumbnail(media_ref, mtype == "video", thumb, base_title)
+    manifest: dict[str, Any] = {
+        "id": dest_dir.name,
+        "title": base_title,
+        "category": "Custom",
+        "description": p.name,
+        "type": mtype,
+        "thumbnail": "preview.png",
+    }
+    if url_override:
+        manifest["url"] = url_override
+    else:
+        manifest["entry"] = entry_name
+    (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, **manifest, "dir": str(dest_dir)}
+
+
+def cmd_remove(target_id: str) -> dict[str, Any]:
+    catalog = collect_live_wallpapers()
+    allowed_roots = [d.resolve() for d in user_live_dirs()]
+    for it in catalog:
+        if it["id"] == target_id and it["custom"]:
+            d = Path(it["dir"])
+            if d.is_dir() and any(root in d.resolve().parents for root in allowed_roots):
+                shutil.rmtree(d)
+                st = get_status()
+                if st.get("running") and st.get("id") == target_id:
+                    stop_daemon(update_ini=True)
+                return {"ok": True, "removed": target_id}
+            p = Path(it["path"])
+            if p.is_file() and any(root in p.resolve().parents for root in allowed_roots):
+                p.unlink(missing_ok=True)
+                st = get_status()
+                if st.get("running") and st.get("id") == target_id:
+                    stop_daemon(update_ini=True)
+                return {"ok": True, "removed": target_id}
+    return {"ok": False, "error": f"Custom live wallpaper not found: {target_id}"}
+
+
+def get_status() -> dict[str, Any]:
+    smap = read_settings_map()
+    pid = read_running_pid()
+    st: dict[str, Any] = {
+        "running": pid > 0,
+        "pid": pid,
+        "enabled": smap.get("live_wallpaper_enabled", "false") == "true",
+        "source": smap.get("live_wallpaper_source", ""),
+        "engine_pref": smap.get("live_wallpaper_engine", "auto"),
+        "mute": smap.get("live_wallpaper_mute", "true") == "true",
+        "pause_fullscreen": smap.get("live_wallpaper_pause_fullscreen", "true") == "true",
+    }
+    sf = state_file_path()
+    if pid > 0 and sf.is_file():
+        try:
+            st.update(json.loads(sf.read_text(encoding="utf-8")))
+            st["running"] = True
+        except Exception:
+            pass
+    return st
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="lunar-live-wallpaper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--json", action="store_true")
+
+    p_stat = sub.add_parser("status")
+    p_stat.add_argument("--json", action="store_true")
+
+    for cname in ("start", "set"):
+        ps = sub.add_parser(cname)
+        ps.add_argument("source", nargs="?", default="")
+        ps.add_argument("--engine", default="", choices=["", "auto", "mpv", "webkit"])
+        ps.add_argument("--mute", dest="mute", action="store_true", default=None)
+        ps.add_argument("--unmute", dest="mute", action="store_false")
+        ps.add_argument("--pause-fullscreen", dest="pause_fs", action="store_true", default=None)
+        ps.add_argument("--no-pause-fullscreen", dest="pause_fs", action="store_false")
+        if cname == "start":
+            ps.add_argument("--foreground", action="store_true")
+
+    sub.add_parser("stop")
+    sub.add_parser("toggle")
+    sub.add_parser("next")
+    sub.add_parser("prev")
+    sub.add_parser("autostart")
+
+    p_add = sub.add_parser("add")
+    p_add.add_argument("path")
+    p_add.add_argument("--name", default="")
+    p_add.add_argument("--apply", action="store_true")
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("id")
+
+    args = parser.parse_args()
+    smap = read_settings_map()
+    def_engine = smap.get("live_wallpaper_engine", "auto")
+    def_mute = smap.get("live_wallpaper_mute", "true") == "true"
+    def_pfs = smap.get("live_wallpaper_pause_fullscreen", "true") == "true"
+    def_src = smap.get("live_wallpaper_source", "")
+
+    if args.cmd == "list":
+        items = collect_live_wallpapers()
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for it in items:
+                tag_c = "custom" if it["custom"] else "bundled"
+                print(f"{it['id']:28s}  [{it['type']:5s} / {tag_c:7s}]  {it['title']}")
+        return 0
+
+    if args.cmd == "status":
+        st = get_status()
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            state = f"RUNNING (pid={st['pid']}, {st.get('id', '')}, engine={st.get('engine', '')})" if st["running"] else "STOPPED"
+            print(f"Live Wallpaper: {state}")
+        return 0
+
+    if args.cmd == "stop":
+        res = stop_daemon(update_ini=True)
+        print(json.dumps(res))
+        return 0
+
+    if args.cmd in ("start", "set"):
+        src = args.source or def_src
+        eng = args.engine or def_engine
+        mute = def_mute if args.mute is None else args.mute
+        pfs = def_pfs if args.pause_fs is None else args.pause_fs
+        if getattr(args, "foreground", False):
+            return run_daemon(src, eng, mute, pfs)
+        res = launch_background(src, eng, mute, pfs)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "toggle":
+        if read_running_pid() > 0:
+            res = stop_daemon(update_ini=True)
+        else:
+            res = launch_background(def_src, def_engine, def_mute, def_pfs)
+        print(json.dumps(res))
+        return 0
+
+    if args.cmd in ("next", "prev"):
+        items = collect_live_wallpapers()
+        if not items:
+            sys.stderr.write("No live wallpapers installed.\n")
+            return 1
+        cur_id = get_status().get("id") or def_src
+        cur_idx = next((i for i, it in enumerate(items) if it["id"] == cur_id), -1)
+        step = 1 if args.cmd == "next" else -1
+        nxt = items[(cur_idx + step) % len(items)]
+        res = launch_background(nxt["id"], def_engine, def_mute, def_pfs)
+        print(json.dumps(res))
+        return 0
+
+    if args.cmd == "autostart":
+        if smap.get("live_wallpaper_enabled", "false") == "true":
+            res = launch_background(def_src, def_engine, def_mute, def_pfs)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        stop_daemon(update_ini=False)
+        return 0
+
+    if args.cmd == "add":
+        info = cmd_add(args.path, args.name)
+        if args.apply:
+            res = launch_background(info["id"], def_engine, def_mute, def_pfs)
+            info["applied"] = res
+        print(json.dumps(info, indent=2))
+        return 0
+
+    if args.cmd == "remove":
+        res = cmd_remove(args.id)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

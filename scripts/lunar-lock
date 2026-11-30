@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""lunar-lock — Native dark glassmorphism X11 lock screen with PAM authentication for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import fcntl
+import getpass
+import os
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+# ---------------------------------------------------------------------------
+# PAM Authentication via libpam.so.0 (zero external Python dependencies)
+# ---------------------------------------------------------------------------
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+_PAM_CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(_PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _PAM_CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def verify_pam_password(username: str, password: str) -> bool:
+    """Verify Linux user password via PAM (libpam.so.0)."""
+    libpam_name = ctypes.util.find_library("pam") or "libpam.so.0"
+    libc_name = ctypes.util.find_library("c") or "libc.so.6"
+    try:
+        libpam = ctypes.CDLL(libpam_name)
+        libc = ctypes.CDLL(libc_name)
+    except OSError:
+        return False
+
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.calloc.restype = ctypes.c_void_p
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    libc.strdup.restype = ctypes.c_char_p
+
+    libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+    libpam.pam_start.restype = ctypes.c_int
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+
+    pw_bytes = password.encode("utf-8")
+
+    @_PAM_CONV_FUNC
+    def _conv(n_msg: int, msg_ptr: Any, resp_ptr: Any, _app_data: Any) -> int:
+        if n_msg <= 0:
+            return 19  # PAM_CONV_ERR
+        arr_void = libc.calloc(n_msg, ctypes.sizeof(_PamResponse))
+        if not arr_void:
+            return 5  # PAM_BUF_ERR
+        resp_arr = ctypes.cast(arr_void, ctypes.POINTER(_PamResponse))
+        for i in range(n_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (1, 2):  # PAM_PROMPT_ECHO_OFF / PAM_PROMPT_ECHO_ON
+                resp_arr[i].resp = libc.strdup(pw_bytes)
+                resp_arr[i].resp_retcode = 0
+        resp_ptr[0] = resp_arr
+        return 0  # PAM_SUCCESS
+
+    conv = _PamConv(_conv, None)
+    handle = ctypes.c_void_p(0)
+    for service in (b"login", b"common-auth", b"passwd"):
+        rc = libpam.pam_start(service, username.encode("utf-8"), ctypes.byref(conv), ctypes.byref(handle))
+        if rc != 0:
+            continue
+        auth_rc = libpam.pam_authenticate(handle, 0)
+        libpam.pam_end(handle, auth_rc)
+        return auth_rc == 0
+    return False
+
+
+def _read_accent_hex() -> str:
+    accents = {
+        "cyan": "#38bdf8",
+        "violet": "#a78bfa",
+        "emerald": "#34d399",
+        "amber": "#fbbf24",
+        "rose": "#fb7185",
+    }
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    p = Path(xdg) / "lunar-de" / "settings.ini"
+    if p.is_file():
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in ln and ln.split("=", 1)[0].strip().lower() == "accent_color":
+                    return accents.get(ln.split("=", 1)[1].strip().lower(), "#38bdf8")
+        except Exception:
+            pass
+    return "#38bdf8"
+
+
+def run_lock_screen(test_mode: bool = False) -> int:
+    lock_path = Path(f"/tmp/lunar-lock-{os.getuid()}.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        return 0
+
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    username = getpass.getuser()
+    accent = _read_accent_hex()
+
+    css = Gtk.CssProvider()
+    css.load_from_data(f"""
+        window {{
+            background-image: linear-gradient(145deg, #070b14 0%, #0d1526 52%, #0a101d 100%);
+            color: #f8fafc;
+        }}
+        .lock-card {{
+            background-color: rgba(16, 22, 36, 0.86);
+            border: 1px solid rgba(148, 163, 184, 0.24);
+            border-radius: 20px;
+            padding: 32px 38px;
+        }}
+        .lock-clock {{
+            font-size: 64px;
+            font-weight: 800;
+            color: #f8fafc;
+        }}
+        .lock-date {{
+            font-size: 16px;
+            color: #94a3b8;
+        }}
+        .lock-user {{
+            font-size: 15px;
+            font-weight: 700;
+            color: #e2e8f0;
+        }}
+        .lock-entry {{
+            background-color: rgba(15, 23, 42, 0.92);
+            color: #f8fafc;
+            border: 1px solid rgba(148, 163, 184, 0.35);
+            border-radius: 10px;
+            padding: 10px 14px;
+            font-size: 14px;
+        }}
+        .lock-entry:focus {{
+            border-color: {accent};
+        }}
+        .lock-btn {{
+            background-image: none;
+            background-color: {accent};
+            color: #08101c;
+            font-weight: 800;
+            border-radius: 10px;
+            padding: 10px 20px;
+            border: none;
+        }}
+        .lock-status {{
+            font-size: 12px;
+            color: #fda4af;
+        }}
+    """.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+    )
+
+    display = Gdk.Display.get_default()
+    n_mons = display.get_n_monitors() if display else 1
+    windows: list[Gtk.Window] = []
+    primary_win: Gtk.Window | None = None
+    entry_ref: list[Gtk.Entry] = []
+    status_ref: list[Gtk.Label] = []
+    clock_labels: list[Gtk.Label] = []
+    date_labels: list[Gtk.Label] = []
+    auth_busy = [False]
+
+    def unlock() -> None:
+        if display:
+            seat = display.get_default_seat()
+            if seat:
+                seat.ungrab()
+        for w in windows:
+            w.destroy()
+        Gtk.main_quit()
+
+    def attempt_unlock(_w: Any = None) -> None:
+        if auth_busy[0] or not entry_ref:
+            return
+        pw = entry_ref[0].get_text()
+        if not pw:
+            status_ref[0].set_text("Enter your password to unlock.")
+            return
+        auth_busy[0] = True
+        entry_ref[0].set_sensitive(False)
+        status_ref[0].set_text("Verifying...")
+
+        def worker() -> None:
+            ok = verify_pam_password(username, pw)
+            def finish() -> bool:
+                auth_busy[0] = False
+                if ok:
+                    unlock()
+                else:
+                    entry_ref[0].set_sensitive(True)
+                    entry_ref[0].set_text("")
+                    entry_ref[0].grab_focus()
+                    status_ref[0].set_text("Incorrect password. Please try again.")
+                return False
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    for idx in range(max(1, n_mons)):
+        mon = display.get_monitor(idx) if display else None
+        geo = mon.get_geometry() if mon else Gdk.Rectangle()
+        if not mon:
+            geo.x, geo.y, geo.width, geo.height = 0, 0, 1920, 1080
+        is_prim = bool(mon and mon.is_primary()) or (idx == 0)
+
+        w = Gtk.Window(type=Gtk.WindowType.POPUP if not test_mode else Gtk.WindowType.TOPLEVEL)
+        w.set_decorated(False)
+        w.set_keep_above(True)
+        w.set_skip_taskbar_hint(True)
+        w.set_skip_pager_hint(True)
+        w.set_default_size(geo.width, geo.height)
+        w.move(geo.x, geo.y)
+        w.resize(geo.width, geo.height)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.CENTER)
+        outer.set_spacing(18)
+
+        clk = Gtk.Label()
+        clk.get_style_context().add_class("lock-clock")
+        dt = Gtk.Label()
+        dt.get_style_context().add_class("lock-date")
+        clock_labels.append(clk)
+        date_labels.append(dt)
+        outer.pack_start(clk, False, False, 0)
+        outer.pack_start(dt, False, False, 0)
+
+        if is_prim and primary_win is None:
+            primary_win = w
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            card.get_style_context().add_class("lock-card")
+            card.set_size_request(340, -1)
+
+            user_lbl = Gtk.Label(label=f"Lunar DE  •  {username}")
+            user_lbl.get_style_context().add_class("lock-user")
+            card.pack_start(user_lbl, False, False, 0)
+
+            entry = Gtk.Entry()
+            entry.set_visibility(False)
+            entry.set_placeholder_text("Password")
+            entry.get_style_context().add_class("lock-entry")
+            entry.connect("activate", attempt_unlock)
+            card.pack_start(entry, False, False, 0)
+
+            btn = Gtk.Button(label="Unlock")
+            btn.get_style_context().add_class("lock-btn")
+            btn.connect("clicked", attempt_unlock)
+            card.pack_start(btn, False, False, 2)
+
+            st_lbl = Gtk.Label(label="Test mode: press Esc to exit" if test_mode else "")
+            st_lbl.get_style_context().add_class("lock-status")
+            card.pack_start(st_lbl, False, False, 0)
+
+            entry_ref.append(entry)
+            status_ref.append(st_lbl)
+            outer.pack_start(card, False, False, 10)
+
+        w.add(outer)
+        if test_mode:
+            def _on_key(_win: Any, ev: Any) -> bool:
+                if ev.keyval == Gdk.KEY_Escape:
+                    unlock()
+                    return True
+                return False
+            w.connect("key-press-event", _on_key)
+        w.show_all()
+        windows.append(w)
+
+    def tick_clock() -> bool:
+        now = datetime.now()
+        t_str = now.strftime("%H:%M")
+        d_str = now.strftime("%A, %B %d")
+        for lbl in clock_labels:
+            lbl.set_text(t_str)
+        for lbl in date_labels:
+            lbl.set_text(d_str)
+        return True
+
+    tick_clock()
+    GLib.timeout_add(1000, tick_clock)
+
+    def acquire_grab() -> bool:
+        if primary_win is None:
+            return False
+        gdk_win = primary_win.get_window()
+        if gdk_win and display and not test_mode:
+            seat = display.get_default_seat()
+            if seat:
+                seat.grab(
+                    gdk_win,
+                    Gdk.SeatCapabilities.KEYBOARD | Gdk.SeatCapabilities.POINTER,
+                    True,
+                    None,
+                    None,
+                    None,
+                )
+        primary_win.present()
+        if entry_ref:
+            entry_ref[0].grab_focus()
+        return False
+
+    GLib.timeout_add(60, acquire_grab)
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(unlock))
+    try:
+        Gtk.main()
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        except OSError:
+            pass
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Lunar DE Glassmorphism Lock Screen")
+    p.add_argument("--test", action="store_true", help="Preview lock screen (Esc unlocks)")
+    args = p.parse_args()
+    return run_lock_screen(test_mode=args.test)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

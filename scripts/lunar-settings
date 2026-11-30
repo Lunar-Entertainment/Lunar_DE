@@ -1,0 +1,2974 @@
+#!/usr/bin/env python3
+"""Lunar Settings — unified control center for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+
+
+LAYOUTS = [
+    ("top", "Top Bar", "Compact 28px top bar"),
+    ("taskbar", "Taskbar (Bottom)", "Centered 46px bottom bar"),
+    ("taskbar-top", "Taskbar (Top)", "Centered 46px top bar"),
+    ("floating-dock", "Floating Dock", "Rounded 52px bottom dock"),
+    ("classic-bottom", "Classic Bottom", "Left Apps + wide tasks"),
+    ("compact-bottom", "Compact Bottom", "Minimal 30px bottom bar"),
+]
+
+ACCENTS = [
+    ("sky", "Sky", "#38bdf8", "#0284c7"),
+    ("blue", "Blue", "#3b82f6", "#2563eb"),
+    ("indigo", "Indigo", "#818cf8", "#4f46e5"),
+    ("violet", "Violet", "#a78bfa", "#7c3aed"),
+    ("emerald", "Emerald", "#34d399", "#059669"),
+    ("rose", "Rose", "#f43f5e", "#e11d48"),
+    ("amber", "Amber", "#f59e0b", "#d97706"),
+    ("cyan", "Cyan", "#22d3ee", "#0891b2"),
+]
+
+SHORTCUT_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
+    (
+        "Launcher & System",
+        [
+            ("shortcut_terminal", "Open Terminal"),
+            ("shortcut_run_dialog", "Command Palette (Run)"),
+            ("shortcut_app_menu", "Toggle Applications Menu"),
+            ("shortcut_apps_grid", "Toggle Full-Screen Apps Grid"),
+            ("shortcut_settings", "Open Lunar Settings"),
+            ("shortcut_gemini_live", "Start / Toggle Gemini Live Assistant"),
+            ("shortcut_background_apps", "Background Apps & Quick Close"),
+            ("shortcut_exit_wm", "Exit Window Manager"),
+        ],
+    ),
+    (
+        "Capture & Screen Recording",
+        [
+            ("shortcut_screenshot_area", "Screenshot Selected Area"),
+            ("shortcut_record_screen", "Record Screen / Toggle Stop"),
+        ],
+    ),
+    (
+        "Window Management",
+        [
+            ("shortcut_close_window", "Close Window (Primary)"),
+            ("shortcut_close_window_alt", "Close Window (Alternate)"),
+            ("shortcut_cycle_windows", "Cycle Active Window"),
+            ("shortcut_maximize", "Maximize Window"),
+            ("shortcut_restore", "Restore / Unmaximize Window"),
+            ("shortcut_toggle_maximize", "Toggle Maximize"),
+            ("shortcut_fullscreen", "Toggle Fullscreen"),
+            ("shortcut_snap_left", "Snap Window Left"),
+            ("shortcut_snap_right", "Snap Window Right"),
+        ],
+    ),
+    (
+        "Workspaces",
+        [
+            ("shortcut_workspace_1", "Switch to Workspace 1"),
+            ("shortcut_workspace_2", "Switch to Workspace 2"),
+            ("shortcut_workspace_3", "Switch to Workspace 3"),
+            ("shortcut_workspace_4", "Switch to Workspace 4"),
+            ("shortcut_move_workspace_1", "Move Window to Workspace 1"),
+            ("shortcut_move_workspace_2", "Move Window to Workspace 2"),
+            ("shortcut_move_workspace_3", "Move Window to Workspace 3"),
+            ("shortcut_move_workspace_4", "Move Window to Workspace 4"),
+        ],
+    ),
+]
+
+SHORTCUT_DEFAULTS: dict[str, str] = {
+    "shortcut_terminal": "Super+Return",
+    "shortcut_run_dialog": "Alt+F2",
+    "shortcut_app_menu": "Super+Space",
+    "shortcut_apps_grid": "Super+Shift+A",
+    "shortcut_settings": "Super+I",
+    "shortcut_gemini_live": "Super+Shift+G",
+    "shortcut_background_apps": "Ctrl+Shift+Escape",
+    "shortcut_screenshot_area": "Super+Shift+S",
+    "shortcut_record_screen": "Super+Shift+R",
+    "shortcut_close_window": "Alt+F4",
+    "shortcut_close_window_alt": "Super+Q",
+    "shortcut_cycle_windows": "Alt+Tab",
+    "shortcut_maximize": "Super+Up",
+    "shortcut_restore": "Super+Down",
+    "shortcut_toggle_maximize": "Super+M",
+    "shortcut_fullscreen": "Super+F",
+    "shortcut_snap_left": "Super+Left",
+    "shortcut_snap_right": "Super+Right",
+    "shortcut_workspace_1": "Super+1",
+    "shortcut_workspace_2": "Super+2",
+    "shortcut_workspace_3": "Super+3",
+    "shortcut_workspace_4": "Super+4",
+    "shortcut_move_workspace_1": "Super+Shift+1",
+    "shortcut_move_workspace_2": "Super+Shift+2",
+    "shortcut_move_workspace_3": "Super+Shift+3",
+    "shortcut_move_workspace_4": "Super+Shift+4",
+    "shortcut_exit_wm": "Super+Escape",
+}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "panel_layout": "top",
+    "accent_color": "sky",
+    "clock_24h": True,
+    "clock_show_date": True,
+    "clock_show_seconds": False,
+    "panel_opacity": 74,
+    "show_desktop_icons": True,
+    "desktop_icon_size": 48,
+    "show_desktop_clock": False,
+    "wallpaper_cycle_seconds": 15,
+    "wallpaper_fade_ms": 550,
+    "show_window_borders": True,
+    "window_border_width": 2,
+    "show_window_titlebars": True,
+    "windows_cover_taskbar": False,
+    "separate_open_windows": False,
+    "window_animations": True,
+    "workspaces": 2,
+    "super_opens_fullscreen_grid": False,
+    "live_wallpaper_enabled": False,
+    "live_wallpaper_source": "",
+    "live_wallpaper_engine": "auto",
+    "live_wallpaper_mute": True,
+    "live_wallpaper_pause_fullscreen": True,
+    "panel_live_wallpaper_style": True,
+    "terminal_theme": "midnight",
+    "terminal_opacity": 92,
+    "connect_enabled": False,
+    "connect_port": 17161,
+    "connect_remote_url": "",
+    **SHORTCUT_DEFAULTS,
+}
+
+BASE_CSS = b"""
+window, dialog {
+    background-color: #0f141e;
+    color: #f1f5f9;
+}
+headerbar {
+    background-color: #151b26;
+    border-bottom: 1px solid #263042;
+    color: #f8fafc;
+}
+stacksidebar list {
+    background-color: #131924;
+    border-right: 1px solid #232d3f;
+    padding: 8px 6px;
+}
+stacksidebar row {
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin: 2px 4px;
+    color: #cbd5e1;
+}
+stacksidebar row:hover {
+    background-color: #1d2638;
+}
+.lunar-card {
+    background-color: #161c28;
+    border: 1px solid #253044;
+    border-radius: 12px;
+    padding: 14px;
+}
+.lunar-section-title {
+    color: #f8fafc;
+    font-size: 14px;
+    font-weight: 700;
+}
+.lunar-title {
+    color: #f8fafc;
+    font-size: 18px;
+    font-weight: 700;
+}
+.lunar-subtitle {
+    color: #94a3b8;
+    font-size: 12px;
+}
+.lunar-key {
+    background-color: #1f2738;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 3px 8px;
+    color: #e2e8f0;
+    font-weight: 700;
+    font-size: 11px;
+}
+button {
+    background-image: none;
+    background-color: #1f2738;
+    color: #f1f5f9;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 6px 12px;
+}
+button:hover {
+    background-color: #283349;
+    border-color: #475569;
+}
+.layout-card {
+    background-color: #1a2232;
+    border: 1px solid #2a354b;
+    border-radius: 10px;
+    padding: 8px;
+}
+.layout-card:hover {
+    background-color: #212b3f;
+    border-color: #475569;
+}
+.wp-tile {
+    background-color: #1a2232;
+    border: 2px solid #263146;
+    border-radius: 8px;
+    padding: 4px;
+}
+.wp-tile:hover {
+    border-color: #64748b;
+}
+entry, spinbutton, spinbutton entry {
+    background-color: #1a2232;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    border-radius: 7px;
+}
+"""
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "lunar-de"
+    return Path.home() / ".config" / "lunar-de"
+
+
+def cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg) / "lunar-de"
+    return Path.home() / ".cache" / "lunar-de"
+
+
+def resolve_lunar_tool(name: str) -> str:
+    here = Path(__file__).resolve().parent / name
+    if here.exists():
+        return str(here)
+    usr = Path("/usr/bin") / name
+    if usr.exists():
+        return str(usr)
+    return shutil.which(name) or name
+
+
+def _parse_bool(val: str, fallback: bool) -> bool:
+    v = val.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return fallback
+
+
+def _parse_int(val: str, fallback: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(val.strip())))
+    except Exception:
+        return fallback
+
+
+def load_settings() -> dict[str, Any]:
+    s = dict(DEFAULT_SETTINGS)
+    cdir = config_dir()
+    ini_path = cdir / "settings.ini"
+    has_layout = False
+    valid_layouts = {k for k, _, _ in LAYOUTS}
+    valid_accents = {k for k, _, _, _ in ACCENTS}
+
+    if ini_path.exists():
+        try:
+            for raw in ini_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";") or line.startswith("["):
+                    continue
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k == "panel_layout" and v.lower() in valid_layouts:
+                    s["panel_layout"] = v.lower()
+                    has_layout = True
+                elif k == "accent_color" and v.lower() in valid_accents:
+                    s["accent_color"] = v.lower()
+                elif k == "clock_24h":
+                    s["clock_24h"] = _parse_bool(v, s["clock_24h"])
+                elif k == "clock_show_date":
+                    s["clock_show_date"] = _parse_bool(v, s["clock_show_date"])
+                elif k == "clock_show_seconds":
+                    s["clock_show_seconds"] = _parse_bool(v, s["clock_show_seconds"])
+                elif k == "panel_opacity":
+                    s["panel_opacity"] = _parse_int(v, s["panel_opacity"], 55, 95)
+                elif k == "show_desktop_icons":
+                    s["show_desktop_icons"] = _parse_bool(v, s["show_desktop_icons"])
+                elif k == "desktop_icon_size":
+                    s["desktop_icon_size"] = _parse_int(v, s["desktop_icon_size"], 36, 64)
+                elif k == "show_desktop_clock":
+                    s["show_desktop_clock"] = _parse_bool(v, s["show_desktop_clock"])
+                elif k == "wallpaper_cycle_seconds":
+                    s["wallpaper_cycle_seconds"] = _parse_int(v, s["wallpaper_cycle_seconds"], 5, 3600)
+                elif k == "wallpaper_fade_ms":
+                    s["wallpaper_fade_ms"] = _parse_int(v, s["wallpaper_fade_ms"], 0, 2000)
+                elif k == "show_window_borders":
+                    s["show_window_borders"] = _parse_bool(v, s["show_window_borders"])
+                elif k == "window_border_width":
+                    s["window_border_width"] = _parse_int(v, s["window_border_width"], 1, 4)
+                elif k == "show_window_titlebars":
+                    s["show_window_titlebars"] = _parse_bool(v, s["show_window_titlebars"])
+                elif k == "windows_cover_taskbar":
+                    s["windows_cover_taskbar"] = _parse_bool(v, s["windows_cover_taskbar"])
+                elif k == "separate_open_windows":
+                    s["separate_open_windows"] = _parse_bool(v, s["separate_open_windows"])
+                elif k == "window_animations":
+                    s["window_animations"] = _parse_bool(v, s["window_animations"])
+                elif k == "workspaces":
+                    s["workspaces"] = _parse_int(v, s["workspaces"], 2, 4)
+                elif k == "super_opens_fullscreen_grid":
+                    s["super_opens_fullscreen_grid"] = _parse_bool(v, s["super_opens_fullscreen_grid"])
+                elif k == "live_wallpaper_enabled":
+                    s["live_wallpaper_enabled"] = _parse_bool(v, s["live_wallpaper_enabled"])
+                elif k == "live_wallpaper_source":
+                    s["live_wallpaper_source"] = v
+                elif k == "live_wallpaper_engine" and v.lower() in {"auto", "mpv", "webkit"}:
+                    s["live_wallpaper_engine"] = v.lower()
+                elif k == "live_wallpaper_mute":
+                    s["live_wallpaper_mute"] = _parse_bool(v, s["live_wallpaper_mute"])
+                elif k == "live_wallpaper_pause_fullscreen":
+                    s["live_wallpaper_pause_fullscreen"] = _parse_bool(
+                        v, s["live_wallpaper_pause_fullscreen"]
+                    )
+                elif k == "panel_live_wallpaper_style":
+                    s["panel_live_wallpaper_style"] = _parse_bool(
+                        v, s["panel_live_wallpaper_style"]
+                    )
+                elif k == "terminal_theme" and v.lower() in {"midnight", "aurora", "cyber", "solar", "frost"}:
+                    s["terminal_theme"] = v.lower()
+                elif k == "terminal_opacity":
+                    s["terminal_opacity"] = _parse_int(v, s["terminal_opacity"], 55, 100)
+                elif k == "connect_enabled":
+                    s["connect_enabled"] = _parse_bool(v, s["connect_enabled"])
+                elif k == "connect_port":
+                    s["connect_port"] = _parse_int(v, s["connect_port"], 1024, 65535)
+                elif k == "connect_remote_url":
+                    s["connect_remote_url"] = v.strip().rstrip("/")
+                elif k in SHORTCUT_DEFAULTS:
+                    s[k] = v or "Disabled"
+        except Exception:
+            pass
+
+    if not has_layout and (cdir / "panel_layout").exists():
+        try:
+            lv = (cdir / "panel_layout").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if lv in valid_layouts:
+                s["panel_layout"] = lv
+        except Exception:
+            pass
+    return s
+
+
+def save_settings(s: dict[str, Any]) -> None:
+    cdir = config_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"panel_layout={s['panel_layout']}",
+        f"accent_color={s['accent_color']}",
+        f"clock_24h={'true' if s['clock_24h'] else 'false'}",
+        f"clock_show_date={'true' if s['clock_show_date'] else 'false'}",
+        f"clock_show_seconds={'true' if s['clock_show_seconds'] else 'false'}",
+        f"panel_opacity={int(s['panel_opacity'])}",
+        f"show_desktop_icons={'true' if s['show_desktop_icons'] else 'false'}",
+        f"desktop_icon_size={int(s['desktop_icon_size'])}",
+        f"show_desktop_clock={'true' if s['show_desktop_clock'] else 'false'}",
+        f"wallpaper_cycle_seconds={int(s['wallpaper_cycle_seconds'])}",
+        f"wallpaper_fade_ms={int(s['wallpaper_fade_ms'])}",
+        f"show_window_borders={'true' if s['show_window_borders'] else 'false'}",
+        f"window_border_width={int(s['window_border_width'])}",
+        f"show_window_titlebars={'true' if s['show_window_titlebars'] else 'false'}",
+        f"windows_cover_taskbar={'true' if s['windows_cover_taskbar'] else 'false'}",
+        f"separate_open_windows={'true' if s['separate_open_windows'] else 'false'}",
+        f"window_animations={'true' if s['window_animations'] else 'false'}",
+        f"workspaces={int(s['workspaces'])}",
+        f"super_opens_fullscreen_grid={'true' if s['super_opens_fullscreen_grid'] else 'false'}",
+        f"live_wallpaper_enabled={'true' if s['live_wallpaper_enabled'] else 'false'}",
+        f"live_wallpaper_source={s['live_wallpaper_source']}",
+        f"live_wallpaper_engine={s['live_wallpaper_engine']}",
+        f"live_wallpaper_mute={'true' if s['live_wallpaper_mute'] else 'false'}",
+        f"live_wallpaper_pause_fullscreen={'true' if s['live_wallpaper_pause_fullscreen'] else 'false'}",
+        f"panel_live_wallpaper_style={'true' if s['panel_live_wallpaper_style'] else 'false'}",
+        f"terminal_theme={s['terminal_theme']}",
+        f"terminal_opacity={int(s['terminal_opacity'])}",
+        f"connect_enabled={'true' if s['connect_enabled'] else 'false'}",
+        f"connect_port={int(s['connect_port'])}",
+        f"connect_remote_url={str(s.get('connect_remote_url', '') or '').strip().rstrip('/')}",
+    ]
+    for sk in SHORTCUT_DEFAULTS:
+        lines.append(f"{sk}={s.get(sk, SHORTCUT_DEFAULTS[sk])}")
+    ini_path = cdir / "settings.ini"
+    tmp_path = cdir / f"settings.ini.tmp.{os.getpid()}"
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, ini_path)
+    (cdir / "panel_layout").write_text(f"{s['panel_layout']}\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Fast ctypes libX11 IPC to reload lunar-wm & lunar-panel live
+# ---------------------------------------------------------------------------
+
+class _XClientMessageData(ctypes.Union):
+    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", _XClientMessageData),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
+
+
+_X11: Any = None
+_X11_ERR_CB: Any = None
+
+
+def _x11_lib() -> Any:
+    global _X11, _X11_ERR_CB
+    if _X11 is None:
+        lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
+        lib.XSetErrorHandler.argtypes = [err_cb_type]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        lib.XSetErrorHandler(_X11_ERR_CB)
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+        _X11 = lib
+    return _X11
+
+
+def send_lunar_ipc(reload_wm: bool = True, reload_panel: bool = True, reload_wallpaper: bool = False) -> None:
+    disp = os.environ.get("DISPLAY", ":0")
+    try:
+        lib = _x11_lib()
+        dpy = lib.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = lib.XDefaultRootWindow(dpy)
+            if reload_wm:
+                wm_atom = lib.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+                for action in (([2] if reload_wallpaper else []) + [6]):
+                    ev = _XEvent()
+                    ev.xclient.type = 33
+                    ev.xclient.display = dpy
+                    ev.xclient.window = root
+                    ev.xclient.message_type = wm_atom
+                    ev.xclient.format = 32
+                    ev.xclient.data.l[0] = action
+                    lib.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+
+            if reload_panel:
+                prop_atom = lib.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+                actual_type = ctypes.c_ulong(0)
+                actual_fmt = ctypes.c_int(0)
+                n_items = ctypes.c_ulong(0)
+                bytes_after = ctypes.c_ulong(0)
+                data_ptr = ctypes.c_void_p(0)
+                panel_win = 0
+                rc = lib.XGetWindowProperty(
+                    dpy,
+                    root,
+                    prop_atom,
+                    0,
+                    1,
+                    0,
+                    33,  # XA_WINDOW
+                    ctypes.byref(actual_type),
+                    ctypes.byref(actual_fmt),
+                    ctypes.byref(n_items),
+                    ctypes.byref(bytes_after),
+                    ctypes.byref(data_ptr),
+                )
+                if rc == 0 and data_ptr.value:
+                    if n_items.value >= 1 and actual_fmt.value == 32:
+                        panel_win = ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_ulong))[0]
+                    lib.XFree(data_ptr)
+                if panel_win:
+                    pnl_atom = lib.XInternAtom(dpy, b"_LUNAR_PANEL_ACTION", 0)
+                    for action in (([6] if reload_wallpaper else []) + [12]):
+                        ev = _XEvent()
+                        ev.xclient.type = 33
+                        ev.xclient.display = dpy
+                        ev.xclient.window = panel_win
+                        ev.xclient.message_type = pnl_atom
+                        ev.xclient.format = 32
+                        ev.xclient.data.l[0] = action
+                        lib.XSendEvent(dpy, panel_win, 0, 0, ctypes.byref(ev))
+            lib.XFlush(dpy)
+        finally:
+            lib.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def script_tool_path(name: str) -> str:
+    local = Path(__file__).resolve().parent / name
+    if local.exists():
+        return str(local)
+    return shutil.which(name) or f"/usr/bin/{name}"
+
+
+def live_wallpaper_tool_path() -> str:
+    return script_tool_path("lunar-live-wallpaper")
+
+
+def call_script_json(name: str, args: list[str], timeout: float = 5.0) -> Any:
+    tool = script_tool_path(name)
+    try:
+        res = subprocess.run([tool, *args], capture_output=True, text=True, check=False, timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except Exception:
+        return out
+
+
+def call_live_tool(args: list[str], timeout: float = 10.0) -> Any:
+    tool = live_wallpaper_tool_path()
+    try:
+        res = subprocess.run([tool, *args], capture_output=True, text=True, check=False, timeout=timeout)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    if not out:
+        return {}
+    try:
+        return json.loads(out)
+    except Exception:
+        return out
+
+
+def collect_wallpaper_paths() -> list[Path]:
+    dirs = [
+        Path(__file__).resolve().parent.parent / "assets" / "wallpapers",
+        Path("/usr/share/lunar-de/assets/wallpapers"),
+        Path("/usr/share/backgrounds"),
+        Path.home() / "Pictures" / "Wallpapers",
+    ]
+    seen_names: set[str] = set()
+    out: list[Path] = []
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in exts:
+                continue
+            key = p.name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            out.append(p)
+    return out
+
+
+class LayoutPreviewArea(Gtk.DrawingArea):
+    def __init__(self, layout_id: str, settings: dict[str, Any]):
+        super().__init__()
+        self.layout_id = layout_id
+        self.settings = settings
+        self.set_size_request(132, 74)
+        self.connect("draw", self._on_draw)
+
+    def _accent_rgb(self) -> tuple[float, float, float]:
+        hex_col = "#38bdf8"
+        for k, _, pri, _ in ACCENTS:
+            if k == self.settings["accent_color"]:
+                hex_col = pri
+                break
+        return (
+            int(hex_col[1:3], 16) / 255.0,
+            int(hex_col[3:5], 16) / 255.0,
+            int(hex_col[5:7], 16) / 255.0,
+        )
+
+    def _round_rect(self, cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -1.5708, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+        cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+        cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+        cr.close_path()
+
+    def _on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
+        w = float(self.get_allocated_width())
+        h = float(self.get_allocated_height())
+        ar, ag, ab = self._accent_rgb()
+
+        self._round_rect(cr, 1, 1, w - 2, h - 2, 7)
+        cr.set_source_rgb(0.06, 0.09, 0.16)
+        cr.fill()
+
+        # Decorative mini window
+        self._round_rect(cr, 18, 18, w * 0.56, h - 38, 4)
+        cr.set_source_rgba(0.18, 0.24, 0.35, 0.72)
+        cr.fill()
+
+        lid = self.layout_id
+        if lid == "taskbar":
+            cr.rectangle(2, h - 16, w - 4, 14)
+            cr.set_source_rgb(0.11, 0.15, 0.22)
+            cr.fill()
+            self._round_rect(cr, w * 0.5 - 24, h - 13, 48, 8, 3)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+        elif lid == "taskbar-top":
+            cr.rectangle(2, 2, w - 4, 14)
+            cr.set_source_rgb(0.11, 0.15, 0.22)
+            cr.fill()
+            self._round_rect(cr, w * 0.5 - 24, 5, 48, 8, 3)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+        elif lid == "floating-dock":
+            dw = max(60.0, w - 28.0)
+            dx = (w - dw) * 0.5
+            self._round_rect(cr, dx, h - 18, dw, 13, 6.5)
+            cr.set_source_rgb(0.15, 0.21, 0.31)
+            cr.fill_preserve()
+            cr.set_source_rgb(ar, ag, ab)
+            cr.set_line_width(1.2)
+            cr.stroke()
+            self._round_rect(cr, w * 0.5 - 20, h - 14, 40, 5, 2.5)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+        elif lid == "classic-bottom":
+            cr.rectangle(2, h - 15, w - 4, 13)
+            cr.set_source_rgb(0.11, 0.15, 0.22)
+            cr.fill()
+            self._round_rect(cr, 6, h - 12, 22, 7, 2.5)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+            self._round_rect(cr, 32, h - 12, 34, 7, 2.5)
+            cr.set_source_rgba(0.5, 0.58, 0.7, 0.85)
+            cr.fill()
+        elif lid == "compact-bottom":
+            cr.rectangle(2, h - 11, w - 4, 9)
+            cr.set_source_rgb(0.11, 0.15, 0.22)
+            cr.fill()
+            self._round_rect(cr, 7, h - 8.5, 10, 4, 2)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+            self._round_rect(cr, w * 0.5 - 12, h - 8.5, 24, 4, 2)
+            cr.set_source_rgba(0.9, 0.94, 0.98, 0.85)
+            cr.fill()
+        else:  # top
+            cr.rectangle(2, 2, w - 4, 9)
+            cr.set_source_rgb(0.11, 0.15, 0.22)
+            cr.fill()
+            self._round_rect(cr, 7, 4.5, 10, 4, 2)
+            cr.set_source_rgb(ar, ag, ab)
+            cr.fill()
+            self._round_rect(cr, w * 0.5 - 12, 4.5, 24, 4, 2)
+            cr.set_source_rgba(0.9, 0.94, 0.98, 0.85)
+            cr.fill()
+        return False
+
+
+class LunarSettingsWindow(Gtk.Window):
+    def __init__(self, initial_page: str = "appearance", latest_only: bool = False):
+        super().__init__(title="Lunar Settings")
+        self.set_default_size(940, 650)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_role("lunar-settings")
+        GLib.set_prgname("lunar-settings")
+        self.settings = load_settings()
+        self.syncing_ui = False
+        self.latest_only = latest_only
+
+        self.layout_buttons: dict[str, Gtk.Button] = {}
+        self.layout_previews: list[LayoutPreviewArea] = []
+        self.accent_buttons: dict[str, Gtk.Button] = {}
+        self.ws_buttons: dict[int, Gtk.Button] = {}
+        self.wp_tiles: dict[str, Gtk.Button] = {}
+        self.shortcut_buttons: dict[str, Gtk.Button] = {}
+        self.super_full_switch: Gtk.Switch | None = None
+        self.show_borders_switch: Gtk.Switch | None = None
+        self.border_width_spin: Gtk.SpinButton | None = None
+        self.show_titlebars_switch: Gtk.Switch | None = None
+        self.windows_cover_taskbar_switch: Gtk.Switch | None = None
+        self.separate_open_windows_switch: Gtk.Switch | None = None
+        self.live_wp_switch: Gtk.Switch | None = None
+        self.live_wp_status_label: Gtk.Label | None = None
+        self.live_wp_flow: Gtk.FlowBox | None = None
+        self.live_wp_tiles: dict[str, Gtk.Button] = {}
+        self.app_live_tiles: dict[str, Gtk.Button] = {}
+        self.term_theme_buttons: dict[str, Gtk.Button] = {}
+        self.term_opacity_scale: Gtk.Scale | None = None
+        self.live_mute_switch: Gtk.Switch | None = None
+        self.live_pause_fs_switch: Gtk.Switch | None = None
+        self.live_engine_combo: Gtk.ComboBoxText | None = None
+        self.wp_queue: list[tuple[str, Gtk.Image]] = []
+        self._wp_thumbs_started = False
+        self.connect_pin_lbl: Gtk.Label | None = None
+        self.connect_uri_lbl: Gtk.Label | None = None
+        self.connect_ts_lbl: Gtk.Label | None = None
+        self.connect_status_lbl: Gtk.Label | None = None
+        self.connect_qr_area: Gtk.DrawingArea | None = None
+        self.connect_qr_matrix: list[list[bool]] = []
+        self.connect_current_uri: str = ""
+        self.connect_ts_uri: str = ""
+        self.connect_copy_ts_btn: Gtk.Button | None = None
+        self.connect_remote_entry: Gtk.Entry | None = None
+        self.sandbox_monitors: int = 1
+        self.sandbox_filter_new: bool = bool(latest_only)
+        self.sandbox_all_btn: Gtk.Button | None = None
+        self.sandbox_new_btn: Gtk.Button | None = None
+        self.sandbox_mon1_btn: Gtk.Button | None = None
+        self.sandbox_mon2_btn: Gtk.Button | None = None
+        self.sandbox_status_lbl: Gtk.Label | None = None
+        self.sandbox_flow: Gtk.FlowBox | None = None
+
+        self._setup_css()
+        self._build_ui(initial_page)
+        self._refresh_active_styles()
+
+    def _setup_css(self) -> None:
+        screen = Gdk.Screen.get_default()
+        base = Gtk.CssProvider()
+        base.load_from_data(BASE_CSS)
+        Gtk.StyleContext.add_provider_for_screen(screen, base, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        self.accent_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, self.accent_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
+        )
+        self._update_accent_css()
+
+    def _update_accent_css(self) -> None:
+        pri, fill = "#38bdf8", "#0284c7"
+        for k, _, p, f in ACCENTS:
+            if k == self.settings["accent_color"]:
+                pri, fill = p, f
+                break
+        css = f"""
+        stacksidebar list row:selected,
+        stacksidebar list row.activatable:selected,
+        stacksidebar list row:selected:hover {{
+            background-image: none;
+            background-color: {fill};
+            color: #ffffff;
+            font-weight: 700;
+        }}
+        button.suggested-action,
+        button.suggested-action:hover {{
+            background-image: none;
+            background-color: {fill};
+            border-color: {pri};
+            color: #ffffff;
+            font-weight: 600;
+        }}
+        .layout-card.active-choice {{
+            background-color: #1c2d45;
+            border: 2px solid {pri};
+        }}
+        .accent-chip.active-choice {{
+            border: 2px solid #ffffff;
+        }}
+        .wp-tile.active-choice {{
+            border: 2px solid {pri};
+            background-color: #1c2d45;
+        }}
+        switch:checked slider {{
+            background-image: none;
+            background-color: #ffffff;
+        }}
+        switch:checked {{
+            background-image: none;
+            background-color: {fill};
+            border-color: {pri};
+        }}
+        scale contents trough highlight,
+        scale trough highlight {{
+            background-image: none;
+            background-color: {pri};
+            border-color: {pri};
+        }}
+        """.encode("utf-8")
+        self.accent_provider.load_from_data(css)
+
+    def _apply_change(self, reload_wm: bool = True, reload_panel: bool = True, reload_wp: bool = False) -> None:
+        save_settings(self.settings)
+        self._update_accent_css()
+        self._refresh_active_styles()
+        for p in self.layout_previews:
+            p.queue_draw()
+        send_lunar_ipc(reload_wm=reload_wm, reload_panel=reload_panel, reload_wallpaper=reload_wp)
+
+    def _refresh_active_styles(self) -> None:
+        cur_layout = self.settings["panel_layout"]
+        for lid, btn in self.layout_buttons.items():
+            ctx = btn.get_style_context()
+            if lid == cur_layout:
+                ctx.add_class("active-choice")
+            else:
+                ctx.remove_class("active-choice")
+
+        cur_accent = self.settings["accent_color"]
+        for aid, btn in self.accent_buttons.items():
+            ctx = btn.get_style_context()
+            if aid == cur_accent:
+                ctx.add_class("active-choice")
+            else:
+                ctx.remove_class("active-choice")
+
+        cur_ws = int(self.settings["workspaces"])
+        for n, btn in self.ws_buttons.items():
+            ctx = btn.get_style_context()
+            if n == cur_ws:
+                ctx.add_class("suggested-action")
+            else:
+                ctx.remove_class("suggested-action")
+
+        for sk, btn in self.shortcut_buttons.items():
+            btn.set_label(self._format_shortcut_label(str(self.settings.get(sk, "Disabled"))))
+        if self.super_full_switch is not None and not self.syncing_ui:
+            self.syncing_ui = True
+            self.super_full_switch.set_active(bool(self.settings.get("super_opens_fullscreen_grid", False)))
+            self.syncing_ui = False
+        borders_on = bool(self.settings.get("show_window_borders", True))
+        if self.show_borders_switch is not None and not self.syncing_ui:
+            self.syncing_ui = True
+            self.show_borders_switch.set_active(borders_on)
+            self.syncing_ui = False
+        if self.border_width_spin is not None:
+            self.border_width_spin.set_sensitive(borders_on)
+            if not self.syncing_ui:
+                self.syncing_ui = True
+                self.border_width_spin.set_value(int(self.settings.get("window_border_width", 2)))
+                self.syncing_ui = False
+        if self.show_titlebars_switch is not None and not self.syncing_ui:
+            self.syncing_ui = True
+            self.show_titlebars_switch.set_active(bool(self.settings.get("show_window_titlebars", True)))
+            self.syncing_ui = False
+        if self.windows_cover_taskbar_switch is not None and not self.syncing_ui:
+            self.syncing_ui = True
+            self.windows_cover_taskbar_switch.set_active(bool(self.settings.get("windows_cover_taskbar", False)))
+            if self.separate_open_windows_switch is not None:
+                self.separate_open_windows_switch.set_active(bool(self.settings.get("separate_open_windows", False)))
+            self.syncing_ui = False
+        live_on = bool(self.settings.get("live_wallpaper_enabled", False))
+        cur_live = str(self.settings.get("live_wallpaper_source", ""))
+        if self.live_wp_switch is not None and not self.syncing_ui:
+            self.syncing_ui = True
+            self.live_wp_switch.set_active(live_on)
+            self.syncing_ui = False
+        for lid, btn in self.live_wp_tiles.items():
+            ctx = btn.get_style_context()
+            if live_on and lid == cur_live:
+                ctx.add_class("active-choice")
+            else:
+                ctx.remove_class("active-choice")
+        for lid, btn in self.app_live_tiles.items():
+            ctx = btn.get_style_context()
+            if live_on and lid == cur_live:
+                ctx.add_class("active-choice")
+            else:
+                ctx.remove_class("active-choice")
+        cur_term = str(self.settings.get("terminal_theme", "midnight"))
+        for tid, btn in self.term_theme_buttons.items():
+            ctx = btn.get_style_context()
+            if tid == cur_term:
+                ctx.add_class("suggested-action")
+            else:
+                ctx.remove_class("suggested-action")
+
+    def _make_card(self, title: str, subtitle: str = "") -> tuple[Gtk.Box, Gtk.Box]:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("lunar-card")
+        hdr = Gtk.Label(label=title, xalign=0)
+        hdr.get_style_context().add_class("lunar-section-title")
+        card.pack_start(hdr, False, False, 0)
+        if subtitle:
+            sub = Gtk.Label(label=subtitle, xalign=0)
+            sub.get_style_context().add_class("lunar-subtitle")
+            sub.set_line_wrap(True)
+            card.pack_start(sub, False, False, 0)
+        return card, card
+
+    def _switch_row(self, title: str, subtitle: str, key: str, reload_wm: bool = True, reload_panel: bool = True) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lbl = Gtk.Label(label=title, xalign=0)
+        lbl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+        sub = Gtk.Label(label=subtitle, xalign=0)
+        sub.get_style_context().add_class("lunar-subtitle")
+        labels.pack_start(lbl, False, False, 0)
+        labels.pack_start(sub, False, False, 0)
+
+        sw = Gtk.Switch()
+        sw.set_active(bool(self.settings[key]))
+        sw.set_valign(Gtk.Align.CENTER)
+
+        def on_notify(widget: Gtk.Switch, _pspec: Any) -> None:
+            if self.syncing_ui:
+                return
+            self.settings[key] = widget.get_active()
+            self._apply_change(reload_wm=reload_wm, reload_panel=reload_panel)
+
+        sw.connect("notify::active", on_notify)
+        row.pack_start(labels, True, True, 0)
+        row.pack_end(sw, False, False, 0)
+        return row
+
+    def _build_ui(self, initial_page: str) -> None:
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        hb.set_title("Lunar Settings")
+        hb.set_subtitle("Control Center for Lunar DE")
+        self.set_titlebar(hb)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.add(root)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(140)
+
+        sidebar = Gtk.StackSidebar()
+        sidebar.set_stack(self.stack)
+        sidebar.set_size_request(210, -1)
+
+        root.pack_start(sidebar, False, False, 0)
+        root.pack_start(self.stack, True, True, 0)
+
+        pages = [
+            ("appearance", "Appearance & Layouts", self._build_appearance_page()),
+            ("wallpapers", "Wallpapers", self._build_wallpapers_page()),
+            ("desktop", "Desktop & Windows", self._build_desktop_page()),
+            ("scripts", "Window Scripts", self._build_scripts_page()),
+            ("displays", "Displays & Audio", self._build_displays_page()),
+            ("ai", "Gemini Live & AI", self._build_ai_page()),
+            ("connect", "Lunar Connect", self._build_connect_page()),
+            ("testing", "Testing", self._build_testing_page()),
+            ("shortcuts", "Keyboard Shortcuts", self._build_shortcuts_page()),
+            ("about", "About", self._build_about_page()),
+        ]
+        for name, title, widget in pages:
+            sw = Gtk.ScrolledWindow()
+            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            box.set_margin_top(18)
+            box.set_margin_bottom(22)
+            box.set_margin_start(20)
+            box.set_margin_end(20)
+            hdr = Gtk.Label(label=title, xalign=0)
+            hdr.get_style_context().add_class("lunar-title")
+            box.pack_start(hdr, False, False, 0)
+            box.pack_start(widget, False, False, 0)
+            sw.add(box)
+            self.stack.add_titled(sw, name, title)
+
+        page_aliases = {
+            "appearance": "appearance",
+            "layouts": "appearance",
+            "layout": "appearance",
+            "wallpapers": "wallpapers",
+            "wallpaper": "wallpapers",
+            "wp": "wallpapers",
+            "desktop": "desktop",
+            "windows": "desktop",
+            "rules": "desktop",
+            "scripts": "scripts",
+            "script": "scripts",
+            "macros": "scripts",
+            "macro": "scripts",
+            "displays": "displays",
+            "display": "displays",
+            "audio": "displays",
+            "ai": "ai",
+            "gemini": "ai",
+            "live": "ai",
+            "connect": "connect",
+            "phone": "connect",
+            "android": "connect",
+            "mobile": "connect",
+            "testing": "testing",
+            "test": "testing",
+            "sandbox": "testing",
+            "vm": "testing",
+            "whatsnew": "testing",
+            "shortcuts": "shortcuts",
+            "keys": "shortcuts",
+            "keybindings": "shortcuts",
+            "about": "about",
+        }
+        target = page_aliases.get(initial_page.strip().lower(), "appearance")
+        def _on_page_switch(_stk: Gtk.Stack, _pspec: Any) -> None:
+            if self.stack.get_visible_child_name() == "wallpapers":
+                self._start_wp_thumb_loader()
+        self.stack.connect("notify::visible-child-name", _on_page_switch)
+        self.show_all()
+        self.stack.set_visible_child_name(target)
+        if target == "wallpapers":
+            GLib.timeout_add(150, self._start_wp_thumb_loader)
+
+    # ------------------------------------------------------------------
+    # Page 1: Appearance & Layouts
+    # ------------------------------------------------------------------
+
+    def _build_appearance_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_layouts, _ = self._make_card(
+            "Panel & Dock Layouts (6 Presets)",
+            "Changes apply live across your desktop bar and reserved workarea.",
+        )
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10, column_homogeneous=True)
+        for idx, (lid, title, desc) in enumerate(LAYOUTS):
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("layout-card")
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            preview = LayoutPreviewArea(lid, self.settings)
+            self.layout_previews.append(preview)
+            lbl_t = Gtk.Label(label=title, xalign=0)
+            lbl_t.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            lbl_d = Gtk.Label(label=desc, xalign=0)
+            lbl_d.get_style_context().add_class("lunar-subtitle")
+            inner.pack_start(preview, False, False, 0)
+            inner.pack_start(lbl_t, False, False, 0)
+            inner.pack_start(lbl_d, False, False, 0)
+            btn.add(inner)
+            btn.connect("clicked", self._on_layout_clicked, lid)
+            self.layout_buttons[lid] = btn
+            grid.attach(btn, idx % 3, idx // 3, 1, 1)
+        card_layouts.pack_start(grid, False, False, 0)
+        wrap.pack_start(card_layouts, False, False, 0)
+
+        card_theme, _ = self._make_card(
+            "Accent Color & Glass Opacity",
+            "Applies across window borders, active indicators, popups, and launchers.",
+        )
+        swatch_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for aid, label, pri_hex, _ in ACCENTS:
+            btn = Gtk.Button()
+            btn.set_tooltip_text(label)
+            btn.get_style_context().add_class("accent-chip")
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dot = Gtk.DrawingArea()
+            dot.set_size_request(14, 14)
+
+            def _draw_dot(_w: Gtk.Widget, cr: cairo.Context, hcol: str = pri_hex) -> bool:
+                cr.arc(7, 7, 6.5, 0, 6.2832)
+                cr.set_source_rgb(
+                    int(hcol[1:3], 16) / 255.0,
+                    int(hcol[3:5], 16) / 255.0,
+                    int(hcol[5:7], 16) / 255.0,
+                )
+                cr.fill()
+                return False
+
+            dot.connect("draw", _draw_dot)
+            box.pack_start(dot, False, False, 0)
+            box.pack_start(Gtk.Label(label=label), False, False, 0)
+            btn.add(box)
+            btn.connect("clicked", self._on_accent_clicked, aid)
+            self.accent_buttons[aid] = btn
+            swatch_row.pack_start(btn, False, False, 0)
+        card_theme.pack_start(swatch_row, False, False, 0)
+
+        op_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        op_lbl = Gtk.Label(label="Panel Glass Opacity (%)", xalign=0)
+        op_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 55, 95, 1)
+        op_scale.set_value(int(self.settings["panel_opacity"]))
+        op_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+        def on_op_changed(scale: Gtk.Scale) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["panel_opacity"] = int(round(scale.get_value()))
+            self._apply_change(reload_wm=False, reload_panel=True)
+
+        op_scale.connect("value-changed", on_op_changed)
+        op_row.pack_start(op_lbl, False, False, 0)
+        op_row.pack_start(op_scale, True, True, 0)
+        card_theme.pack_start(op_row, False, False, 4)
+        card_theme.pack_start(
+            self._switch_row(
+                "Taskbar Live Wallpaper Style",
+                "Composite live wallpaper smoothly through translucent taskbar glass (otherwise renders static wallpaper strip).",
+                "panel_live_wallpaper_style",
+                False,
+                True,
+            ),
+            False,
+            False,
+            2,
+        )
+        wrap.pack_start(card_theme, False, False, 0)
+
+        # Quick Live Wallpapers selector directly inside Appearance
+        card_qlive, _ = self._make_card(
+            "Quick Live Wallpapers (40+ Bundled)",
+            "Pick an animated background right here or open the full Wallpapers gallery for custom HTML/MP4/MPV files.",
+        )
+        qlive_row = Gtk.FlowBox()
+        qlive_row.set_valign(Gtk.Align.START)
+        qlive_row.set_max_children_per_line(6)
+        qlive_row.set_min_children_per_line(3)
+        qlive_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        qlive_row.set_row_spacing(6)
+        qlive_row.set_column_spacing(6)
+        data = call_live_tool(["list", "--json"])
+        q_items = data if isinstance(data, list) else []
+        for it in q_items[:6]:
+            wid = str(it.get("id", ""))
+            title = str(it.get("title", wid))
+            thumb = str(it.get("thumbnail", ""))
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("wp-tile")
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            img = Gtk.Image()
+            img.set_size_request(112, 63)
+            if thumb and Path(thumb).is_file():
+                try:
+                    img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 112, 63, False))
+                except Exception:
+                    pass
+            lbl = Gtk.Label(label=title[:15], xalign=0)
+            lbl.get_style_context().add_class("lunar-subtitle")
+            vb.pack_start(img, False, False, 0)
+            vb.pack_start(lbl, False, False, 0)
+            btn.add(vb)
+            btn.connect("clicked", self._on_live_tile_clicked, wid)
+            self.app_live_tiles[wid] = btn
+            qlive_row.add(btn)
+        card_qlive.pack_start(qlive_row, False, False, 0)
+
+        qlive_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_all_live = Gtk.Button(label="Browse All 40+ Live Wallpapers")
+        btn_all_live.get_style_context().add_class("suggested-action")
+        btn_all_live.connect("clicked", lambda *_: self.stack.set_visible_child_name("wallpapers"))
+        btn_stop_app_live = Gtk.Button(label="Stop Live Wallpaper")
+        btn_stop_app_live.connect("clicked", self._on_live_stop_clicked)
+        qlive_btns.pack_start(btn_all_live, False, False, 0)
+        qlive_btns.pack_end(btn_stop_app_live, False, False, 0)
+        card_qlive.pack_start(qlive_btns, False, False, 2)
+        wrap.pack_start(card_qlive, False, False, 0)
+
+        # Custom Lunar Terminal Skin card
+        card_term, _ = self._make_card(
+            "Lunar Terminal Skin",
+            "Translucent RGBA VTE terminal theme, opacity, and custom git-aware Lunar prompt.",
+        )
+        t_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for tid, tlabel in (("midnight", "Midnight"), ("aurora", "Aurora"), ("cyber", "Cyber"), ("solar", "Solar"), ("frost", "Frost")):
+            tb = Gtk.Button(label=tlabel)
+            def _pick_term(_b: Gtk.Button, tk: str = tid) -> None:
+                self.settings["terminal_theme"] = tk
+                self._apply_change(reload_wm=False, reload_panel=False)
+            tb.connect("clicked", _pick_term)
+            self.term_theme_buttons[tid] = tb
+            t_row.pack_start(tb, False, False, 0)
+        card_term.pack_start(t_row, False, False, 0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        top_row.pack_start(Gtk.Label(label="Terminal Opacity (%)", xalign=0), False, False, 0)
+        t_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 55, 100, 1)
+        t_scale.set_value(int(self.settings.get("terminal_opacity", 92)))
+        t_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        def _on_top_chg(sc: Gtk.Scale) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["terminal_opacity"] = int(round(sc.get_value()))
+            self._apply_change(reload_wm=False, reload_panel=False)
+        t_scale.connect("value-changed", _on_top_chg)
+        self.term_opacity_scale = t_scale
+        top_row.pack_start(t_scale, True, True, 0)
+        card_term.pack_start(top_row, False, False, 2)
+
+        t_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_launch_term = Gtk.Button(label="Launch Lunar Terminal")
+        btn_launch_term.get_style_context().add_class("suggested-action")
+        btn_launch_term.connect("clicked", lambda *_: subprocess.Popen([script_tool_path("lunar-terminal")], start_new_session=True))
+        btn_gnome_skin = Gtk.Button(label="Sync Skin to GNOME Terminal")
+        btn_gnome_skin.connect("clicked", lambda *_: subprocess.Popen([script_tool_path("lunar-terminal"), "--apply-gnome-skin", "--theme", str(self.settings["terminal_theme"]), "--opacity", str(self.settings["terminal_opacity"])], start_new_session=True))
+        t_actions.pack_start(btn_launch_term, False, False, 0)
+        t_actions.pack_end(btn_gnome_skin, False, False, 0)
+        card_term.pack_start(t_actions, False, False, 2)
+        wrap.pack_start(card_term, False, False, 0)
+
+        card_clock, _ = self._make_card("Panel Clock Format")
+        card_clock.pack_start(self._switch_row("24-Hour Clock", "Use 24h instead of 12h AM/PM", "clock_24h", False, True), False, False, 0)
+        card_clock.pack_start(self._switch_row("Show Date", "Display month and day next to time", "clock_show_date", False, True), False, False, 0)
+        card_clock.pack_start(self._switch_row("Show Seconds", "Include seconds on panel clock", "clock_show_seconds", False, True), False, False, 0)
+        wrap.pack_start(card_clock, False, False, 0)
+        return wrap
+
+    def _on_layout_clicked(self, _btn: Gtk.Button, layout_id: str) -> None:
+        self.settings["panel_layout"] = layout_id
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    def _on_accent_clicked(self, _btn: Gtk.Button, accent_id: str) -> None:
+        self.settings["accent_color"] = accent_id
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    # ------------------------------------------------------------------
+    # Page 2: Wallpapers
+    # ------------------------------------------------------------------
+
+    def _build_wallpapers_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        wp_file = config_dir() / "wallpaper"
+        cur_wp = wp_file.read_text(encoding="utf-8", errors="ignore").strip() if wp_file.exists() else ""
+
+        # Live Wallpaper Service card
+        card_live, _ = self._make_card(
+            "Live Wallpaper Service (32 Shipped + Custom HTML / MP4 / MPV)",
+            "Render smooth HTML5/Canvas or video backgrounds with per-monitor fullscreen auto-pause.",
+        )
+
+        live_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        live_lbl = Gtk.Label(xalign=0)
+        live_lbl.set_markup("<b>Enable Live Wallpaper</b>")
+        self.live_wp_switch = Gtk.Switch()
+        self.live_wp_switch.set_active(bool(self.settings.get("live_wallpaper_enabled", False)))
+        self.live_wp_switch.connect("notify::active", self._on_live_wp_toggled)
+
+        btn_add_media = Gtk.Button(label="+ Add Media File...")
+        btn_add_media.get_style_context().add_class("suggested-action")
+        btn_add_media.connect("clicked", self._on_live_add_clicked)
+        btn_next_live = Gtk.Button(label="Next Live")
+        btn_next_live.connect("clicked", self._on_live_next_clicked)
+        btn_stop_live = Gtk.Button(label="Stop")
+        btn_stop_live.connect("clicked", self._on_live_stop_clicked)
+
+        live_top.pack_start(live_lbl, True, True, 0)
+        live_top.pack_end(self.live_wp_switch, False, False, 0)
+        live_top.pack_end(btn_stop_live, False, False, 0)
+        live_top.pack_end(btn_next_live, False, False, 0)
+        live_top.pack_end(btn_add_media, False, False, 0)
+        card_live.pack_start(live_top, False, False, 0)
+
+        live_opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        mute_lbl = Gtk.Label(label="Mute Audio", xalign=0)
+        self.live_mute_switch = Gtk.Switch()
+        self.live_mute_switch.set_active(bool(self.settings.get("live_wallpaper_mute", True)))
+        self.live_mute_switch.connect("notify::active", self._on_live_option_changed)
+
+        pfs_lbl = Gtk.Label(label="Per-Monitor Pause on Fullscreen", xalign=0)
+        self.live_pause_fs_switch = Gtk.Switch()
+        self.live_pause_fs_switch.set_active(bool(self.settings.get("live_wallpaper_pause_fullscreen", True)))
+        self.live_pause_fs_switch.connect("notify::active", self._on_live_option_changed)
+
+        eng_lbl = Gtk.Label(label="Engine", xalign=0)
+        self.live_engine_combo = Gtk.ComboBoxText()
+        for eid, elabel in (("auto", "Auto (Recommended)"), ("mpv", "MPV Video"), ("webkit", "WebKit HTML5")):
+            self.live_engine_combo.append(eid, elabel)
+        self.live_engine_combo.set_active_id(str(self.settings.get("live_wallpaper_engine", "auto")))
+        self.live_engine_combo.connect("changed", self._on_live_option_changed)
+
+        live_opts.pack_start(mute_lbl, False, False, 0)
+        live_opts.pack_start(self.live_mute_switch, False, False, 0)
+        live_opts.pack_start(pfs_lbl, False, False, 10)
+        live_opts.pack_start(self.live_pause_fs_switch, False, False, 0)
+        live_opts.pack_end(self.live_engine_combo, False, False, 0)
+        live_opts.pack_end(eng_lbl, False, False, 0)
+        card_live.pack_start(live_opts, False, False, 2)
+
+        cur_live_src = str(self.settings.get("live_wallpaper_source", "") or "None")
+        live_state = "Enabled" if self.settings.get("live_wallpaper_enabled") else "Disabled"
+        self.live_wp_status_label = Gtk.Label(label=f"Service: {live_state} — Source: {cur_live_src}", xalign=0)
+        self.live_wp_status_label.get_style_context().add_class("lunar-subtitle")
+        card_live.pack_start(self.live_wp_status_label, False, False, 0)
+
+        self.live_wp_flow = Gtk.FlowBox()
+        self.live_wp_flow.set_valign(Gtk.Align.START)
+        self.live_wp_flow.set_max_children_per_line(4)
+        self.live_wp_flow.set_min_children_per_line(3)
+        self.live_wp_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.live_wp_flow.set_row_spacing(8)
+        self.live_wp_flow.set_column_spacing(8)
+        card_live.pack_start(self.live_wp_flow, False, False, 0)
+        self._rebuild_live_gallery()
+        wrap.pack_start(card_live, False, False, 0)
+
+        card_cfg, _ = self._make_card(
+            "Static Wallpaper Auto-Rotate & Cross-Fade",
+            "All 48 bundled 2K PNG backgrounds cross-fade smoothly inside lunar-wm and lunar-panel.",
+        )
+
+        rot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        rot_lbl = Gtk.Label(label="Auto-Rotate Through All Wallpapers", xalign=0)
+        rot_lbl.set_markup("<b>Auto-Rotate Through All Wallpapers</b>")
+        self.wp_cycle_switch = Gtk.Switch()
+        self.wp_cycle_switch.set_active(cur_wp == "CYCLE_ALL")
+        self.wp_cycle_switch.connect("notify::active", self._on_wp_cycle_toggled)
+        rot_row.pack_start(rot_lbl, True, True, 0)
+        rot_row.pack_end(self.wp_cycle_switch, False, False, 0)
+        card_cfg.pack_start(rot_row, False, False, 0)
+
+        sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        sec_row.pack_start(Gtk.Label(label="Rotate Interval (seconds)", xalign=0), True, True, 0)
+        sec_spin = Gtk.SpinButton.new_with_range(5, 3600, 5)
+        sec_spin.set_value(int(self.settings["wallpaper_cycle_seconds"]))
+
+        def on_sec_changed(sp: Gtk.SpinButton) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["wallpaper_cycle_seconds"] = int(sp.get_value())
+            self._apply_change(reload_wm=False, reload_panel=True)
+
+        sec_spin.connect("value-changed", on_sec_changed)
+        sec_row.pack_end(sec_spin, False, False, 0)
+        card_cfg.pack_start(sec_row, False, False, 0)
+
+        fade_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        fade_row.pack_start(Gtk.Label(label="Cross-Fade Duration (ms)", xalign=0), False, False, 0)
+        fade_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 2000, 50)
+        fade_scale.set_value(int(self.settings["wallpaper_fade_ms"]))
+        fade_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+        def on_fade_changed(sc: Gtk.Scale) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["wallpaper_fade_ms"] = int(round(sc.get_value()))
+            self._apply_change(reload_wm=True, reload_panel=False)
+
+        fade_scale.connect("value-changed", on_fade_changed)
+        fade_row.pack_start(fade_scale, True, True, 0)
+        card_cfg.pack_start(fade_row, False, False, 0)
+        wrap.pack_start(card_cfg, False, False, 0)
+
+        card_gal, _ = self._make_card("Static Wallpaper Gallery (click any wallpaper to apply)")
+        self.wp_status_label = Gtk.Label(label=f"Active: {cur_wp or 'Default'}", xalign=0)
+        self.wp_status_label.get_style_context().add_class("lunar-subtitle")
+        card_gal.pack_start(self.wp_status_label, False, False, 0)
+
+        flow = Gtk.FlowBox()
+        flow.set_valign(Gtk.Align.START)
+        flow.set_max_children_per_line(4)
+        flow.set_min_children_per_line(3)
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_row_spacing(8)
+        flow.set_column_spacing(8)
+
+        paths = collect_wallpaper_paths()
+        for p in paths:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("wp-tile")
+            if str(p) == cur_wp:
+                btn.get_style_context().add_class("active-choice")
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            img = Gtk.Image()
+            img.set_size_request(144, 81)
+            lbl = Gtk.Label(label=p.stem[:20])
+            lbl.get_style_context().add_class("lunar-subtitle")
+            vb.pack_start(img, False, False, 0)
+            vb.pack_start(lbl, False, False, 0)
+            btn.add(vb)
+            btn.connect("clicked", self._on_wp_tile_clicked, str(p))
+            self.wp_tiles[str(p)] = btn
+            self.wp_queue.append((str(p), img))
+            flow.add(btn)
+
+        if not paths:
+            card_gal.pack_start(Gtk.Label(label="No wallpaper directories found on disk.", xalign=0), False, False, 0)
+        else:
+            card_gal.pack_start(flow, False, False, 0)
+        wrap.pack_start(card_gal, False, False, 0)
+        return wrap
+
+    def _start_wp_thumb_loader(self) -> bool:
+        if self._wp_thumbs_started or not self.wp_queue:
+            return False
+        self._wp_thumbs_started = True
+        import threading
+        pending = list(self.wp_queue)
+        self.wp_queue.clear()
+
+        def worker() -> None:
+            for path_str, img in pending:
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path_str, 144, 81, False)
+                    GLib.idle_add(img.set_from_pixbuf, pb)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _rebuild_live_gallery(self) -> None:
+        if self.live_wp_flow is None:
+            return
+        for child in list(self.live_wp_flow.get_children()):
+            self.live_wp_flow.remove(child)
+        self.live_wp_tiles.clear()
+
+        items = call_live_tool(["list", "--json"])
+        if not isinstance(items, list) or not items:
+            lbl = Gtk.Label(label="No bundled or custom live wallpapers found.", xalign=0)
+            lbl.get_style_context().add_class("lunar-subtitle")
+            self.live_wp_flow.add(lbl)
+            self.live_wp_flow.show_all()
+            return
+
+        live_on = bool(self.settings.get("live_wallpaper_enabled", False))
+        cur_live = str(self.settings.get("live_wallpaper_source", ""))
+        for it in items:
+            wid = str(it.get("id", ""))
+            title = str(it.get("title", wid))
+            mtype = str(it.get("type", "html")).upper()
+            thumb = str(it.get("thumbnail", ""))
+            is_custom = bool(it.get("custom", False))
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("wp-tile")
+            if live_on and wid == cur_live:
+                btn.get_style_context().add_class("active-choice")
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            img = Gtk.Image()
+            img.set_size_request(144, 81)
+            if thumb and Path(thumb).is_file():
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 144, 81, False)
+                    img.set_from_pixbuf(pb)
+                except Exception:
+                    pass
+            vb.pack_start(img, False, False, 0)
+
+            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            lbl = Gtk.Label(label=title[:18], xalign=0)
+            lbl.get_style_context().add_class("lunar-subtitle")
+            badge = Gtk.Label(label=mtype)
+            badge.get_style_context().add_class("lunar-key")
+            meta_row.pack_start(lbl, True, True, 0)
+            meta_row.pack_end(badge, False, False, 0)
+            vb.pack_start(meta_row, False, False, 0)
+
+            btn.add(vb)
+            btn.connect("clicked", self._on_live_tile_clicked, wid)
+            self.live_wp_tiles[wid] = btn
+            card.pack_start(btn, False, False, 0)
+
+            if is_custom:
+                rm_btn = Gtk.Button(label="Remove Custom")
+                rm_btn.connect("clicked", self._on_live_remove_clicked, wid)
+                card.pack_start(rm_btn, False, False, 0)
+
+            self.live_wp_flow.add(card)
+        self.live_wp_flow.show_all()
+
+    def _sync_live_status_from_disk(self) -> None:
+        fresh = load_settings()
+        self.settings.update({
+            "live_wallpaper_enabled": fresh["live_wallpaper_enabled"],
+            "live_wallpaper_source": fresh["live_wallpaper_source"],
+            "live_wallpaper_engine": fresh["live_wallpaper_engine"],
+            "live_wallpaper_mute": fresh["live_wallpaper_mute"],
+            "live_wallpaper_pause_fullscreen": fresh["live_wallpaper_pause_fullscreen"],
+        })
+        if self.live_wp_status_label is not None:
+            st = "Enabled" if self.settings["live_wallpaper_enabled"] else "Disabled"
+            src = self.settings["live_wallpaper_source"] or "None"
+            self.live_wp_status_label.set_text(f"Service: {st} — Source: {src}")
+        self._refresh_active_styles()
+
+    def _on_live_wp_toggled(self, sw: Gtk.Switch, _pspec: Any) -> None:
+        if self.syncing_ui:
+            return
+        if sw.get_active():
+            src = str(self.settings.get("live_wallpaper_source", "") or "")
+            args = ["set", src] if src else ["start"]
+            call_live_tool(args)
+        else:
+            call_live_tool(["stop"])
+        self._sync_live_status_from_disk()
+
+    def _on_live_tile_clicked(self, _btn: Gtk.Button, wid: str) -> None:
+        call_live_tool(["set", wid])
+        self._sync_live_status_from_disk()
+
+    def _on_live_next_clicked(self, _btn: Gtk.Button) -> None:
+        call_live_tool(["next"])
+        self._sync_live_status_from_disk()
+
+    def _on_live_stop_clicked(self, _btn: Gtk.Button) -> None:
+        call_live_tool(["stop"])
+        self._sync_live_status_from_disk()
+
+    def _on_live_remove_clicked(self, _btn: Gtk.Button, wid: str) -> None:
+        call_live_tool(["remove", wid])
+        self._sync_live_status_from_disk()
+        self._rebuild_live_gallery()
+
+    def _on_live_option_changed(self, *_args: Any) -> None:
+        if self.syncing_ui:
+            return
+        if self.live_mute_switch is not None:
+            self.settings["live_wallpaper_mute"] = self.live_mute_switch.get_active()
+        if self.live_pause_fs_switch is not None:
+            self.settings["live_wallpaper_pause_fullscreen"] = self.live_pause_fs_switch.get_active()
+        if self.live_engine_combo is not None and self.live_engine_combo.get_active_id():
+            self.settings["live_wallpaper_engine"] = self.live_engine_combo.get_active_id()
+        save_settings(self.settings)
+        if self.settings.get("live_wallpaper_enabled"):
+            src = str(self.settings.get("live_wallpaper_source", "") or "")
+            call_live_tool(["set", src] if src else ["start"])
+            self._sync_live_status_from_disk()
+
+    def _on_live_add_clicked(self, _btn: Gtk.Button) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Select Live Wallpaper Media (HTML, MP4, WebM, MKV, GIF)",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add & Apply", Gtk.ResponseType.OK)
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("Live Wallpaper Media (HTML, Video, GIF)")
+        for pat in ("*.html", "*.htm", "*.mp4", "*.webm", "*.mkv", "*.mov", "*.avi", "*.m4v", "*.ogv", "*.gif", "*.m3u8", "*.mpv"):
+            flt_all.add_pattern(pat)
+        dlg.add_filter(flt_all)
+        flt_html = Gtk.FileFilter()
+        flt_html.set_name("HTML / WebGL Files")
+        flt_html.add_pattern("*.html")
+        flt_html.add_pattern("*.htm")
+        dlg.add_filter(flt_html)
+        flt_vid = Gtk.FileFilter()
+        flt_vid.set_name("Videos & Loops")
+        for pat in ("*.mp4", "*.webm", "*.mkv", "*.mov", "*.avi", "*.gif"):
+            flt_vid.add_pattern(pat)
+        dlg.add_filter(flt_vid)
+
+        resp = dlg.run()
+        chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not chosen:
+            return
+        res = call_live_tool(["add", chosen, "--apply"])
+        if isinstance(res, dict) and res.get("ok"):
+            self._sync_live_status_from_disk()
+            self._rebuild_live_gallery()
+
+    def _load_next_thumb_batch(self) -> bool:
+        for _ in range(3):
+            if not self.wp_queue:
+                return False
+            path_str, img = self.wp_queue.pop(0)
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path_str, 144, 81, False)
+                img.set_from_pixbuf(pb)
+            except Exception:
+                pass
+        return bool(self.wp_queue)
+
+    def _apply_wallpaper_value(self, value: str) -> None:
+        if self.settings.get("live_wallpaper_enabled"):
+            call_live_tool(["stop"])
+            self._sync_live_status_from_disk()
+        cdir = config_dir()
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "wallpaper").write_text(value + "\n", encoding="utf-8")
+        if hasattr(self, "wp_status_label"):
+            self.wp_status_label.set_text(f"Active: {value}")
+        for p_str, btn in self.wp_tiles.items():
+            ctx = btn.get_style_context()
+            if p_str == value:
+                ctx.add_class("active-choice")
+            else:
+                ctx.remove_class("active-choice")
+        send_lunar_ipc(reload_wm=True, reload_panel=True, reload_wallpaper=True)
+
+    def _on_wp_cycle_toggled(self, sw: Gtk.Switch, _pspec: Any) -> None:
+        if self.syncing_ui:
+            return
+        if sw.get_active():
+            self._apply_wallpaper_value("CYCLE_ALL")
+        else:
+            paths = collect_wallpaper_paths()
+            if paths:
+                self._apply_wallpaper_value(str(paths[0]))
+
+    def _on_wp_tile_clicked(self, _btn: Gtk.Button, path_str: str) -> None:
+        self.syncing_ui = True
+        self.wp_cycle_switch.set_active(False)
+        self.syncing_ui = False
+        self._apply_wallpaper_value(path_str)
+
+    # ------------------------------------------------------------------
+    # Page 3: Desktop & Windows
+    # ------------------------------------------------------------------
+
+    def _build_desktop_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_desk, _ = self._make_card(
+            "Desktop Surface",
+            "Customize desktop shortcuts, icon scale, and optional frosted desktop clock.",
+        )
+        card_desk.pack_start(self._switch_row("Show Desktop Icons", "Display pinned app shortcuts on the desktop", "show_desktop_icons", True, False), False, False, 0)
+        card_desk.pack_start(self._switch_row("Desktop Clock Widget", "Show frosted clock & date overlay on top-right desktop", "show_desktop_clock", True, False), False, False, 0)
+
+        sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        sz_row.pack_start(Gtk.Label(label="Desktop Icon Size (px)", xalign=0), False, False, 0)
+        sz_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 36, 64, 2)
+        sz_scale.set_value(int(self.settings["desktop_icon_size"]))
+        sz_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+        def on_sz_changed(sc: Gtk.Scale) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["desktop_icon_size"] = int(round(sc.get_value()))
+            self._apply_change(reload_wm=True, reload_panel=False)
+
+        sz_scale.connect("value-changed", on_sz_changed)
+        sz_row.pack_start(sz_scale, True, True, 0)
+        card_desk.pack_start(sz_row, False, False, 4)
+        wrap.pack_start(card_desk, False, False, 0)
+
+        card_wm, _ = self._make_card(
+            "Windows & Workspaces",
+            "Tune window animations, active accent borders, and number of virtual desktops.",
+        )
+        card_wm.pack_start(self._switch_row("Smooth Window Animations", "Animate move/snap/resize transitions", "window_animations", True, False), False, False, 0)
+
+        border_toggle_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bt_labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        bt_lbl = Gtk.Label(xalign=0)
+        bt_lbl.set_markup("<b>Show Window Borders</b>")
+        bt_sub = Gtk.Label(label="Draw the colored border outline around every window", xalign=0)
+        bt_sub.get_style_context().add_class("lunar-subtitle")
+        bt_labels.pack_start(bt_lbl, False, False, 0)
+        bt_labels.pack_start(bt_sub, False, False, 0)
+        self.show_borders_switch = Gtk.Switch()
+        self.show_borders_switch.set_active(bool(self.settings.get("show_window_borders", True)))
+        self.show_borders_switch.set_valign(Gtk.Align.CENTER)
+
+        def on_borders_toggled(sw: Gtk.Switch, _p: Any) -> None:
+            if self.syncing_ui:
+                return
+            active = sw.get_active()
+            self.settings["show_window_borders"] = active
+            if self.border_width_spin is not None:
+                self.border_width_spin.set_sensitive(active)
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.show_borders_switch.connect("notify::active", on_borders_toggled)
+        border_toggle_row.pack_start(bt_labels, True, True, 0)
+        border_toggle_row.pack_end(self.show_borders_switch, False, False, 0)
+        card_wm.pack_start(border_toggle_row, False, False, 0)
+
+        bw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bw_row.pack_start(Gtk.Label(label="Window Border Width (px)", xalign=0), True, True, 0)
+        self.border_width_spin = Gtk.SpinButton.new_with_range(1, 4, 1)
+        self.border_width_spin.set_value(int(self.settings["window_border_width"]))
+        self.border_width_spin.set_sensitive(bool(self.settings.get("show_window_borders", True)))
+
+        def on_bw_changed(sp: Gtk.SpinButton) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["window_border_width"] = int(sp.get_value())
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.border_width_spin.connect("value-changed", on_bw_changed)
+        bw_row.pack_end(self.border_width_spin, False, False, 0)
+        card_wm.pack_start(bw_row, False, False, 0)
+
+        tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        tb_labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tb_lbl = Gtk.Label(xalign=0)
+        tb_lbl.set_markup("<b>Show Window Titlebars</b>")
+        tb_sub = Gtk.Label(label="Draw Lunar DE's 28px titlebar header above decorated windows", xalign=0)
+        tb_sub.get_style_context().add_class("lunar-subtitle")
+        tb_labels.pack_start(tb_lbl, False, False, 0)
+        tb_labels.pack_start(tb_sub, False, False, 0)
+        self.show_titlebars_switch = Gtk.Switch()
+        self.show_titlebars_switch.set_active(bool(self.settings.get("show_window_titlebars", True)))
+        self.show_titlebars_switch.set_valign(Gtk.Align.CENTER)
+
+        def on_tb_toggled(sw: Gtk.Switch, _p: Any) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["show_window_titlebars"] = sw.get_active()
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.show_titlebars_switch.connect("notify::active", on_tb_toggled)
+        tb_row.pack_start(tb_labels, True, True, 0)
+        tb_row.pack_end(self.show_titlebars_switch, False, False, 0)
+        card_wm.pack_start(tb_row, False, False, 0)
+
+        cover_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        cover_labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        cover_lbl = Gtk.Label(xalign=0)
+        cover_lbl.set_markup("<b>Allow Apps Over Taskbar</b>")
+        cover_sub = Gtk.Label(
+            label="Let windows cover the taskbar even when not fullscreen (hover screen edge to reveal bar)",
+            xalign=0,
+        )
+        cover_sub.get_style_context().add_class("lunar-subtitle")
+        cover_labels.pack_start(cover_lbl, False, False, 0)
+        cover_labels.pack_start(cover_sub, False, False, 0)
+        self.windows_cover_taskbar_switch = Gtk.Switch()
+        self.windows_cover_taskbar_switch.set_active(
+            bool(self.settings.get("windows_cover_taskbar", False))
+        )
+        self.windows_cover_taskbar_switch.set_valign(Gtk.Align.CENTER)
+
+        def on_cover_toggled(sw: Gtk.Switch, _p: Any) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["windows_cover_taskbar"] = sw.get_active()
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.windows_cover_taskbar_switch.connect("notify::active", on_cover_toggled)
+        cover_row.pack_start(cover_labels, True, True, 0)
+        cover_row.pack_end(self.windows_cover_taskbar_switch, False, False, 0)
+        card_wm.pack_start(cover_row, False, False, 0)
+
+        sep_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        sep_labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        sep_lbl = Gtk.Label(label="Show Open Apps Separately (Unpinned Style)", xalign=0)
+        sep_sub = Gtk.Label(
+            label="Keep pinned apps in place and display all open windows next to them separately",
+            xalign=0,
+        )
+        sep_sub.get_style_context().add_class("lunar-subtitle")
+        sep_labels.pack_start(sep_lbl, False, False, 0)
+        sep_labels.pack_start(sep_sub, False, False, 0)
+        self.separate_open_windows_switch = Gtk.Switch()
+        self.separate_open_windows_switch.set_active(
+            bool(self.settings.get("separate_open_windows", False))
+        )
+        self.separate_open_windows_switch.set_valign(Gtk.Align.CENTER)
+
+        def on_sep_toggled(sw: Gtk.Switch, _p: Any) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["separate_open_windows"] = sw.get_active()
+            self._apply_change(reload_wm=False, reload_panel=True)
+
+        self.separate_open_windows_switch.connect("notify::active", on_sep_toggled)
+        sep_row.pack_start(sep_labels, True, True, 0)
+        sep_row.pack_end(self.separate_open_windows_switch, False, False, 0)
+        card_wm.pack_start(sep_row, False, False, 0)
+
+        ws_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ws_row.pack_start(Gtk.Label(label="Virtual Workspaces (Super+1..4)", xalign=0), True, True, 0)
+        for n in (2, 3, 4):
+            btn = Gtk.Button(label=f"{n} Workspaces")
+            btn.connect("clicked", self._on_ws_clicked, n)
+            self.ws_buttons[n] = btn
+            ws_row.pack_end(btn, False, False, 0)
+        card_wm.pack_start(ws_row, False, False, 4)
+        wrap.pack_start(card_wm, False, False, 0)
+
+        # Per-App Window Rules card (~/.config/lunar-de/window_rules.ini)
+        card_rules, _ = self._make_card(
+            "Per-App Window Rules",
+            "Automatically place matching apps on a workspace, borderless, fullscreen, maximized, or custom opacity.",
+        )
+        rules_path = CONFIG_DIR / "window_rules.ini"
+        rules_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card_rules.pack_start(rules_list_box, False, False, 4)
+
+        def load_rules_lines() -> list[dict[str, str]]:
+            out: list[dict[str, str]] = []
+            if not rules_path.exists():
+                return out
+            try:
+                for raw in rules_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = [p.strip() for p in line.split("|")]
+                    if not parts or not parts[0]:
+                        continue
+                    out.append({
+                        "match": parts[0],
+                        "desktop": parts[1] if len(parts) > 1 else "-1",
+                        "borderless": parts[2] if len(parts) > 2 else "0",
+                        "fullscreen": parts[3] if len(parts) > 3 else "0",
+                        "maximized": parts[4] if len(parts) > 4 else "0",
+                        "opacity": parts[5] if len(parts) > 5 else "0",
+                    })
+            except OSError:
+                pass
+            return out
+
+        def save_rules_lines(items: list[dict[str, str]]) -> None:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            lines = ["# match|desktop(0-3 or -1)|borderless(0/1)|fullscreen(0/1)|maximized(0/1)|opacity(0 or 20-100)"]
+            for it in items:
+                lines.append(
+                    f"{it['match']}|{it['desktop']}|{it['borderless']}|{it['fullscreen']}|{it['maximized']}|{it['opacity']}"
+                )
+            rules_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            send_lunar_ipc(reload_wm=True, reload_panel=False)
+
+        def refresh_rules_ui() -> None:
+            for ch in rules_list_box.get_children():
+                rules_list_box.remove(ch)
+            items = load_rules_lines()
+            if not items:
+                empty = Gtk.Label(label="No window rules configured yet (e.g. discord -> WS 2, sober -> WS 3).", xalign=0)
+                empty.get_style_context().add_class("lunar-subtitle")
+                rules_list_box.pack_start(empty, False, False, 0)
+            for idx, it in enumerate(items):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                ws_num = int(it["desktop"]) if it["desktop"].lstrip("-").isdigit() else -1
+                tags = []
+                if ws_num >= 0:
+                    tags.append(f"WS {ws_num + 1}")
+                if it["borderless"] == "1":
+                    tags.append("Borderless")
+                if it["fullscreen"] == "1":
+                    tags.append("Fullscreen")
+                if it["maximized"] == "1":
+                    tags.append("Maximized")
+                if it["opacity"].isdigit() and int(it["opacity"]) > 0:
+                    tags.append(f"Opacity {it['opacity']}%")
+                summary = ", ".join(tags) if tags else "Default"
+                lbl = Gtk.Label(label=f"{it['match']}  →  {summary}", xalign=0)
+                row.pack_start(lbl, True, True, 0)
+                del_btn = Gtk.Button(label="Remove")
+                def _on_del(_b: Gtk.Button, rm_idx: int = idx) -> None:
+                    cur = load_rules_lines()
+                    if 0 <= rm_idx < len(cur):
+                        cur.pop(rm_idx)
+                        save_rules_lines(cur)
+                        refresh_rules_ui()
+                del_btn.connect("clicked", _on_del)
+                row.pack_end(del_btn, False, False, 0)
+                rules_list_box.pack_start(row, False, False, 0)
+            rules_list_box.show_all()
+
+        add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rule_match_entry = Gtk.Entry()
+        rule_match_entry.set_placeholder_text("App class/title (e.g. discord, spotify, sober)")
+        rule_ws_combo = Gtk.ComboBoxText()
+        for label_txt, val in [("Any WS", "-1"), ("WS 1", "0"), ("WS 2", "1"), ("WS 3", "2"), ("WS 4", "3")]:
+            rule_ws_combo.append(val, label_txt)
+        rule_ws_combo.set_active_id("-1")
+        rule_borderless_cb = Gtk.CheckButton(label="Borderless")
+        rule_max_cb = Gtk.CheckButton(label="Maximized")
+        rule_add_btn = Gtk.Button(label="Add Rule")
+        rule_add_btn.get_style_context().add_class("lunar-accent-btn")
+
+        def _on_add_rule(_b: Gtk.Button) -> None:
+            m = rule_match_entry.get_text().strip()
+            if not m:
+                return
+            cur = load_rules_lines()
+            cur.append({
+                "match": m,
+                "desktop": rule_ws_combo.get_active_id() or "-1",
+                "borderless": "1" if rule_borderless_cb.get_active() else "0",
+                "fullscreen": "0",
+                "maximized": "1" if rule_max_cb.get_active() else "0",
+                "opacity": "0",
+            })
+            save_rules_lines(cur)
+            rule_match_entry.set_text("")
+            rule_borderless_cb.set_active(False)
+            rule_max_cb.set_active(False)
+            refresh_rules_ui()
+
+        rule_add_btn.connect("clicked", _on_add_rule)
+        add_row.pack_start(rule_match_entry, True, True, 0)
+        add_row.pack_start(rule_ws_combo, False, False, 0)
+        add_row.pack_start(rule_borderless_cb, False, False, 0)
+        add_row.pack_start(rule_max_cb, False, False, 0)
+        add_row.pack_end(rule_add_btn, False, False, 0)
+        card_rules.pack_start(add_row, False, False, 6)
+        refresh_rules_ui()
+        wrap.pack_start(card_rules, False, False, 0)
+
+        return wrap
+
+    def _on_ws_clicked(self, _btn: Gtk.Button, n: int) -> None:
+        self.settings["workspaces"] = n
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    # ------------------------------------------------------------------
+    # Page 3B: Per-Window Scripts & Macros
+    # ------------------------------------------------------------------
+
+    def _find_lunar_scripts_bin(self) -> str:
+        for cand in [
+            Path(__file__).resolve().parent / "lunar-scripts",
+            Path("/usr/bin/lunar-scripts"),
+            Path("/usr/local/bin/lunar-scripts"),
+        ]:
+            if cand.exists() and os.access(cand, os.X_OK):
+                return str(cand)
+        return shutil.which("lunar-scripts") or "lunar-scripts"
+
+    def _build_scripts_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        scripts_bin = self._find_lunar_scripts_bin()
+
+        card_presets, _ = self._make_card(
+            "One-Click Background Script Presets",
+            "Run per-window macros in the background via Lunar MPX seats without stealing your keyboard or mouse focus.",
+        )
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for preset_key, label in [
+            ("sober-afk", "+ Sober / Roblox Anti-AFK"),
+            ("minecraft-click", "+ Minecraft Auto-Click"),
+            ("discord-keepalive", "+ Discord Keep-Alive"),
+        ]:
+            b = Gtk.Button(label=label)
+            def _add_preset(_btn: Gtk.Button, pk: str = preset_key) -> None:
+                subprocess.run([scripts_bin, "add-preset", pk], check=False)
+                refresh_scripts_list()
+            b.connect("clicked", _add_preset)
+            preset_row.pack_start(b, False, False, 0)
+        stop_all_btn = Gtk.Button(label="Stop All")
+        def _stop_all(_btn: Gtk.Button) -> None:
+            subprocess.run([scripts_bin, "stop-all"], check=False)
+            refresh_scripts_list()
+        stop_all_btn.connect("clicked", _stop_all)
+        preset_row.pack_end(stop_all_btn, False, False, 0)
+        card_presets.pack_start(preset_row, False, False, 4)
+        wrap.pack_start(card_presets, False, False, 0)
+
+        card_list, _ = self._make_card(
+            "Configured Per-Window Scripts",
+            "Start, stop, or remove background window macros and shell automations.",
+        )
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card_list.pack_start(list_box, False, False, 4)
+
+        def refresh_scripts_list() -> None:
+            for ch in list_box.get_children():
+                list_box.remove(ch)
+            items: list[dict[str, Any]] = []
+            try:
+                cp = subprocess.run(
+                    [scripts_bin, "list", "--json"],
+                    capture_output=True, text=True, timeout=3, check=False,
+                )
+                if cp.returncode == 0 and cp.stdout.strip():
+                    data = json.loads(cp.stdout)
+                    if isinstance(data, list):
+                        items = data
+            except Exception:
+                items = []
+
+            if not items:
+                lbl = Gtk.Label(
+                    label="No scripts configured yet. Click a preset above or create a custom script below.",
+                    xalign=0,
+                )
+                lbl.get_style_context().add_class("lunar-subtitle")
+                list_box.pack_start(lbl, False, False, 0)
+            for it in items:
+                sid = str(it.get("id", ""))
+                name = str(it.get("name", sid))
+                target = str(it.get("target", ""))
+                kind = str(it.get("kind", "macro"))
+                running = bool(it.get("running", False))
+                pid = it.get("pid")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                status_txt = f"RUNNING (PID {pid})" if running else "STOPPED"
+                title_lbl = Gtk.Label(label=f"{name}  [{status_txt}]", xalign=0)
+                sub_lbl = Gtk.Label(
+                    label=f"Target: {target}  ·  {kind}  ·  {str(it.get('script', ''))[:72]}",
+                    xalign=0,
+                )
+                sub_lbl.get_style_context().add_class("lunar-subtitle")
+                info.pack_start(title_lbl, False, False, 0)
+                info.pack_start(sub_lbl, False, False, 0)
+                row.pack_start(info, True, True, 0)
+
+                toggle_btn = Gtk.Button(label="Stop" if running else "Start")
+                if not running:
+                    toggle_btn.get_style_context().add_class("lunar-accent-btn")
+                def _on_toggle(_b: Gtk.Button, script_id: str = sid, is_run: bool = running) -> None:
+                    subprocess.run([scripts_bin, "stop" if is_run else "start", script_id], check=False)
+                    refresh_scripts_list()
+                toggle_btn.connect("clicked", _on_toggle)
+
+                rm_btn = Gtk.Button(label="Delete")
+                def _on_rm(_b: Gtk.Button, script_id: str = sid) -> None:
+                    subprocess.run([scripts_bin, "remove", script_id], check=False)
+                    refresh_scripts_list()
+                rm_btn.connect("clicked", _on_rm)
+
+                row.pack_end(rm_btn, False, False, 0)
+                row.pack_end(toggle_btn, False, False, 0)
+                list_box.pack_start(row, False, False, 0)
+            list_box.show_all()
+
+        refresh_btn = Gtk.Button(label="Refresh Status")
+        refresh_btn.connect("clicked", lambda _b: refresh_scripts_list())
+        card_list.pack_start(refresh_btn, False, False, 2)
+        refresh_scripts_list()
+        wrap.pack_start(card_list, False, False, 0)
+
+        card_new, _ = self._make_card(
+            "Add Custom Per-Window Script",
+            "Macro syntax uses lunar-win steps separated by ';' (e.g. hold space 150; sleep 20000).",
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        e_name = Gtk.Entry()
+        e_name.set_placeholder_text("Script Name (e.g. My Farm Macro)")
+        e_target = Gtk.Entry()
+        e_target.set_placeholder_text("Target Window (e.g. sober, minecraft, firefox)")
+        e_script = Gtk.Entry()
+        e_script.set_placeholder_text("hold space 120; sleep 25000")
+        c_kind = Gtk.ComboBoxText()
+        c_kind.append("macro", "Window Macro (lunar-win)")
+        c_kind.append("shell", "Shell Command")
+        c_kind.set_active_id("macro")
+        cb_loop = Gtk.CheckButton(label="Loop continuously")
+        cb_loop.set_active(True)
+        add_btn = Gtk.Button(label="Create Script")
+        add_btn.get_style_context().add_class("lunar-accent-btn")
+
+        def _on_create(_b: Gtk.Button) -> None:
+            nm = e_name.get_text().strip()
+            tg = e_target.get_text().strip()
+            sc = e_script.get_text().strip()
+            if not nm or not tg or not sc:
+                return
+            cmd = [
+                scripts_bin, "add",
+                "--name", nm,
+                "--target", tg,
+                "--kind", c_kind.get_active_id() or "macro",
+                "--script", sc,
+            ]
+            if not cb_loop.get_active():
+                cmd.append("--no-loop")
+            subprocess.run(cmd, check=False)
+            e_name.set_text("")
+            e_target.set_text("")
+            e_script.set_text("")
+            refresh_scripts_list()
+
+        add_btn.connect("clicked", _on_create)
+        grid.attach(Gtk.Label(label="Name:", xalign=0), 0, 0, 1, 1)
+        grid.attach(e_name, 1, 0, 2, 1)
+        grid.attach(Gtk.Label(label="Target:", xalign=0), 0, 1, 1, 1)
+        grid.attach(e_target, 1, 1, 2, 1)
+        grid.attach(Gtk.Label(label="Script:", xalign=0), 0, 2, 1, 1)
+        grid.attach(e_script, 1, 2, 2, 1)
+        grid.attach(c_kind, 0, 3, 1, 1)
+        grid.attach(cb_loop, 1, 3, 1, 1)
+        grid.attach(add_btn, 2, 3, 1, 1)
+        e_name.set_hexpand(True)
+        e_target.set_hexpand(True)
+        e_script.set_hexpand(True)
+        card_new.pack_start(grid, False, False, 4)
+        wrap.pack_start(card_new, False, False, 0)
+        return wrap
+
+    # ------------------------------------------------------------------
+    # Page 4: Displays & Audio
+    # ------------------------------------------------------------------
+
+    def _build_displays_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_disp, _ = self._make_card(
+            "Monitors & Arrangement",
+            "Open the dedicated Display Settings dialog for resolution, refresh rate, and rotation.",
+        )
+        mon_txt = self._query_monitors_text()
+        self.mon_label = Gtk.Label(label=mon_txt, xalign=0)
+        self.mon_label.set_selectable(True)
+        card_disp.pack_start(self.mon_label, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        open_disp_btn = Gtk.Button(label="Open Display Settings")
+        open_disp_btn.get_style_context().add_class("suggested-action")
+        open_disp_btn.connect("clicked", lambda _b: subprocess.Popen([resolve_lunar_tool("lunar-displays")]))
+        refresh_btn = Gtk.Button(label="Refresh")
+        refresh_btn.connect("clicked", lambda _b: self.mon_label.set_text(self._query_monitors_text()))
+        btn_row.pack_start(open_disp_btn, False, False, 0)
+        btn_row.pack_start(refresh_btn, False, False, 0)
+        card_disp.pack_start(btn_row, False, False, 4)
+        wrap.pack_start(card_disp, False, False, 0)
+
+        card_aud, _ = self._make_card("Master Audio Volume (PulseAudio / PipeWire)")
+        vol, muted = self._query_audio()
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.vol_scale.set_value(vol)
+        self.vol_scale.set_value_pos(Gtk.PositionType.RIGHT)
+
+        def on_vol(_sc: Gtk.Scale) -> None:
+            pct = int(round(self.vol_scale.get_value()))
+            subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"])
+
+        self.vol_scale.connect("value-changed", on_vol)
+        card_aud.pack_start(self.vol_scale, False, False, 0)
+
+        mute_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        mute_row.pack_start(Gtk.Label(label="Mute Output", xalign=0), True, True, 0)
+        self.mute_switch = Gtk.Switch()
+        self.mute_switch.set_active(muted)
+
+        def on_mute(sw: Gtk.Switch, _p: Any) -> None:
+            subprocess.Popen(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if sw.get_active() else "0"])
+
+        self.mute_switch.connect("notify::active", on_mute)
+        mute_row.pack_end(self.mute_switch, False, False, 0)
+        card_aud.pack_start(mute_row, False, False, 4)
+        wrap.pack_start(card_aud, False, False, 0)
+        return wrap
+
+    def _query_monitors_text(self) -> str:
+        try:
+            r = subprocess.run(["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=2.0)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except Exception:
+            pass
+        return "Unable to query xrandr monitors on this display."
+
+    def _query_audio(self) -> tuple[int, bool]:
+        vol = 70
+        muted = False
+        try:
+            r = subprocess.run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=1.5)
+            for tok in r.stdout.split():
+                if tok.endswith("%"):
+                    vol = max(0, min(100, int(tok.rstrip("%"))))
+                    break
+            m = subprocess.run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=1.5)
+            muted = "yes" in m.stdout.lower()
+        except Exception:
+            pass
+        return vol, muted
+
+    # ------------------------------------------------------------------
+    # Page 5: Gemini Live & AI
+    # ------------------------------------------------------------------
+
+    def _build_ai_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_st, _ = self._make_card(
+            "Gemini Live Status",
+            "Voice assistant, screen vision, AGY delegation, and desktop control.",
+        )
+        self.ai_status_lbl = Gtk.Label(label=self._read_ai_status_text(), xalign=0)
+        self.ai_status_lbl.set_line_wrap(True)
+        card_st.pack_start(self.ai_status_lbl, False, False, 0)
+
+        ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, cmd in (
+            ("Start / Resume Live", "toggle_live"),
+            ("Toggle Screen Vision", "toggle_vision"),
+            ("Refresh Status", "_refresh"),
+        ):
+            b = Gtk.Button(label=lbl)
+            if cmd == "_refresh":
+                b.connect("clicked", lambda _x: self.ai_status_lbl.set_text(self._read_ai_status_text()))
+            else:
+                if cmd == "toggle_live":
+                    b.get_style_context().add_class("suggested-action")
+                b.connect("clicked", self._send_live_cmd, cmd)
+            ctl.pack_start(b, False, False, 0)
+        card_st.pack_start(ctl, False, False, 4)
+        wrap.pack_start(card_st, False, False, 0)
+
+        card_key, _ = self._make_card("Gemini API Key")
+        key_file = config_dir() / "gemini_api_key"
+        existing_key = key_file.read_text(encoding="utf-8", errors="ignore").strip() if key_file.exists() else ""
+
+        krow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.api_entry = Gtk.Entry()
+        self.api_entry.set_visibility(False)
+        self.api_entry.set_text(existing_key)
+        self.api_entry.set_placeholder_text("AIza...")
+
+        show_btn = Gtk.ToggleButton(label="Show")
+        show_btn.connect("toggled", lambda tb: self.api_entry.set_visibility(tb.get_active()))
+
+        save_btn = Gtk.Button(label="Save Key")
+        save_btn.get_style_context().add_class("suggested-action")
+
+        def on_save_key(_b: Gtk.Button) -> None:
+            cdir = config_dir()
+            cdir.mkdir(parents=True, exist_ok=True)
+            kf = cdir / "gemini_api_key"
+            kf.write_text(self.api_entry.get_text().strip() + "\n", encoding="utf-8")
+            os.chmod(kf, 0o600)
+            self._write_live_cmd("reload_key")
+            self.ai_status_lbl.set_text(self._read_ai_status_text() + "\nAPI key saved.")
+
+        save_btn.connect("clicked", on_save_key)
+        krow.pack_start(self.api_entry, True, True, 0)
+        krow.pack_start(show_btn, False, False, 0)
+        krow.pack_start(save_btn, False, False, 0)
+        card_key.pack_start(krow, False, False, 0)
+        wrap.pack_start(card_key, False, False, 0)
+        return wrap
+
+    @staticmethod
+    def _live_runtime_dir() -> Path:
+        env_dir = os.environ.get("LUNAR_LIVE_TMP_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir)
+        xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg_rt and Path(xdg_rt).is_dir():
+            cand = Path(xdg_rt)
+            if (cand / "lunar-live-state.json").exists() or not Path("/tmp/lunar-live-state.json").exists():
+                return cand
+        return Path("/tmp")
+
+    def _write_live_cmd(self, cmd: str) -> None:
+        rdir = self._live_runtime_dir()
+        rdir.mkdir(parents=True, exist_ok=True)
+        with (rdir / "lunar-live-cmd").open("a", encoding="utf-8") as fh:
+            fh.write(cmd + "\n")
+
+    def _read_ai_status_text(self) -> str:
+        st_path = self._live_runtime_dir() / "lunar-live-state.json"
+        if not st_path.exists():
+            return "Status: Daemon not running yet (will start on panel session)."
+        try:
+            data = json.loads(st_path.read_text(encoding="utf-8", errors="ignore"))
+            return (
+                f"Status: {data.get('status', 'idle')}  |  "
+                f"Screen Vision: {'ON' if data.get('vision_enabled') else 'OFF'}\n"
+                f"Last Tool: {data.get('active_tool') or 'None'}"
+            )
+        except Exception:
+            return "Status: Available"
+
+    def _send_live_cmd(self, _b: Gtk.Button, cmd: str) -> None:
+        self._write_live_cmd(cmd)
+        self.ai_status_lbl.set_text(self._read_ai_status_text() + f"\nSent command: {cmd}")
+
+    # ------------------------------------------------------------------
+    # Page 6: Keyboard Shortcuts
+    # ------------------------------------------------------------------
+
+    def _format_shortcut_label(self, raw: str) -> str:
+        val = (raw or "").strip()
+        if not val or val.lower() in ("disabled", "none"):
+            return "Disabled"
+        return " + ".join(part.strip() for part in val.split("+") if part.strip())
+
+    def _event_to_shortcut_spec(self, ev: Gdk.EventKey) -> str | None:
+        kv = ev.keyval
+        ignored = {
+            Gdk.KEY_Super_L, Gdk.KEY_Super_R,
+            Gdk.KEY_Control_L, Gdk.KEY_Control_R,
+            Gdk.KEY_Alt_L, Gdk.KEY_Alt_R,
+            Gdk.KEY_Meta_L, Gdk.KEY_Meta_R,
+            Gdk.KEY_Shift_L, Gdk.KEY_Shift_R,
+            Gdk.KEY_Caps_Lock, Gdk.KEY_Num_Lock,
+            Gdk.KEY_ISO_Level3_Shift, Gdk.KEY_Mode_switch,
+        }
+        if kv in ignored:
+            return None
+
+        state = ev.state
+        has_ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        has_alt = bool(state & Gdk.ModifierType.MOD1_MASK)
+        has_shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        has_super = bool(state & (Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.META_MASK | Gdk.ModifierType.MOD4_MASK))
+
+        if kv == Gdk.KEY_Escape and not (has_ctrl or has_alt or has_super):
+            return "__CANCEL__"
+        if kv == Gdk.KEY_BackSpace and not (has_ctrl or has_alt or has_shift or has_super):
+            return "Disabled"
+
+        # Recover unshifted keyval so Shift+1 doesn't produce 'exclam' instead of '1'
+        keymap = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+        ok, base_kv, _eff_grp, _lvl, _consumed = keymap.translate_keyboard_state(
+            ev.hardware_keycode, Gdk.ModifierType(0), ev.group
+        )
+        raw_kv = base_kv if ok and base_kv else kv
+        if raw_kv == Gdk.KEY_ISO_Left_Tab:
+            raw_kv = Gdk.KEY_Tab
+
+        special_names = {
+            Gdk.KEY_Return: "Return",
+            Gdk.KEY_KP_Enter: "Return",
+            Gdk.KEY_Escape: "Escape",
+            Gdk.KEY_Tab: "Tab",
+            Gdk.KEY_space: "Space",
+            Gdk.KEY_BackSpace: "BackSpace",
+            Gdk.KEY_Delete: "Delete",
+            Gdk.KEY_Insert: "Insert",
+            Gdk.KEY_Home: "Home",
+            Gdk.KEY_End: "End",
+            Gdk.KEY_Page_Up: "Page_Up",
+            Gdk.KEY_Page_Down: "Page_Down",
+            Gdk.KEY_Left: "Left",
+            Gdk.KEY_Right: "Right",
+            Gdk.KEY_Up: "Up",
+            Gdk.KEY_Down: "Down",
+            Gdk.KEY_Print: "Print",
+            Gdk.KEY_Sys_Req: "Print",
+            Gdk.KEY_Pause: "Pause",
+            Gdk.KEY_Menu: "Menu",
+            Gdk.KEY_minus: "minus",
+            Gdk.KEY_equal: "equal",
+            Gdk.KEY_bracketleft: "bracketleft",
+            Gdk.KEY_bracketright: "bracketright",
+            Gdk.KEY_semicolon: "semicolon",
+            Gdk.KEY_apostrophe: "apostrophe",
+            Gdk.KEY_comma: "comma",
+            Gdk.KEY_period: "period",
+            Gdk.KEY_slash: "slash",
+            Gdk.KEY_backslash: "backslash",
+            Gdk.KEY_grave: "grave",
+        }
+        key_name = special_names.get(raw_kv)
+        if key_name is None and Gdk.KEY_F1 <= raw_kv <= Gdk.KEY_F12:
+            key_name = f"F{raw_kv - Gdk.KEY_F1 + 1}"
+        if key_name is None:
+            uni = Gdk.keyval_to_unicode(Gdk.keyval_to_upper(raw_kv))
+            if uni and ((ord("A") <= uni <= ord("Z")) or (ord("0") <= uni <= ord("9"))):
+                key_name = chr(uni)
+        if key_name is None:
+            kn = Gdk.keyval_name(raw_kv) or ""
+            if len(kn) == 1 and kn.isalnum():
+                key_name = kn.upper()
+            elif kn:
+                key_name = kn
+        if not key_name:
+            return None
+
+        parts: list[str] = []
+        if has_super:
+            parts.append("Super")
+        if has_ctrl:
+            parts.append("Ctrl")
+        if has_alt:
+            parts.append("Alt")
+        if has_shift:
+            parts.append("Shift")
+        parts.append(key_name)
+        return "+".join(parts)
+
+    def _on_edit_shortcut(self, _btn: Gtk.Button, sk_key: str, action_title: str) -> None:
+        dlg = Gtk.Dialog(title=f"Set Shortcut — {action_title}", transient_for=self, modal=True)
+        dlg.set_default_size(400, 175)
+        area = dlg.get_content_area()
+        area.set_spacing(12)
+        for m_set in (area.set_margin_top, area.set_margin_bottom, area.set_margin_start, area.set_margin_end):
+            m_set(18)
+
+        lbl = Gtk.Label(xalign=0.5)
+        lbl.set_markup(f"<b>Press the new key combination for:</b>\n{GLib.markup_escape_text(action_title)}")
+        lbl.set_justify(Gtk.Justification.CENTER)
+        hint = Gtk.Label(label="Press BackSpace to disable, or Escape to cancel.")
+        hint.get_style_context().add_class("lunar-subtitle")
+        area.pack_start(lbl, True, True, 4)
+        area.pack_start(hint, False, False, 0)
+
+        captured: list[str | None] = [None]
+
+        def on_key(_w: Gtk.Widget, ev: Gdk.EventKey) -> bool:
+            spec = self._event_to_shortcut_spec(ev)
+            if spec is None:
+                return True
+            if spec == "__CANCEL__":
+                dlg.response(Gtk.ResponseType.CANCEL)
+                return True
+            captured[0] = spec
+            dlg.response(Gtk.ResponseType.OK)
+            return True
+
+        dlg.connect("key-press-event", on_key)
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+
+        new_spec = captured[0]
+        if resp != Gtk.ResponseType.OK or not new_spec:
+            return
+
+        if new_spec != "Disabled":
+            conflicts = [
+                (k, self._shortcut_title(k))
+                for k in SHORTCUT_DEFAULTS
+                if k != sk_key and str(self.settings.get(k, "")).strip().lower() == new_spec.strip().lower()
+            ]
+            if conflicts:
+                cnames = ", ".join(t for _, t in conflicts)
+                cdlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.QUESTION,
+                    buttons=Gtk.ButtonsType.NONE,
+                    text=f"'{self._format_shortcut_label(new_spec)}' is already assigned",
+                )
+                cdlg.format_secondary_text(f"Currently bound to: {cnames}. Replace that binding?")
+                cdlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+                rep = cdlg.add_button("Replace", Gtk.ResponseType.OK)
+                rep.get_style_context().add_class("suggested-action")
+                cresp = cdlg.run()
+                cdlg.destroy()
+                if cresp != Gtk.ResponseType.OK:
+                    return
+                for ck, _ in conflicts:
+                    self.settings[ck] = "Disabled"
+
+        self.settings[sk_key] = new_spec
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    def _shortcut_title(self, sk_key: str) -> str:
+        for _gname, items in SHORTCUT_GROUPS:
+            for k, title in items:
+                if k == sk_key:
+                    return title
+        return sk_key
+
+    def _on_reset_single_shortcut(self, _btn: Gtk.Button, sk_key: str) -> None:
+        self.settings[sk_key] = SHORTCUT_DEFAULTS[sk_key]
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    def _on_reset_all_shortcuts(self, _btn: Gtk.Button) -> None:
+        self.settings.update(SHORTCUT_DEFAULTS)
+        self.settings["super_opens_fullscreen_grid"] = False
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+    def _build_shortcuts_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_super, _ = self._make_card(
+            "Super (Windows) Key Behavior",
+            "Choose whether pressing Super once opens the compact Apps Menu or the Full-Screen Apps Overview.",
+        )
+        super_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t_lbl = Gtk.Label(xalign=0)
+        t_lbl.set_markup("<b>Single Super Key Press Opens Full-Screen Apps</b>")
+        s_lbl = Gtk.Label(label="When off, single Super opens Apps Menu and fast double-tap opens Full-Screen Apps.", xalign=0)
+        s_lbl.get_style_context().add_class("lunar-subtitle")
+        lbls.pack_start(t_lbl, False, False, 0)
+        lbls.pack_start(s_lbl, False, False, 0)
+        self.super_full_switch = Gtk.Switch()
+        self.super_full_switch.set_active(bool(self.settings.get("super_opens_fullscreen_grid", False)))
+        self.super_full_switch.set_valign(Gtk.Align.CENTER)
+
+        def on_super_toggle(sw: Gtk.Switch, _p: Any) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["super_opens_fullscreen_grid"] = sw.get_active()
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.super_full_switch.connect("notify::active", on_super_toggle)
+        super_row.pack_start(lbls, True, True, 0)
+        super_row.pack_end(self.super_full_switch, False, False, 0)
+        card_super.pack_start(super_row, False, False, 0)
+        wrap.pack_start(card_super, False, False, 0)
+
+        for group_name, items in SHORTCUT_GROUPS:
+            card, _ = self._make_card(group_name)
+            for sk_key, action_title in items:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                act_lbl = Gtk.Label(label=action_title, xalign=0)
+                kbtn = Gtk.Button(label=self._format_shortcut_label(str(self.settings.get(sk_key, ""))))
+                kbtn.get_style_context().add_class("lunar-key")
+                kbtn.set_size_request(185, -1)
+                kbtn.connect("clicked", self._on_edit_shortcut, sk_key, action_title)
+                self.shortcut_buttons[sk_key] = kbtn
+
+                rst = Gtk.Button(label="Reset")
+                rst.connect("clicked", self._on_reset_single_shortcut, sk_key)
+
+                row.pack_start(act_lbl, True, True, 0)
+                row.pack_end(rst, False, False, 0)
+                row.pack_end(kbtn, False, False, 0)
+                card.pack_start(row, False, False, 2)
+            wrap.pack_start(card, False, False, 0)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        reset_all = Gtk.Button(label="Reset All Shortcuts to Defaults")
+        reset_all.connect("clicked", self._on_reset_all_shortcuts)
+        footer.pack_end(reset_all, False, False, 0)
+        wrap.pack_start(footer, False, False, 0)
+        return wrap
+
+    # ------------------------------------------------------------------
+    # Page 6: Lunar DE Connect
+    # ------------------------------------------------------------------
+
+    def _compute_qr_matrix(self, text: str) -> list[list[bool]]:
+        try:
+            import importlib.machinery
+            import importlib.util
+            p = script_tool_path("lunar-connect")
+            loader = importlib.machinery.SourceFileLoader("lunar_connect_mod", p)
+            spec = importlib.util.spec_from_loader("lunar_connect_mod", loader)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "make_qr_matrix"):
+                    return mod.make_qr_matrix(text)
+        except Exception:
+            pass
+        return []
+
+    def _refresh_connect_info(self) -> None:
+        info = call_script_json("lunar-connect", ["pair-info", "--json"], timeout=3.0)
+        if not isinstance(info, dict):
+            return
+        uri = str(info.get("uri", ""))
+        ts_uri = str(info.get("tailscale_uri", "") or "")
+        pin = str(info.get("pin", "------"))
+        ip = str(info.get("ip", "127.0.0.1"))
+        ts_ip = str(info.get("tailscale_ip", "") or "")
+        ts_dns = str(info.get("tailscale_dns", "") or "")
+        ts_running = bool(info.get("tailscale_running", False))
+        ts_peers = info.get("tailscale_peers") or []
+        remote_url = str(info.get("remote_url", "") or "")
+        port = int(info.get("port", self.settings.get("connect_port", 17161)))
+        paired = int(info.get("paired_count", 0))
+        running = bool(info.get("running", False))
+        self.connect_current_uri = uri
+        self.connect_ts_uri = ts_uri
+        if uri:
+            self.connect_qr_matrix = self._compute_qr_matrix(uri)
+        if self.connect_pin_lbl is not None:
+            self.connect_pin_lbl.set_markup(f"Pairing PIN: <b><big>{GLib.markup_escape_text(pin)}</big></b>")
+        if self.connect_uri_lbl is not None:
+            parts = [f"LAN: {ip}:{port}"]
+            if ts_ip:
+                parts.append(f"Tailscale: {ts_ip}:{port}")
+            if remote_url:
+                parts.append("Remote HTTPS")
+            parts.append(f"Paired: {paired}")
+            self.connect_uri_lbl.set_text("  •  ".join(parts))
+        if self.connect_ts_lbl is not None:
+            if ts_running and ts_ip:
+                peer_names = [
+                    str(p.get("hostname", "")).strip()
+                    for p in ts_peers
+                    if isinstance(p, dict) and p.get("hostname")
+                ]
+                peer_txt = f" (Peers: {', '.join(peer_names[:4])})" if peer_names else ""
+                dns_txt = f" • {ts_dns}" if ts_dns else ""
+                self.connect_ts_lbl.set_markup(
+                    f"<b>Tailscale Active:</b> {GLib.markup_escape_text(ts_ip + dns_txt + peer_txt)}"
+                )
+            else:
+                self.connect_ts_lbl.set_text(
+                    "Tailscale Inactive — run `tailscale up` on PC and phone to connect off-network without port-forwarding."
+                )
+        if self.connect_copy_ts_btn is not None:
+            self.connect_copy_ts_btn.set_sensitive(bool(ts_uri))
+        if self.connect_status_lbl is not None:
+            st = "Running (UDP 17160 + HTTP)" if running else "Stopped"
+            self.connect_status_lbl.set_text(f"Daemon Status: {st}")
+        if self.connect_qr_area is not None:
+            self.connect_qr_area.queue_draw()
+
+    def _draw_connect_qr(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+        cr.set_source_rgb(1.0, 1.0, 1.0)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        mat = self.connect_qr_matrix
+        if not mat:
+            cr.set_source_rgb(0.2, 0.25, 0.35)
+            cr.move_to(18, h / 2)
+            cr.show_text("QR unavailable")
+            return False
+        n = len(mat)
+        margin = 10.0
+        cell = min((w - 2 * margin) / n, (h - 2 * margin) / n)
+        ox = (w - n * cell) * 0.5
+        oy = (h - n * cell) * 0.5
+        cr.set_source_rgb(0.043, 0.063, 0.106)
+        for r, row in enumerate(mat):
+            for c, bit in enumerate(row):
+                if bit:
+                    cr.rectangle(ox + c * cell, oy + r * cell, cell + 0.3, cell + 0.3)
+        cr.fill()
+        return False
+
+    def _build_connect_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card, _ = self._make_card(
+            "Lunar DE Connect (Android Companion)",
+            "Pair the Lunar DE Connect Android app over LAN or QR code to stream media controls, virtual touchpad, notifications, clipboard, and lunar-win background actions.",
+        )
+
+        card.pack_start(
+            self._switch_row(
+                "Autostart Connect Daemon on Login",
+                "Run lunar-connect UDP discovery & pairing HTTP server automatically with Lunar DE.",
+                "connect_enabled",
+                False,
+                False,
+            ),
+            False,
+            False,
+            0,
+        )
+
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.connect_status_lbl = Gtk.Label(label="Daemon Status: Checking...", xalign=0)
+        btn_start = Gtk.Button(label="Start Daemon")
+        btn_start.get_style_context().add_class("suggested-action")
+        btn_start.connect("clicked", lambda *_: (call_script_json("lunar-connect", ["start"]), self._refresh_connect_info()))
+        btn_stop = Gtk.Button(label="Stop")
+        btn_stop.connect("clicked", lambda *_: (call_script_json("lunar-connect", ["stop"]), self._refresh_connect_info()))
+        ctrl_row.pack_start(self.connect_status_lbl, True, True, 0)
+        ctrl_row.pack_end(btn_stop, False, False, 0)
+        ctrl_row.pack_end(btn_start, False, False, 0)
+        card.pack_start(ctrl_row, False, False, 2)
+
+        pair_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self.connect_qr_area = Gtk.DrawingArea()
+        self.connect_qr_area.set_size_request(164, 164)
+        self.connect_qr_area.connect("draw", self._draw_connect_qr)
+        pair_box.pack_start(self.connect_qr_area, False, False, 0)
+
+        meta_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.connect_pin_lbl = Gtk.Label(xalign=0)
+        self.connect_uri_lbl = Gtk.Label(xalign=0)
+        self.connect_uri_lbl.get_style_context().add_class("lunar-subtitle")
+        self.connect_uri_lbl.set_line_wrap(True)
+        self.connect_ts_lbl = Gtk.Label(xalign=0)
+        self.connect_ts_lbl.set_line_wrap(True)
+        self.connect_ts_lbl.get_style_context().add_class("lunar-subtitle")
+        hint = Gtk.Label(
+            label="Scanning or copying the QR URI embeds BOTH LAN and Tailscale routes (plus any Remote URL) for automatic off-network failover.",
+            xalign=0,
+        )
+        hint.set_line_wrap(True)
+        hint.get_style_context().add_class("lunar-subtitle")
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_rot = Gtk.Button(label="Rotate PIN")
+        btn_rot.connect("clicked", lambda *_: (subprocess.run([script_tool_path("lunar-connect"), "rotate-pin"], check=False), self._refresh_connect_info()))
+        btn_copy = Gtk.Button(label="Copy Pair URI")
+        def _copy_uri(_b: Gtk.Button) -> None:
+            if self.connect_current_uri:
+                cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                cb.set_text(self.connect_current_uri, -1)
+        btn_copy.connect("clicked", _copy_uri)
+        btn_copy_ts = Gtk.Button(label="Copy Tailscale URI")
+        def _copy_ts_uri(_b: Gtk.Button) -> None:
+            if self.connect_ts_uri:
+                cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                cb.set_text(self.connect_ts_uri, -1)
+        btn_copy_ts.connect("clicked", _copy_ts_uri)
+        self.connect_copy_ts_btn = btn_copy_ts
+        act_row.pack_start(btn_rot, False, False, 0)
+        act_row.pack_start(btn_copy, False, False, 0)
+        act_row.pack_start(btn_copy_ts, False, False, 0)
+
+        remote_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        remote_lbl = Gtk.Label(label="Remote HTTPS URL (optional):", xalign=0)
+        self.connect_remote_entry = Gtk.Entry()
+        self.connect_remote_entry.set_placeholder_text("https://host.tailxxxx.ts.net")
+        self.connect_remote_entry.set_text(str(self.settings.get("connect_remote_url", "") or ""))
+        btn_save_remote = Gtk.Button(label="Save URL")
+        def _save_remote(_b: Gtk.Button) -> None:
+            if self.connect_remote_entry is not None:
+                self.settings["connect_remote_url"] = self.connect_remote_entry.get_text().strip().rstrip("/")
+                save_settings(self.settings)
+                self._refresh_connect_info()
+        btn_save_remote.connect("clicked", _save_remote)
+        remote_row.pack_start(remote_lbl, False, False, 0)
+        remote_row.pack_start(self.connect_remote_entry, True, True, 0)
+        remote_row.pack_start(btn_save_remote, False, False, 0)
+
+        meta_col.pack_start(self.connect_pin_lbl, False, False, 0)
+        meta_col.pack_start(self.connect_uri_lbl, False, False, 0)
+        meta_col.pack_start(self.connect_ts_lbl, False, False, 0)
+        meta_col.pack_start(hint, False, False, 0)
+        meta_col.pack_start(act_row, False, False, 4)
+        meta_col.pack_start(remote_row, False, False, 4)
+        pair_box.pack_start(meta_col, True, True, 0)
+        card.pack_start(pair_box, False, False, 4)
+        wrap.pack_start(card, False, False, 0)
+        self._refresh_connect_info()
+        return wrap
+
+    # ------------------------------------------------------------------
+    # Page 7: Isolated DE Testing Sandbox VM
+    # ------------------------------------------------------------------
+
+    def _run_sandbox_cmd_async(self, args: list[str]) -> None:
+        import threading
+        if self.sandbox_status_lbl is not None:
+            self.sandbox_status_lbl.set_text("Working in isolated Sandbox VM...")
+        def worker() -> None:
+            call_script_json("lunar-sandbox", args, timeout=14.0)
+            st = call_script_json("lunar-sandbox", ["status", "--json"], timeout=4.0)
+            def done() -> bool:
+                if isinstance(st, dict) and st.get("running"):
+                    self.sandbox_status_lbl.set_text(
+                        f"Sandbox Running on {st.get('display')} ({st.get('monitors', 1)} monitor(s)) — Zero Host Changes"
+                    )
+                elif self.sandbox_status_lbl is not None:
+                    self.sandbox_status_lbl.set_text("Sandbox Stopped — Safe Ephemeral Xephyr VM")
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _rebuild_sandbox_cards(self) -> None:
+        if self.sandbox_flow is None:
+            return
+        for ch in list(self.sandbox_flow.get_children()):
+            self.sandbox_flow.remove(ch)
+
+        if self.sandbox_all_btn and self.sandbox_new_btn:
+            if self.sandbox_filter_new:
+                self.sandbox_all_btn.get_style_context().remove_class("suggested-action")
+                self.sandbox_new_btn.get_style_context().add_class("suggested-action")
+            else:
+                self.sandbox_new_btn.get_style_context().remove_class("suggested-action")
+                self.sandbox_all_btn.get_style_context().add_class("suggested-action")
+
+        data = call_script_json(
+            "lunar-sandbox",
+            ["scenarios", "--json"] + (["--latest-only"] if self.sandbox_filter_new else []),
+            timeout=4.0,
+        )
+        items = data.get("scenarios", []) if isinstance(data, dict) else []
+        for sc in items:
+            sc_id = str(sc.get("id", ""))
+            title = str(sc.get("title", sc_id))
+            badge = str(sc.get("badge", "CORE DE"))
+            desc = str(sc.get("description", ""))
+            rec_m = int(sc.get("recommended_monitors", 1))
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            card.get_style_context().add_class("lunar-card")
+            card.set_size_request(280, -1)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            tlbl = Gtk.Label(xalign=0)
+            tlbl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            tlbl.set_line_wrap(True)
+            blbl = Gtk.Label(label=badge)
+            blbl.get_style_context().add_class("lunar-key")
+            top.pack_start(tlbl, True, True, 0)
+            top.pack_end(blbl, False, False, 0)
+
+            dlbl = Gtk.Label(label=desc, xalign=0)
+            dlbl.set_line_wrap(True)
+            dlbl.get_style_context().add_class("lunar-subtitle")
+
+            btn = Gtk.Button(label=f"Test in Sandbox ({max(self.sandbox_monitors, rec_m)}M)")
+            btn.get_style_context().add_class("suggested-action")
+            btn.connect("clicked", lambda _b, sid=sc_id, rm=rec_m: self._run_sandbox_cmd_async(["run", sid, "--monitors", str(max(self.sandbox_monitors, rm))]))
+
+            card.pack_start(top, False, False, 0)
+            card.pack_start(dlbl, True, True, 0)
+            card.pack_start(btn, False, False, 0)
+            self.sandbox_flow.add(card)
+        self.sandbox_flow.show_all()
+
+    def _build_testing_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+        card_vm, _ = self._make_card(
+            "Isolated Sandbox VM Showcase (Xephyr + Ephemeral HOME)",
+            "Preview every feature safely inside a nested Xephyr virtual desktop. Nothing touches your host session, config, or Desktop files.",
+        )
+
+        filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        filter_row.pack_start(Gtk.Label(label="Feature Scope:", xalign=0), False, False, 0)
+        self.sandbox_all_btn = Gtk.Button(label="All DE Features (11)")
+        self.sandbox_new_btn = Gtk.Button(label="Latest Update Only — v1.0.23 (7)")
+        def _set_filter(new_only: bool) -> None:
+            self.sandbox_filter_new = new_only
+            self._rebuild_sandbox_cards()
+        self.sandbox_all_btn.connect("clicked", lambda *_: _set_filter(False))
+        self.sandbox_new_btn.connect("clicked", lambda *_: _set_filter(True))
+        filter_row.pack_start(self.sandbox_all_btn, False, False, 0)
+        filter_row.pack_start(self.sandbox_new_btn, False, False, 0)
+        card_vm.pack_start(filter_row, False, False, 0)
+
+        vm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.sandbox_mon1_btn = Gtk.Button(label="1 Monitor")
+        self.sandbox_mon2_btn = Gtk.Button(label="2 Monitors")
+        def _set_mons(m: int) -> None:
+            self.sandbox_monitors = m
+            if self.sandbox_mon1_btn and self.sandbox_mon2_btn:
+                if m == 1:
+                    self.sandbox_mon1_btn.get_style_context().add_class("suggested-action")
+                    self.sandbox_mon2_btn.get_style_context().remove_class("suggested-action")
+                else:
+                    self.sandbox_mon2_btn.get_style_context().add_class("suggested-action")
+                    self.sandbox_mon1_btn.get_style_context().remove_class("suggested-action")
+            self._rebuild_sandbox_cards()
+        self.sandbox_mon1_btn.connect("clicked", lambda *_: _set_mons(1))
+        self.sandbox_mon2_btn.connect("clicked", lambda *_: _set_mons(2))
+        self.sandbox_mon1_btn.get_style_context().add_class("suggested-action")
+
+        btn_launch = Gtk.Button(label="Launch Isolated Sandbox VM")
+        btn_launch.get_style_context().add_class("suggested-action")
+        btn_launch.connect("clicked", lambda *_: self._run_sandbox_cmd_async(["start", "--monitors", str(self.sandbox_monitors)]))
+        btn_reset = Gtk.Button(label="Reset")
+        btn_reset.connect("clicked", lambda *_: self._run_sandbox_cmd_async(["reset", "--monitors", str(self.sandbox_monitors)]))
+        btn_stop = Gtk.Button(label="Stop")
+        btn_stop.connect("clicked", lambda *_: self._run_sandbox_cmd_async(["stop"]))
+
+        vm_row.pack_start(self.sandbox_mon1_btn, False, False, 0)
+        vm_row.pack_start(self.sandbox_mon2_btn, False, False, 0)
+        vm_row.pack_start(btn_launch, False, False, 6)
+        vm_row.pack_end(btn_stop, False, False, 0)
+        vm_row.pack_end(btn_reset, False, False, 0)
+        card_vm.pack_start(vm_row, False, False, 2)
+
+        st = call_script_json("lunar-sandbox", ["status", "--json"], timeout=3.0)
+        st_txt = (
+            f"Sandbox Running on {st.get('display')} ({st.get('monitors', 1)} monitor(s))"
+            if isinstance(st, dict) and st.get("running")
+            else "Sandbox Stopped — Ready to launch isolated Xephyr VM"
+        )
+        self.sandbox_status_lbl = Gtk.Label(label=st_txt, xalign=0)
+        self.sandbox_status_lbl.get_style_context().add_class("lunar-subtitle")
+        card_vm.pack_start(self.sandbox_status_lbl, False, False, 0)
+        wrap.pack_start(card_vm, False, False, 0)
+
+        self.sandbox_flow = Gtk.FlowBox()
+        self.sandbox_flow.set_valign(Gtk.Align.START)
+        self.sandbox_flow.set_max_children_per_line(2)
+        self.sandbox_flow.set_min_children_per_line(1)
+        self.sandbox_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.sandbox_flow.set_row_spacing(10)
+        self.sandbox_flow.set_column_spacing(10)
+        wrap.pack_start(self.sandbox_flow, False, False, 0)
+        self._rebuild_sandbox_cards()
+        return wrap
+
+    # ------------------------------------------------------------------
+    # Page 8: About
+    # ------------------------------------------------------------------
+
+    def _build_about_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        ver = "1.0.33"
+        try:
+            r = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Version}", "lunar-de"],
+                capture_output=True, text=True, check=False, timeout=1.5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                ver = r.stdout.strip()
+        except Exception:
+            pass
+
+        card_about, _ = self._make_card(
+            "About Lunar DE",
+            f"Lunar DE v{ver} — Custom C++20 X11 Window Manager, Panel, Luna Shell & Notification Daemon.",
+        )
+        info_lbl = Gtk.Label(
+            label=f"v{ver} includes the C++20 libxcb lunar-wm & lunar-panel, Luna C++20 shell, true unfocused per-window MPX scripting (lunar-win), 4 EWMH Virtual Workspaces, ARGB Alt+Tab switcher, Alt+F2 Command Palette Help, D-Bus lunar-notify + Notification Center, Lunar DE Connect companion, and 40 WebGL/HiDPI Live Wallpapers.",
+            xalign=0,
+        )
+        info_lbl.set_line_wrap(True)
+        info_lbl.get_style_context().add_class("lunar-subtitle")
+        card_about.pack_start(info_lbl, False, False, 0)
+
+        reset_btn = Gtk.Button(label="Reset All Settings to Defaults")
+        reset_btn.connect("clicked", self._on_reset_defaults)
+        card_about.pack_start(reset_btn, False, False, 4)
+        wrap.pack_start(card_about, False, False, 0)
+        return wrap
+
+    def _on_reset_defaults(self, _btn: Gtk.Button) -> None:
+        self.syncing_ui = True
+        self.settings.clear()
+        self.settings.update(DEFAULT_SETTINGS)
+        self.syncing_ui = False
+        self._apply_change(reload_wm=True, reload_panel=True)
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    parser = argparse.ArgumentParser(description="Lunar DE Settings Control Center")
+    parser.add_argument("--page", default="appearance", help="Initial section page")
+    parser.add_argument("--latest-only", action="store_true", help="Filter Testing tab to latest update features only")
+    args = parser.parse_args()
+
+    win = LunarSettingsWindow(initial_page=args.page, latest_only=args.latest_only)
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Desktop file/folder helper for Lunar DE right-click actions."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "lunar-de"
+    return Path.home() / ".config" / "lunar-de"
+
+
+def resolve_desktop_dir() -> Path:
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    cfg_base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    fallback = Path.home() / "Desktop"
+    user_dirs = cfg_base / "user-dirs.dirs"
+    if user_dirs.exists():
+        try:
+            for raw in user_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or not line.startswith("XDG_DESKTOP_DIR="):
+                    continue
+                val = line.split("=", 1)[1].strip()
+                if (val.startswith('"') and val.endswith('"')) or (
+                    val.startswith("'") and val.endswith("'")
+                ):
+                    val = val[1:-1]
+                val = val.replace("${HOME}", str(Path.home())).replace("$HOME", str(Path.home()))
+                if val:
+                    p = Path(val)
+                    p.mkdir(parents=True, exist_ok=True)
+                    return p
+        except Exception:
+            pass
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def positions_path() -> Path:
+    return config_dir() / "desktop_positions"
+
+
+def load_positions() -> list[tuple[int, int, str]]:
+    out: list[tuple[int, int, str]] = []
+    p = positions_path()
+    if not p.exists():
+        return out
+    try:
+        for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            coord, key = line.split("=", 1)
+            coord = coord.strip()
+            key = key.strip()
+            if "," not in coord or not key:
+                continue
+            c_s, r_s = coord.split(",", 1)
+            out.append((int(c_s.strip()), int(r_s.strip()), key))
+    except Exception:
+        pass
+    return out
+
+
+def save_positions(entries: list[tuple[int, int, str]]) -> None:
+    p = positions_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    tmp.write_text("".join(f"{c},{r}={k}\n" for c, r, k in entries), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def set_position_for_key(key: str, col: int, row: int) -> None:
+    if col < 0 or row < 0:
+        return
+    entries = load_positions()
+    updated: list[tuple[int, int, str]] = []
+    # Keep existing occupants out of (col, row) and move key there
+    for c, r, k in entries:
+        if k == key:
+            continue
+        if c == col and r == row:
+            continue
+        updated.append((c, r, k))
+    updated.append((col, row, key))
+    save_positions(updated)
+
+
+def rename_position_key(old_key: str, new_key: str) -> None:
+    entries = load_positions()
+    updated: list[tuple[int, int, str]] = []
+    changed = False
+    for c, r, k in entries:
+        if k == old_key:
+            updated.append((c, r, new_key))
+            changed = True
+        elif k != new_key:
+            updated.append((c, r, k))
+    if changed:
+        save_positions(updated)
+
+
+def remove_position_key(key: str) -> None:
+    entries = load_positions()
+    updated = [(c, r, k) for c, r, k in entries if k != key]
+    if len(updated) != len(entries):
+        save_positions(updated)
+
+
+class _XClientMessageData(ctypes.Union):
+    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", _XClientMessageData),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
+
+
+_X11_ERR_CB: Any = None
+
+
+def send_wm_reload_icons() -> None:
+    global _X11_ERR_CB
+    disp = os.environ.get("DISPLAY", ":0")
+    try:
+        lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        if _X11_ERR_CB is None:
+            err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
+            lib.XSetErrorHandler.argtypes = [err_cb_type]
+            lib.XSetErrorHandler.restype = ctypes.c_void_p
+            lib.XSetErrorHandler(_X11_ERR_CB)
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+
+        dpy = lib.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = lib.XDefaultRootWindow(dpy)
+            wm_atom = lib.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+            ev = _XEvent()
+            ev.xclient.type = 33
+            ev.xclient.display = dpy
+            ev.xclient.window = root
+            ev.xclient.message_type = wm_atom
+            ev.xclient.format = 32
+            ev.xclient.data.l[0] = 4  # ipc::kWmReloadDesktopIcons
+            lib.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+            lib.XFlush(dpy)
+        finally:
+            lib.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def unique_name(ddir: Path, stem: str, ext: str = "") -> str:
+    cand = f"{stem}{ext}"
+    if not (ddir / cand).exists():
+        return cand
+    idx = 2
+    while (ddir / f"{stem} {idx}{ext}").exists():
+        idx += 1
+    return f"{stem} {idx}{ext}"
+
+
+def sanitize_filename(name: str) -> str:
+    clean = name.strip().replace("/", "_").replace("\0", "")
+    if clean in {"", ".", ".."}:
+        return ""
+    return clean
+
+
+def _apply_dark_css() -> None:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    css = b"""
+    window, dialog {
+        background-color: #0f141e;
+        color: #f1f5f9;
+    }
+    entry {
+        background-color: #1a2232;
+        color: #f8fafc;
+        border: 1px solid #38bdf8;
+        border-radius: 8px;
+        padding: 8px 10px;
+    }
+    button {
+        background-image: none;
+        background-color: #1f2738;
+        color: #f1f5f9;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        padding: 6px 14px;
+    }
+    button:hover {
+        background-color: #283349;
+    }
+    button.suggested-action {
+        background-color: #0284c7;
+        border-color: #38bdf8;
+        color: #ffffff;
+    }
+    button.destructive-action {
+        background-color: #b91c1c;
+        border-color: #ef4444;
+        color: #ffffff;
+    }
+    """
+    prov = Gtk.CssProvider()
+    prov.load_from_data(css)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def prompt_name_dialog(title: str, subtitle: str, default_text: str, ok_label: str) -> str | None:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    _apply_dark_css()
+    dlg = Gtk.Dialog(title=title, flags=Gtk.DialogFlags.MODAL)
+    dlg.set_default_size(380, 145)
+    dlg.set_position(Gtk.WindowPosition.CENTER)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    ok_btn = dlg.add_button(ok_label, Gtk.ResponseType.OK)
+    ok_btn.get_style_context().add_class("suggested-action")
+    dlg.set_default_response(Gtk.ResponseType.OK)
+
+    box = dlg.get_content_area()
+    box.set_spacing(10)
+    box.set_margin_top(14)
+    box.set_margin_bottom(10)
+    box.set_margin_start(16)
+    box.set_margin_end(16)
+
+    lbl = Gtk.Label(label=subtitle, xalign=0)
+    entry = Gtk.Entry()
+    entry.set_text(default_text)
+    entry.set_activates_default(True)
+    # Select basename without extension for convenient editing
+    if "." in default_text and not default_text.startswith("."):
+        dot = default_text.rfind(".")
+        entry.select_region(0, dot)
+    else:
+        entry.select_region(0, -1)
+
+    box.pack_start(lbl, False, False, 0)
+    box.pack_start(entry, False, False, 0)
+    dlg.show_all()
+
+    resp = dlg.run()
+    text = entry.get_text() if resp == Gtk.ResponseType.OK else None
+    dlg.destroy()
+    return text
+
+
+def confirm_delete_dialog(item_name: str) -> bool:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    _apply_dark_css()
+    dlg = Gtk.Dialog(title="Move to Trash", flags=Gtk.DialogFlags.MODAL)
+    dlg.set_default_size(360, 125)
+    dlg.set_position(Gtk.WindowPosition.CENTER)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    del_btn = dlg.add_button("Delete", Gtk.ResponseType.OK)
+    del_btn.get_style_context().add_class("destructive-action")
+    dlg.set_default_response(Gtk.ResponseType.OK)
+
+    box = dlg.get_content_area()
+    box.set_spacing(8)
+    box.set_margin_top(14)
+    box.set_margin_bottom(10)
+    box.set_margin_start(16)
+    box.set_margin_end(16)
+
+    lbl = Gtk.Label(label=f'Move "{item_name}" from Desktop to Trash?', xalign=0)
+    lbl.set_line_wrap(True)
+    box.pack_start(lbl, False, False, 0)
+    dlg.show_all()
+
+    resp = dlg.run()
+    dlg.destroy()
+    return resp == Gtk.ResponseType.OK
+
+
+def cmd_new_folder(args: argparse.Namespace) -> int:
+    ddir = resolve_desktop_dir()
+    name = args.name
+    if not name:
+        default_n = unique_name(ddir, "New Folder")
+        name = prompt_name_dialog("New Folder", "Folder name on Desktop:", default_n, "Create")
+        if name is None:
+            return 0
+    clean = sanitize_filename(name)
+    if not clean:
+        return 1
+    target = ddir / clean
+    if target.exists():
+        clean = unique_name(ddir, clean)
+        target = ddir / clean
+    target.mkdir(parents=True, exist_ok=True)
+    if args.col >= 0 and args.row >= 0:
+        set_position_for_key(f"fs:{clean}", args.col, args.row)
+    send_wm_reload_icons()
+    return 0
+
+
+def cmd_new_file(args: argparse.Namespace) -> int:
+    ddir = resolve_desktop_dir()
+    name = args.name
+    if not name:
+        default_n = unique_name(ddir, "New File", ".txt")
+        name = prompt_name_dialog("New File", "File name on Desktop:", default_n, "Create")
+        if name is None:
+            return 0
+    clean = sanitize_filename(name)
+    if not clean:
+        return 1
+    target = ddir / clean
+    if target.exists():
+        p = Path(clean)
+        clean = unique_name(ddir, p.stem or "New File", p.suffix)
+        target = ddir / clean
+    target.touch(exist_ok=True)
+    if args.col >= 0 and args.row >= 0:
+        set_position_for_key(f"fs:{clean}", args.col, args.row)
+    send_wm_reload_icons()
+    return 0
+
+
+def cmd_rename(args: argparse.Namespace) -> int:
+    src = Path(args.path)
+    if not src.exists():
+        return 1
+    old_name = src.name
+    new_name = args.name
+    if not new_name:
+        new_name = prompt_name_dialog("Rename Item", f'Rename "{old_name}" to:', old_name, "Rename")
+        if new_name is None:
+            return 0
+    clean = sanitize_filename(new_name)
+    if not clean or clean == old_name:
+        return 0
+    dst = src.parent / clean
+    if dst.exists():
+        return 1
+    src.rename(dst)
+    rename_position_key(f"fs:{old_name}", f"fs:{clean}")
+    send_wm_reload_icons()
+    return 0
+
+
+def cmd_delete(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    if not target.exists():
+        return 1
+    if not args.yes and not confirm_delete_dialog(target.name):
+        return 0
+
+    trashed = False
+    if shutil.which("gio"):
+        rc = subprocess.run(["gio", "trash", str(target)], check=False).returncode
+        trashed = rc == 0 and not target.exists()
+    if not trashed:
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink(missing_ok=True)
+
+    remove_position_key(f"fs:{target.name}")
+    send_wm_reload_icons()
+    return 0
+
+
+def cmd_open_desktop(_args: argparse.Namespace) -> int:
+    ddir = resolve_desktop_dir()
+    opener = shutil.which("xdg-open") or shutil.which("nautilus")
+    if opener:
+        subprocess.Popen([opener, str(ddir)], start_new_session=True)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="lunar-desktop-action")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_nf = sub.add_parser("new-folder")
+    p_nf.add_argument("--col", type=int, default=-1)
+    p_nf.add_argument("--row", type=int, default=-1)
+    p_nf.add_argument("--name", default="")
+
+    p_nfile = sub.add_parser("new-file")
+    p_nfile.add_argument("--col", type=int, default=-1)
+    p_nfile.add_argument("--row", type=int, default=-1)
+    p_nfile.add_argument("--name", default="")
+
+    p_ren = sub.add_parser("rename")
+    p_ren.add_argument("--path", required=True)
+    p_ren.add_argument("--name", default="")
+
+    p_del = sub.add_parser("delete")
+    p_del.add_argument("--path", required=True)
+    p_del.add_argument("--yes", action="store_true")
+
+    sub.add_parser("open-desktop")
+
+    args = parser.parse_args()
+    if args.cmd == "new-folder":
+        return cmd_new_folder(args)
+    if args.cmd == "new-file":
+        return cmd_new_file(args)
+    if args.cmd == "rename":
+        return cmd_rename(args)
+    if args.cmd == "delete":
+        return cmd_delete(args)
+    if args.cmd == "open-desktop":
+        return cmd_open_desktop(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

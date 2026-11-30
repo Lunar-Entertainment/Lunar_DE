@@ -2,17 +2,36 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEB_PATH="${1:-}"
-PAGES_DIR="${2:-${ROOT_DIR}/docs}"
+PAGES_DIR="${ROOT_DIR}/docs"
+DEBS=()
 
-if [[ -z "${DEB_PATH}" ]]; then
-    DEB_PATH="$(ls -t "${ROOT_DIR}/dist"/lunar-de_*_amd64.deb 2>/dev/null | head -n1 || true)"
+if [[ $# -eq 0 ]]; then
+    MAIN_DEB="$(ls -t "${ROOT_DIR}/dist"/lunar-de_*_amd64.deb 2>/dev/null | head -n1 || true)"
+    [[ -n "${MAIN_DEB}" ]] && DEBS+=("${MAIN_DEB}")
+    for i in 1 2 3; do
+        WP_DEB="$(ls -t "${ROOT_DIR}/dist"/lunar-de-wallpapers-${i}_*_all.deb 2>/dev/null | head -n1 || true)"
+        [[ -n "${WP_DEB}" ]] && DEBS+=("${WP_DEB}")
+    done
+else
+    for arg in "$@"; do
+        if [[ -d "${arg}" ]]; then
+            PAGES_DIR="${arg}"
+        else
+            DEBS+=("${arg}")
+        fi
+    done
 fi
 
-if [[ -z "${DEB_PATH}" || ! -f "${DEB_PATH}" ]]; then
-    echo "[lunar] Error: No .deb package found. Pass a .deb path or run ./scripts/build_deb.sh first." >&2
+if [[ ${#DEBS[@]} -eq 0 ]]; then
+    echo "[lunar] Error: No .deb package found. Pass .deb path(s) or run ./scripts/build_deb.sh first." >&2
     exit 1
 fi
+for d in "${DEBS[@]}"; do
+    if [[ ! -f "${d}" ]]; then
+        echo "[lunar] Error: Package not found: ${d}" >&2
+        exit 1
+    fi
+done
 
 for tool in dpkg-scanpackages apt-ftparchive gpg gzip; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -38,7 +57,9 @@ BIN_DIR="${APT_DIR}/dists/noble/main/binary-amd64"
 DIST_DIR="${APT_DIR}/dists/noble"
 
 mkdir -p "${POOL_DIR}" "${BIN_DIR}"
-cp -f "${DEB_PATH}" "${POOL_DIR}/"
+for d in "${DEBS[@]}"; do
+    cp -f "${d}" "${POOL_DIR}/"
+done
 
 (
     cd "${APT_DIR}"

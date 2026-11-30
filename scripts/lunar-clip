@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""lunar-clip — Lightweight Clipboard History daemon & Super+V glassmorphism popup for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_ITEMS = 40
+
+
+def cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    d = base / "lunar-de"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def db_path() -> Path:
+    return cache_dir() / "clipboard.json"
+
+
+def img_dir() -> Path:
+    d = cache_dir() / "clip_imgs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def load_history() -> list[dict[str, Any]]:
+    p = db_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict) and x.get("id")]
+    except Exception:
+        pass
+    return []
+
+
+def save_history(items: list[dict[str, Any]]) -> None:
+    p = db_path()
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(items, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _prune_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    pinned = [x for x in items if x.get("pinned")]
+    unpinned = [x for x in items if not x.get("pinned")]
+    keep_unpinned = unpinned[: max(0, MAX_ITEMS - len(pinned))]
+    dropped = unpinned[len(keep_unpinned) :]
+    for d in dropped:
+        if d.get("kind") == "image" and d.get("path"):
+            try:
+                Path(str(d["path"])).unlink(missing_ok=True)
+            except Exception:
+                pass
+    return pinned + keep_unpinned
+
+
+def add_text_item(text: str) -> None:
+    clean = text
+    if not clean or not clean.strip():
+        return
+    if len(clean) > 32768:
+        clean = clean[:32768]
+    hid = hashlib.sha1(clean.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    items = load_history()
+    was_pinned = False
+    for it in items:
+        if it.get("id") == hid:
+            was_pinned = bool(it.get("pinned"))
+            break
+    items = [x for x in items if x.get("id") != hid]
+    items.insert(0, {
+        "id": hid,
+        "kind": "text",
+        "text": clean,
+        "pinned": was_pinned,
+        "ts": int(time.time()),
+    })
+    save_history(_prune_items(items))
+
+
+def add_image_item(pixbuf: Any) -> None:
+    try:
+        ok, buf = pixbuf.save_to_bufferv("png", [], [])
+        if not ok or not buf:
+            return
+        hid = hashlib.sha1(buf).hexdigest()[:12]
+        out_p = img_dir() / f"{hid}.png"
+        if not out_p.is_file():
+            out_p.write_bytes(buf)
+        items = load_history()
+        was_pinned = any(x.get("id") == hid and x.get("pinned") for x in items)
+        items = [x for x in items if x.get("id") != hid]
+        items.insert(0, {
+            "id": hid,
+            "kind": "image",
+            "path": str(out_p),
+            "width": int(pixbuf.get_width()),
+            "height": int(pixbuf.get_height()),
+            "pinned": was_pinned,
+            "ts": int(time.time()),
+        })
+        save_history(_prune_items(items))
+    except Exception:
+        pass
+
+
+def run_daemon() -> int:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    last_check = [0.0]
+
+    def on_owner_change(_cb: Any, _ev: Any) -> None:
+        now = time.monotonic()
+        if now - last_check[0] < 0.08:
+            return
+        last_check[0] = now
+
+        def _read_cb() -> bool:
+            try:
+                txt = clip.wait_for_text()
+                if txt is not None and txt.strip():
+                    add_text_item(txt)
+                    return False
+                pb = clip.wait_for_image()
+                if pb is not None:
+                    add_image_item(pb)
+            except Exception:
+                pass
+            return False
+
+        GLib.idle_add(_read_cb)
+
+    clip.connect("owner-change", on_owner_change)
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(Gtk.main_quit))
+    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(Gtk.main_quit))
+    Gtk.main()
+    return 0
+
+
+def _apply_and_paste(item: dict[str, Any]) -> None:
+    if item.get("kind") == "image" and item.get("path") and Path(str(item["path"])).is_file():
+        if shutil.which("xclip"):
+            with open(str(item["path"]), "rb") as f:
+                subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-t", "image/png", "-i"],
+                    stdin=f, check=False, timeout=2.0,
+                )
+    else:
+        txt = str(item.get("text", ""))
+        if shutil.which("xclip"):
+            subprocess.run(
+                ["xclip", "-selection", "clipboard", "-i"],
+                input=txt.encode("utf-8"), check=False, timeout=2.0,
+            )
+    if shutil.which("xdotool"):
+        subprocess.Popen(
+            ["bash", "-c", "sleep 0.12 && xdotool key --clearmodifiers ctrl+v"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def run_popup() -> int:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+
+    css = Gtk.CssProvider()
+    css.load_from_data(b"""
+        window { background-color: #0e131e; color: #f1f5f9; border: 1px solid #2a3447; }
+        .hdr { font-size: 15px; font-weight: 800; color: #f8fafc; }
+        .sub { font-size: 11px; color: #94a3b8; }
+        entry { background-color: #161d2c; color: #f8fafc; border: 1px solid #2e3b52; border-radius: 8px; padding: 7px 10px; }
+        entry:focus { border-color: #38bdf8; }
+        button { background-image: none; background-color: #1b2334; color: #e2e8f0; border: 1px solid #2c384e; border-radius: 8px; padding: 5px 10px; }
+        button:hover { background-color: #26324a; }
+        .clip-row { background-color: #141a28; border: 1px solid #242e42; border-radius: 10px; padding: 8px 10px; }
+        .clip-row:hover { background-color: #1c263a; border-color: #38bdf8; }
+        .pin-active { color: #fbbf24; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+    )
+
+    win = Gtk.Window(title="Lunar Clipboard History")
+    win.set_default_size(460, 520)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.set_keep_above(True)
+    win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+
+    root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    root_box.set_margin_top(14)
+    root_box.set_margin_bottom(14)
+    root_box.set_margin_start(14)
+    root_box.set_margin_end(14)
+    win.add(root_box)
+
+    top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    title_lbl = Gtk.Label(label="Clipboard History", xalign=0)
+    title_lbl.get_style_context().add_class("hdr")
+    top_row.pack_start(title_lbl, True, True, 0)
+
+    clear_btn = Gtk.Button(label="Clear Unpinned")
+    top_row.pack_end(clear_btn, False, False, 0)
+    root_box.pack_start(top_row, False, False, 0)
+
+    search = Gtk.Entry()
+    search.set_placeholder_text("Search clipboard history... (Enter to paste top match, Esc to close)")
+    root_box.pack_start(search, False, False, 0)
+
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    scrolled.add(list_box)
+    root_box.pack_start(scrolled, True, True, 0)
+
+    visible_items: list[dict[str, Any]] = []
+
+    def rebuild(*_args: Any) -> None:
+        for ch in list_box.get_children():
+            list_box.remove(ch)
+        q = search.get_text().strip().lower()
+        items = load_history()
+        items.sort(key=lambda x: (0 if x.get("pinned") else 1, -int(x.get("ts", 0))))
+        visible_items.clear()
+        for it in items:
+            if q:
+                hay = str(it.get("text", "") if it.get("kind") == "text" else "image screenshot png").lower()
+                if q not in hay:
+                    continue
+            visible_items.append(it)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.get_style_context().add_class("clip-row")
+
+            paste_btn = Gtk.Button()
+            paste_btn.set_relief(Gtk.ReliefStyle.NONE)
+            if it.get("kind") == "image" and it.get("path") and Path(str(it["path"])).is_file():
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(it["path"]), 72, 44, True)
+                    hbox.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+                except Exception:
+                    pass
+                lbl = Gtk.Label(label=f"Image ({it.get('width', '?')}x{it.get('height', '?')})", xalign=0)
+                hbox.pack_start(lbl, True, True, 0)
+                paste_btn.add(hbox)
+            else:
+                preview = " ".join(str(it.get("text", "")).splitlines()).strip()
+                if len(preview) > 72:
+                    preview = preview[:71] + "…"
+                lbl = Gtk.Label(label=preview, xalign=0)
+                lbl.set_ellipsize(3)
+                paste_btn.add(lbl)
+
+            def on_paste(_b: Any, item: dict[str, Any] = it) -> None:
+                win.hide()
+                _apply_and_paste(item)
+                Gtk.main_quit()
+
+            paste_btn.connect("clicked", on_paste)
+            row.pack_start(paste_btn, True, True, 0)
+
+            pin_btn = Gtk.Button(label="★" if it.get("pinned") else "☆")
+            if it.get("pinned"):
+                pin_btn.get_style_context().add_class("pin-active")
+
+            def on_pin(_b: Any, hid: str = str(it["id"])) -> None:
+                cur = load_history()
+                for x in cur:
+                    if x.get("id") == hid:
+                        x["pinned"] = not bool(x.get("pinned"))
+                save_history(cur)
+                rebuild()
+
+            pin_btn.connect("clicked", on_pin)
+            row.pack_end(pin_btn, False, False, 0)
+
+            del_btn = Gtk.Button(label="✕")
+
+            def on_del(_b: Any, hid: str = str(it["id"])) -> None:
+                cur = [x for x in load_history() if x.get("id") != hid]
+                save_history(cur)
+                rebuild()
+
+            del_btn.connect("clicked", on_del)
+            row.pack_end(del_btn, False, False, 0)
+
+            list_box.pack_start(row, False, False, 0)
+
+        if not visible_items:
+            empty = Gtk.Label(label="No clipboard items yet — copy text or screenshots to build history.")
+            empty.get_style_context().add_class("sub")
+            list_box.pack_start(empty, False, False, 24)
+        list_box.show_all()
+
+    def on_clear(_b: Any) -> None:
+        cur = [x for x in load_history() if x.get("pinned")]
+        save_history(cur)
+        rebuild()
+
+    clear_btn.connect("clicked", on_clear)
+    search.connect("changed", rebuild)
+    search.connect("activate", lambda *_: (win.hide(), _apply_and_paste(visible_items[0]), Gtk.main_quit()) if visible_items else None)
+
+    def on_key(_w: Any, ev: Any) -> bool:
+        if ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        return False
+
+    win.connect("key-press-event", on_key)
+    win.connect("destroy", Gtk.main_quit)
+    rebuild()
+    win.show_all()
+    search.grab_focus()
+    Gtk.main()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Lunar DE Clipboard History")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("daemon")
+    sub.add_parser("popup")
+    p_ls = sub.add_parser("list")
+    p_ls.add_argument("--json", action="store_true")
+    sub.add_parser("clear")
+    args = p.parse_args(argv)
+
+    if args.cmd == "daemon":
+        return run_daemon()
+    if args.cmd == "list":
+        items = load_history()
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for it in items:
+                pin = "*" if it.get("pinned") else " "
+                desc = it.get("text", "")[:60].replace("\n", " ") if it.get("kind") == "text" else f"[image {it.get('width')}x{it.get('height')}]"
+                print(f"{pin} {it['id']}  {desc}")
+        return 0
+    if args.cmd == "clear":
+        save_history([x for x in load_history() if x.get("pinned")])
+        return 0
+    return run_popup()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

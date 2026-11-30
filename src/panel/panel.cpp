@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -14,7 +15,12 @@
 #include <fstream>
 #include <iostream>
 #include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <xcb/xcb_icccm.h>
 
@@ -39,7 +45,7 @@ constexpr int kIconSize = 40;
 
 // Quick Settings layout constants
 constexpr uint16_t kQuickW = 328;
-constexpr uint16_t kQuickH = 290;
+constexpr uint16_t kQuickH = 368;
 constexpr int kQsPad = 16;
 constexpr int kVolRowY = 56;
 constexpr int kVolMuteX = 16;
@@ -55,6 +61,14 @@ constexpr int kTileW = 142;
 constexpr int kTileH = 50;
 constexpr int kTileX1 = 16;
 constexpr int kTileX2 = 170;
+constexpr int kMediaCardY = 282;
+constexpr int kMediaCardH = 72;
+
+// Power Menu layout constants
+constexpr uint16_t kPowerMenuW = 296;
+constexpr uint16_t kPowerMenuH = 282;
+constexpr int kPowerRowY = 54;
+constexpr int kPowerRowH = 42;
 
 // Wallpaper Picker layout constants
 constexpr int kWpTabY = 54;
@@ -66,45 +80,209 @@ constexpr int kWpCellW = 160;
 constexpr int kWpCellH = 122;
 constexpr int kWpThumbW = 148;
 constexpr int kWpThumbH = 82;
-constexpr std::array<const char*, 4> kWpGroups = {
-    "32 Free", "Zorin OS", "Custom", "All"
+constexpr std::array<const char*, 5> kWpGroups = {
+    "Live (40+)", "48 Free", "Zorin OS", "Custom", "All"
 };
 
 // Context Menu layout constants
-constexpr uint16_t kCtxW = 228;
+constexpr uint16_t kCtxW = 240;
 constexpr int kCtxRowH = 34;
-constexpr std::array<const char*, 9> kCtxLabels = {
-    "All Applications",
-    "Change Wallpaper (32+)",
-    "Appearance (Bar Style)",
-    "Display Settings",
-    "Open Terminal",
-    "Files (Nautilus)",
-    "System Settings",
-    "Switch Workspace",
-    "Exit Lunar DE",
-};
-constexpr uint16_t kCtxH = static_cast<uint16_t>(kCtxLabels.size() * kCtxRowH + 12);
 
-constexpr std::array<const char*, 8> kCategories = {
-    "All", "Internet", "Office", "Graphics", "Dev", "Media", "System", "Utilities"
+constexpr std::array<const char*, 9> kCategories = {
+    "All", "Pinned", "Internet", "Office", "Graphics", "Dev", "Media", "System", "Utilities"
 };
 
-struct RunShortcut {
-    const char* key;
-    const char* label;
-};
-
-constexpr std::array<RunShortcut, 4> kRunShortcuts = {{
-    {"c", "Open Terminal (cmd)"},
-    {"r", "Restart & Update Lunar DE"},
-    {"l", "Log Out"},
-    {"p", "Power Off"},
-}};
-constexpr uint16_t kRunDialogW = 440;
-constexpr uint16_t kRunDialogH = 236;
+constexpr uint16_t kRunDialogW = 540;
+constexpr uint16_t kRunDialogH = 388;
 constexpr int kRunListY = 98;
-constexpr int kRunRowH = 28;
+constexpr int kRunRowH = 34;
+constexpr uint16_t kRunHelpW = 640;
+constexpr uint16_t kRunHelpH = 492;
+constexpr int kRunHelpListY = 56;
+constexpr int kRunHelpRowH = 30;
+constexpr int kMaxRunRows = 7;
+
+bool is_math_token_str(const std::string& raw) {
+    bool has_op = false;
+    bool has_digit = false;
+    for (unsigned char c : raw) {
+        if (std::isdigit(c)) {
+            has_digit = true;
+        } else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^') {
+            has_op = true;
+        } else if (c != '.' && c != '(' && c != ')' && !std::isspace(c)) {
+            return false;
+        }
+    }
+    return has_digit && has_op;
+}
+
+class MathParser {
+public:
+    explicit MathParser(const std::string& src) : s_(src) {}
+
+    bool parse(double& out) {
+        pos_ = 0;
+        out = parse_expr();
+        skip_ws();
+        return ok_ && pos_ == s_.size() && std::isfinite(out);
+    }
+
+private:
+    const std::string& s_;
+    size_t pos_ = 0;
+    bool ok_ = true;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    }
+
+    double parse_expr() {
+        double v = parse_term();
+        while (ok_) {
+            skip_ws();
+            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) {
+                char op = s_[pos_++];
+                double r = parse_term();
+                v = (op == '+') ? (v + r) : (v - r);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double parse_term() {
+        double v = parse_power();
+        while (ok_) {
+            skip_ws();
+            if (pos_ < s_.size() && (s_[pos_] == '*' || s_[pos_] == '/' || s_[pos_] == '%')) {
+                char op = s_[pos_++];
+                double r = parse_power();
+                if (op == '*') {
+                    v *= r;
+                } else if (op == '/') {
+                    if (std::fabs(r) < 1e-15) { ok_ = false; return 0.0; }
+                    v /= r;
+                } else {
+                    if (std::fabs(r) < 1e-15) { ok_ = false; return 0.0; }
+                    v = std::fmod(v, r);
+                }
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double parse_power() {
+        double base = parse_factor();
+        skip_ws();
+        if (ok_ && pos_ < s_.size() && s_[pos_] == '^') {
+            ++pos_;
+            double exp = parse_power();
+            base = std::pow(base, exp);
+        }
+        return base;
+    }
+
+    double parse_factor() {
+        skip_ws();
+        if (pos_ >= s_.size()) { ok_ = false; return 0.0; }
+        if (s_[pos_] == '+') { ++pos_; return parse_factor(); }
+        if (s_[pos_] == '-') { ++pos_; return -parse_factor(); }
+        if (s_[pos_] == '(') {
+            ++pos_;
+            double v = parse_expr();
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == ')') {
+                ++pos_;
+                return v;
+            }
+            ok_ = false;
+            return 0.0;
+        }
+        const size_t start = pos_;
+        bool seen_digit = false;
+        bool seen_dot = false;
+        while (pos_ < s_.size()) {
+            const unsigned char c = static_cast<unsigned char>(s_[pos_]);
+            if (std::isdigit(c)) {
+                seen_digit = true;
+                ++pos_;
+            } else if (c == '.' && !seen_dot) {
+                seen_dot = true;
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+        if (!seen_digit) { ok_ = false; return 0.0; }
+        return std::strtod(s_.substr(start, pos_ - start).c_str(), nullptr);
+    }
+};
+
+bool try_eval_math_expr(const std::string& raw, std::string& out_formatted) {
+    std::string expr = raw;
+    while (!expr.empty() && std::isspace(static_cast<unsigned char>(expr.front()))) expr.erase(expr.begin());
+    while (!expr.empty() && std::isspace(static_cast<unsigned char>(expr.back()))) expr.pop_back();
+    if (expr.empty()) return false;
+    bool explicit_eq = false;
+    if (expr.front() == '=') {
+        explicit_eq = true;
+        expr.erase(expr.begin());
+    }
+    if (!explicit_eq && !is_math_token_str(expr)) return false;
+    double val = 0.0;
+    MathParser p(expr);
+    if (!p.parse(val)) return false;
+
+    if (std::fabs(val) < 1e14 && std::fabs(val - std::llround(val)) < 1e-9) {
+        out_formatted = std::to_string(std::llround(val));
+    } else {
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%.8g", val);
+        out_formatted = buf;
+    }
+    return true;
+}
+
+std::string url_encode_query(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            char hex[4]{};
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            out.append(hex);
+        }
+    }
+    return out;
+}
+
+std::string shell_single_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+std::string lunar_cache_dir() {
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/lunar-de";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.cache/lunar-de";
+    }
+    return "/tmp/lunar-de-cache";
+}
 
 std::string trim_copy(const std::string& s) {
     size_t start = 0;
@@ -123,37 +301,131 @@ std::string to_lower_copy(std::string s) {
     return s;
 }
 
-std::string run_capture_first_line(const char* cmd) {
-    FILE* pipe = popen(cmd, "r");
-    if (!pipe) return {};
-    char buf[256]{};
-    std::string out;
-    if (std::fgets(buf, sizeof(buf), pipe)) {
-        out = buf;
-    }
-    pclose(pipe);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
-        out.pop_back();
-    }
-    return out;
-}
+
 
 std::string ellipsize(const FontRenderer& font, const std::string& text, int px_size, int max_px) {
-    if (font.measure_text(text, px_size) <= max_px) return text;
-    std::string out = text;
-    while (out.size() > 3 && font.measure_text(out + "...", px_size) > max_px) {
-        out.pop_back();
+    return font.ellipsize_text(text, px_size, max_px);
+}
+
+std::string wp_thumbs_cache_dir() {
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/lunar-de/wp_thumbs";
     }
-    return out + "...";
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.cache/lunar-de/wp_thumbs";
+    }
+    return "/tmp/lunar-de-wp-thumbs";
+}
+
+uint64_t fnv1a_64_str(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string resolve_lunar_tool(const char* tool_name) {
+    std::error_code ec;
+    const std::filesystem::path self_exe(resolve_self_exe_path("/usr/bin/lunar-panel"));
+    const std::filesystem::path exe_dir = self_exe.parent_path();
+    const std::array<std::filesystem::path, 4> candidates = {
+        exe_dir / tool_name,
+        exe_dir / ".." / "scripts" / tool_name,
+        std::filesystem::path("/usr/local/bin") / tool_name,
+        std::filesystem::path("/usr/bin") / tool_name,
+    };
+    for (const auto& cand : candidates) {
+        if (std::filesystem::exists(cand, ec)) {
+            return cand.lexically_normal().string();
+        }
+    }
+    return tool_name;
+}
+
+void spawn_argv_detached(std::initializer_list<const char*> args) {
+    std::vector<const char*> argv(args);
+    if (argv.empty()) return;
+    if (argv.back() != nullptr) argv.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
+        setsid();
+        const int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(argv[0], const_cast<char* const*>(argv.data()));
+        _exit(127);
+    }
+}
+
+void fill_argb32_premul_buffer(const std::vector<uint32_t>& src,
+                               std::vector<uint32_t>& dst,
+                               bool glass_mode,
+                               uint32_t sentinel_rgb,
+                               uint8_t base_alpha) {
+    const size_t n = src.size();
+    dst.resize(n);
+    if (!glass_mode) {
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = 0xFF000000u | (src[i] & 0x00FFFFFFu);
+        }
+        return;
+    }
+    const int sr = static_cast<int>((sentinel_rgb >> 16) & 0xFF);
+    const int sg = static_cast<int>((sentinel_rgb >> 8) & 0xFF);
+    const int sb = static_cast<int>(sentinel_rgb & 0xFF);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t px = src[i];
+        const uint32_t r = (px >> 16) & 0xFFu;
+        const uint32_t g = (px >> 8) & 0xFFu;
+        const uint32_t b = px & 0xFFu;
+        const int diff = std::abs(static_cast<int>(r) - sr) +
+                         std::abs(static_cast<int>(g) - sg) +
+                         std::abs(static_cast<int>(b) - sb);
+        const uint32_t a = static_cast<uint32_t>(
+            std::clamp(static_cast<int>(base_alpha) + diff * 2,
+                       static_cast<int>(base_alpha), 255));
+        const uint32_t pr = (r * a + 127u) / 255u;
+        const uint32_t pg = (g * a + 127u) / 255u;
+        const uint32_t pb = (b * a + 127u) / 255u;
+        dst[i] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+    }
 }
 
 } // namespace
 
 Panel::~Panel() {
+    if (notify_fd_ >= 0) {
+        close(notify_fd_);
+        notify_fd_ = -1;
+    }
     if (conn_) {
+        if (task_drag_kind_ != TaskDragKind::None) {
+            xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
+        }
         close_popup();
+        panel_shm_.release(conn_);
+        popup_shm_.release(conn_);
         if (lunar_panel_win_atom_ != XCB_ATOM_NONE && screen_) {
-            xcb_delete_property(conn_, screen_->root, lunar_panel_win_atom_);
+            auto prop_ck = xcb_get_property(conn_, 0, screen_->root, lunar_panel_win_atom_,
+                                            XCB_ATOM_WINDOW, 0, 1);
+            UniqueMalloc<xcb_get_property_reply_t> prop_rep(
+                xcb_get_property_reply(conn_, prop_ck, nullptr));
+            const bool still_owner =
+                prop_rep && xcb_get_property_value_length(prop_rep.get()) >= static_cast<int>(sizeof(xcb_window_t)) &&
+                (*reinterpret_cast<const xcb_window_t*>(xcb_get_property_value(prop_rep.get())) == win_);
+            if (still_owner) {
+                xcb_delete_property(conn_, screen_->root, lunar_panel_win_atom_);
+                if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
+                    xcb_delete_property(conn_, screen_->root, lunar_popup_open_atom_);
+                }
+            }
         }
         if (popup_backbuf_ != XCB_PIXMAP_NONE) xcb_free_pixmap(conn_, popup_backbuf_);
         if (popup_gc_ != XCB_NONE) xcb_free_gc(conn_, popup_gc_);
@@ -161,6 +433,7 @@ Panel::~Panel() {
         if (backbuf_ != XCB_PIXMAP_NONE) xcb_free_pixmap(conn_, backbuf_);
         if (gc_ != XCB_NONE) xcb_free_gc(conn_, gc_);
         if (win_ != XCB_WINDOW_NONE) xcb_destroy_window(conn_, win_);
+        if (argb_colormap_ != XCB_NONE) xcb_free_colormap(conn_, argb_colormap_);
         if (keysyms_) xcb_key_symbols_free(keysyms_);
         if (ewmh_initialized_) xcb_ewmh_connection_wipe(&ewmh_);
         xcb_flush(conn_);
@@ -204,19 +477,40 @@ bool Panel::init(const char* display_name) {
     lunar_panel_win_atom_ = intern_atom(conn_, ipc::kPanelWindowAtom);
     lunar_panel_action_atom_ = intern_atom(conn_, ipc::kPanelActionAtom);
     lunar_wm_action_atom_ = intern_atom(conn_, ipc::kWmActionAtom);
+    lunar_popup_open_atom_ = intern_atom(conn_, "_LUNAR_POPUP_OPEN");
+    net_wm_opacity_atom_ = intern_atom(conn_, "_NET_WM_WINDOW_OPACITY");
+    compositor_active_ = is_compositor_active(conn_, screen_idx_);
+    argb_visual_ = find_argb32_visual(conn_, screen_);
+    if (argb_visual_ != XCB_NONE) {
+        argb_colormap_ = xcb_generate_id(conn_);
+        xcb_create_colormap(conn_, XCB_COLORMAP_ALLOC_NONE, argb_colormap_, screen_->root, argb_visual_);
+        panel_depth_ = 32;
+        popup_depth_ = 32;
+    } else {
+        panel_depth_ = screen_->root_depth;
+        popup_depth_ = screen_->root_depth;
+    }
+    if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
+        const uint32_t zero = 0;
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
+                            lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &zero);
+    }
+    last_live_stat_check_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
     has_bold_font_ = font_bold_.init(true);
     has_regular_font_ = font_regular_.init(false);
 
     app_registry_.load();
     taskbar_pins_ = load_taskbar_pins(app_registry_);
+    load_run_history();
     update_filtered_apps();
     wallpapers_ = collect_wallpapers();
     wallpaper_cycle_ = is_wallpaper_cycle_enabled();
     if (wallpaper_cycle_) {
         last_cycle_time_ = std::time(nullptr);
         for (size_t i = 0; i < wallpapers_.size(); ++i) {
-            if (wallpapers_[i].path != kWallpaperCycleToken) {
+            if (!wallpapers_[i].is_live && !wallpapers_[i].path.empty() &&
+                wallpapers_[i].path != kWallpaperCycleToken) {
                 cycle_index_ = i;
                 write_cycle_active_wallpaper(wallpapers_[i].path);
                 break;
@@ -230,6 +524,7 @@ bool Panel::init(const char* display_name) {
 
     rebuild_background_strip();
     create_window_and_gc();
+    apply_panel_window_geometry();
     create_popup_window();
     publish_dock_properties();
 
@@ -242,10 +537,24 @@ bool Panel::init(const char* display_name) {
         XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
     xcb_change_window_attributes(conn_, screen_->root, XCB_CW_EVENT_MASK, &root_mask);
 
+    const xcb_query_extension_reply_t* rr_ext = xcb_get_extension_data(conn_, &xcb_randr_id);
+    if (rr_ext && rr_ext->present) {
+        randr_event_base_ = rr_ext->first_event;
+        xcb_randr_select_input(conn_, screen_->root,
+                               XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE |
+                                   XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+    }
+
     xcb_map_window(conn_, win_);
+    panel_mapped_ = true;
     refresh_current_desktop();
     refresh_active_window();
     refresh_client_list();
+    refresh_live_status(true);
+    refresh_recording_status();
+    refresh_background_apps();
+    connect_notify_daemon();
+    last_clock_sec_ = std::time(nullptr);
     last_clock_ = format_clock();
     redraw();
     xcb_flush(conn_);
@@ -255,81 +564,254 @@ bool Panel::init(const char* display_name) {
     return true;
 }
 
-void Panel::rebuild_background_strip() {
-    bg_strip_.width = width_;
-    bg_strip_.height = height_;
-    bg_strip_.pixels.assign(static_cast<size_t>(width_) * height_, theme::kPanelBg);
+void Panel::compute_bar_geometry(const Rect& mon, BarLayout layout,
+                                 int16_t& out_x, int16_t& out_y,
+                                 uint16_t& out_w, uint16_t& out_h) const noexcept {
+    if (layout == BarLayout::FloatingDock) {
+        const int margin_x = std::clamp<int>(mon.width / 14, 28, 120);
+        out_h = 52;
+        out_w = static_cast<uint16_t>(std::max<int>(360, static_cast<int>(mon.width) - 2 * margin_x));
+        out_x = static_cast<int16_t>(mon.x + (static_cast<int>(mon.width) - out_w) / 2);
+        out_y = static_cast<int16_t>(mon.y + mon.height - out_h - 10);
+        return;
+    }
+
+    out_x = mon.x;
+    out_w = mon.width;
+    if (layout == BarLayout::Taskbar) {
+        out_h = 46;
+        out_y = static_cast<int16_t>(mon.y + mon.height - out_h);
+    } else if (layout == BarLayout::TaskbarTop) {
+        out_h = 46;
+        out_y = mon.y;
+    } else if (layout == BarLayout::ClassicBottom) {
+        out_h = 42;
+        out_y = static_cast<int16_t>(mon.y + mon.height - out_h);
+    } else if (layout == BarLayout::CompactBottom) {
+        out_h = 30;
+        out_y = static_cast<int16_t>(mon.y + mon.height - out_h);
+    } else {
+        out_h = theme::kPanelHeight;
+        out_y = mon.y;
+    }
+}
+
+const char* Panel::layout_display_name(BarLayout layout) const noexcept {
+    switch (layout) {
+    case BarLayout::Taskbar: return "Taskbar (Bottom)";
+    case BarLayout::TaskbarTop: return "Taskbar (Top)";
+    case BarLayout::FloatingDock: return "Floating Dock";
+    case BarLayout::ClassicBottom: return "Classic Bottom";
+    case BarLayout::CompactBottom: return "Compact Bottom";
+    default: return "Top Bar";
+    }
+}
+
+void Panel::apply_panel_window_geometry() {
+    if (win_ == XCB_WINDOW_NONE) return;
+    const bool want_shape = is_floating_dock();
+    const bool need_unmap_remap =
+        panel_mapped_ && (width_ != applied_win_w_ || height_ != applied_win_h_ ||
+                          want_shape != panel_has_xshape_);
+    if (need_unmap_remap) {
+        // Unmap before resizing or mutating XShape so picom v10 never hits win_bind_mask assertion.
+        xcb_unmap_window(conn_, win_);
+    }
+    const uint32_t vals[] = {
+        static_cast<uint32_t>(static_cast<int32_t>(panel_x_)),
+        static_cast<uint32_t>(static_cast<int32_t>(panel_y_)),
+        static_cast<uint32_t>(width_),
+        static_cast<uint32_t>(height_)
+    };
+    xcb_configure_window(conn_, win_,
+                         XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+                             XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+                         vals);
+    if (want_shape) {
+        apply_rounded_shape(conn_, win_, width_, height_, 16, 0);
+        panel_has_xshape_ = true;
+    } else if (panel_has_xshape_) {
+        apply_rounded_shape(conn_, win_, width_, height_, 0, 0);
+        panel_has_xshape_ = false;
+    }
+    applied_win_w_ = width_;
+    applied_win_h_ = height_;
+    if (need_unmap_remap) {
+        xcb_map_window(conn_, win_);
+    }
+}
+
+void Panel::rebuild_background_strip(bool animate) {
+    std::vector<uint32_t> next_pixels(static_cast<size_t>(width_) * height_, theme::kPanelBg);
+
+    settings_ = load_lunar_settings();
+    compositor_active_ = is_compositor_active(conn_, screen_idx_);
+    active_live_wp_ = read_active_live_wallpaper();
 
     const std::string wp_path = resolve_wallpaper_path();
-    current_wp_path_ = wp_path;
-    if (!wp_path.empty()) {
-        ImageBuffer full_wp = load_image_cover_scaled(wp_path, width_, screen_height_);
-        if (full_wp.pixels.size() >= static_cast<size_t>(width_) * screen_height_) {
-            const int src_y = is_bottom_bar()
-                                  ? std::max(0, static_cast<int>(screen_height_) - height_)
-                                  : 0;
-            std::copy_n(full_wp.pixels.begin() + static_cast<size_t>(src_y) * width_,
-                        static_cast<size_t>(width_) * height_,
-                        bg_strip_.pixels.begin());
-            fill_rect_alpha(bg_strip_, 0, 0, width_, height_, 0x0e1117, 0.72f);
+    current_wp_path_ = wallpaper_cycle_ ? kWallpaperCycleToken : wp_path;
+    const uint16_t mon_w = std::max<uint16_t>(width_, primary_mon_rect_.width);
+    const uint16_t mon_h = std::max<uint16_t>(height_, primary_mon_rect_.height);
+
+    if (active_live_wp_.active && settings_.panel_live_wallpaper_style) {
+        if (panel_depth_ == 32 && compositor_active_) {
+            panel_live_glass_active_ = true;
+            std::fill(next_pixels.begin(), next_pixels.end(), 0x0b101bu);
+        } else {
+            panel_live_glass_active_ = false;
+            const std::string& src_img = !active_live_wp_.thumbnail.empty()
+                ? active_live_wp_.thumbnail
+                : wp_path;
+            if (!src_img.empty()) {
+                ImageBuffer strip_buf = load_image_cover_scaled(src_img, width_, height_);
+                if (strip_buf.pixels.size() == static_cast<size_t>(width_) * height_) {
+                    const float tint_alpha = std::clamp(static_cast<float>(settings_.panel_opacity) / 100.0f, 0.50f, 0.96f);
+                    fill_rect_alpha(strip_buf, 0, 0, width_, height_, 0x0e1117, tint_alpha);
+                    next_pixels = std::move(strip_buf.pixels);
+                }
+            }
+        }
+    } else {
+        panel_live_glass_active_ = false;
+        if (!wp_path.empty()) {
+            const int src_x0 = std::clamp<int>(panel_x_ - primary_mon_rect_.x, 0, std::max<int>(0, mon_w - width_));
+            const int src_y0 = std::clamp<int>(panel_y_ - primary_mon_rect_.y, 0, std::max<int>(0, mon_h - height_));
+            ImageBuffer strip_buf = load_image_cover_strip(wp_path, mon_w, mon_h, src_x0, src_y0, width_, height_);
+            if (strip_buf.pixels.size() == static_cast<size_t>(width_) * height_) {
+                const float tint_alpha = std::clamp(static_cast<float>(settings_.panel_opacity) / 100.0f, 0.50f, 0.96f);
+                fill_rect_alpha(strip_buf, 0, 0, width_, height_, 0x0e1117, tint_alpha);
+                next_pixels = std::move(strip_buf.pixels);
+            }
         }
     }
-    fill_rect_alpha(bg_strip_, 0, height_ - 1, width_, 1, 0x000000, 0.25f);
+    if (!panel_live_glass_active_ && !is_floating_dock()) {
+        ImageBuffer line_buf;
+        line_buf.width = width_;
+        line_buf.height = height_;
+        line_buf.pixels = std::move(next_pixels);
+        fill_rect_alpha(line_buf, 0, height_ - 1, width_, 1, 0x000000, 0.25f);
+        next_pixels = std::move(line_buf.pixels);
+    }
+
+    if (animate && !panel_live_glass_active_ && bg_strip_.width == width_ && bg_strip_.height == height_ &&
+        bg_strip_.pixels.size() == next_pixels.size() && bg_strip_.pixels != next_pixels) {
+        bg_fade_active_ = true;
+        bg_fade_start_ = std::chrono::steady_clock::now();
+        bg_fade_last_step_ = bg_fade_start_ - std::chrono::milliseconds(30);
+        bg_fade_from_ = bg_strip_.pixels;
+        bg_fade_to_ = std::move(next_pixels);
+        return;
+    }
+
+    bg_fade_active_ = false;
+    bg_fade_from_.clear();
+    bg_fade_to_.clear();
+    bg_strip_.width = width_;
+    bg_strip_.height = height_;
+    bg_strip_.pixels = std::move(next_pixels);
+}
+
+void Panel::send_wm_action(uint32_t action, uint32_t arg1) {
+    if (lunar_wm_action_atom_ == XCB_ATOM_NONE) return;
+    xcb_client_message_event_t msg{};
+    msg.response_type = XCB_CLIENT_MESSAGE;
+    msg.format = 32;
+    msg.window = screen_->root;
+    msg.type = lunar_wm_action_atom_;
+    msg.data.data32[0] = action;
+    msg.data.data32[1] = arg1;
+    xcb_send_event(conn_, 0, screen_->root,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   reinterpret_cast<const char*>(&msg));
+    xcb_flush(conn_);
+}
+
+void Panel::send_wm_reload_wallpaper() {
+    send_wm_action(ipc::kWmReloadWallpaper);
 }
 
 void Panel::create_window_and_gc() {
     win_ = xcb_generate_id(conn_);
-    const uint32_t win_mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-    const uint32_t win_vals[] = {
-        theme::kPanelBg,
+    const uint32_t event_mask =
         XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
-            XCB_EVENT_MASK_BUTTON_PRESS
-    };
-
-    xcb_create_window(conn_, XCB_COPY_FROM_PARENT, win_, screen_->root,
-                      panel_x_, panel_y_, width_, height_, 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT,
-                      screen_->root_visual, win_mask, win_vals);
+        XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
+        XCB_EVENT_MASK_POINTER_MOTION;
+    if (argb_visual_ != XCB_NONE && argb_colormap_ != XCB_NONE) {
+        panel_depth_ = 32;
+        const uint32_t win_mask =
+            XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_EVENT_MASK | XCB_CW_COLORMAP;
+        const uint32_t win_vals[] = {0u, 0u, event_mask, argb_colormap_};
+        xcb_create_window(conn_, 32, win_, screen_->root,
+                          panel_x_, panel_y_, width_, height_, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                          argb_visual_, win_mask, win_vals);
+    } else {
+        panel_depth_ = screen_->root_depth;
+        const uint32_t win_mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+        const uint32_t win_vals[] = {theme::kPanelBg, event_mask};
+        xcb_create_window(conn_, XCB_COPY_FROM_PARENT, win_, screen_->root,
+                          panel_x_, panel_y_, width_, height_, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                          screen_->root_visual, win_mask, win_vals);
+    }
 
     gc_ = xcb_generate_id(conn_);
     const uint32_t gc_mask = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND | XCB_GC_GRAPHICS_EXPOSURES;
-    const uint32_t gc_vals[] = {theme::kTextPrimary, theme::kPanelBg, 0};
+    const uint32_t gc_vals[] = {theme::kTextPrimary, 0u, 0u};
     xcb_create_gc(conn_, gc_, win_, gc_mask, gc_vals);
 
     recreate_backbuffer();
+    apply_panel_window_geometry();
 }
 
 void Panel::create_popup_window() {
     popup_win_ = xcb_generate_id(conn_);
-    const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
-    const uint32_t vals[] = {
-        0x161a22,
-        1, // override_redirect so WM doesn't tile or border popups
+    const uint32_t event_mask =
         XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS |
-            XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
-            XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE
-    };
-    xcb_create_window(conn_, XCB_COPY_FROM_PARENT, popup_win_, screen_->root,
-                      0, height_ + 4, 200, 200, 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT,
-                      screen_->root_visual, mask, vals);
+        XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
+        XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE;
+    if (argb_visual_ != XCB_NONE && argb_colormap_ != XCB_NONE) {
+        popup_depth_ = 32;
+        const uint32_t mask =
+            XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT |
+            XCB_CW_EVENT_MASK | XCB_CW_COLORMAP;
+        const uint32_t vals[] = {0u, 0u, 1u, event_mask, argb_colormap_};
+        xcb_create_window(conn_, 32, popup_win_, screen_->root,
+                          0, height_ + 4, 200, 200, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                          argb_visual_, mask, vals);
+    } else {
+        popup_depth_ = screen_->root_depth;
+        const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+        const uint32_t vals[] = {0x161a22, 1u, event_mask};
+        xcb_create_window(conn_, XCB_COPY_FROM_PARENT, popup_win_, screen_->root,
+                          0, height_ + 4, 200, 200, 0,
+                          XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                          screen_->root_visual, mask, vals);
+    }
     if (ewmh_initialized_) {
         xcb_ewmh_set_wm_name(&ewmh_, popup_win_, 11, "lunar-popup");
     }
 
     popup_gc_ = xcb_generate_id(conn_);
     const uint32_t gc_mask = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND | XCB_GC_GRAPHICS_EXPOSURES;
-    const uint32_t gc_vals[] = {theme::kTextPrimary, 0x161a22, 0};
+    const uint32_t gc_vals[] = {theme::kTextPrimary, 0u, 0u};
     xcb_create_gc(conn_, popup_gc_, popup_win_, gc_mask, gc_vals);
 }
 
 void Panel::recreate_backbuffer() {
     if (backbuf_ != XCB_PIXMAP_NONE) xcb_free_pixmap(conn_, backbuf_);
     backbuf_ = xcb_generate_id(conn_);
-    xcb_create_pixmap(conn_, screen_->root_depth, backbuf_, win_, width_, height_);
+    xcb_create_pixmap(conn_, panel_depth_, backbuf_, win_, width_, height_);
     canvas_.width = width_;
     canvas_.height = height_;
     canvas_.pixels.resize(static_cast<size_t>(width_) * height_);
+}
+
+void Panel::set_popup_wm_name(const char* name) {
+    if (!ewmh_initialized_ || popup_win_ == XCB_WINDOW_NONE || !name) return;
+    xcb_ewmh_set_wm_name(&ewmh_, popup_win_,
+                         static_cast<uint32_t>(std::char_traits<char>::length(name)), name);
 }
 
 void Panel::publish_dock_properties() {
@@ -341,17 +823,27 @@ void Panel::publish_dock_properties() {
 
     xcb_ewmh_wm_strut_partial_t strut{};
     if (is_bottom_bar()) {
+        int root_h = static_cast<int>(screen_->height_in_pixels);
+        auto gcookie = xcb_get_geometry(conn_, screen_->root);
+        UniqueMalloc<xcb_get_geometry_reply_t> greply(
+            xcb_get_geometry_reply(conn_, gcookie, nullptr));
+        if (greply && greply->height > 0) {
+            root_h = static_cast<int>(greply->height);
+        }
         const int mon_bottom = primary_mon_rect_.y + primary_mon_rect_.height;
-        const int extra_bottom = std::max(0, static_cast<int>(screen_->height_in_pixels) - mon_bottom);
-        strut.bottom = static_cast<uint32_t>(extra_bottom + height_);
-        strut.bottom_start_x = static_cast<uint32_t>(std::max<int>(0, panel_x_));
-        strut.bottom_end_x = static_cast<uint32_t>(std::max<int>(0, panel_x_ + static_cast<int>(width_) - 1));
+        const int extra_bottom = std::max(0, root_h - mon_bottom);
+        const int gap_bot = is_floating_dock() ? 10 : 0;
+        strut.bottom = static_cast<uint32_t>(extra_bottom + height_ + gap_bot);
+        strut.bottom_start_x = static_cast<uint32_t>(std::max<int>(0, primary_mon_rect_.x));
+        strut.bottom_end_x = static_cast<uint32_t>(
+            std::max<int>(0, primary_mon_rect_.x + static_cast<int>(primary_mon_rect_.width) - 1));
         xcb_ewmh_set_wm_strut_partial(&ewmh_, win_, strut);
         xcb_ewmh_set_wm_strut(&ewmh_, win_, 0, 0, 0, strut.bottom);
     } else {
         strut.top = static_cast<uint32_t>(std::max<int>(0, panel_y_) + height_);
-        strut.top_start_x = static_cast<uint32_t>(std::max<int>(0, panel_x_));
-        strut.top_end_x = static_cast<uint32_t>(std::max<int>(0, panel_x_ + static_cast<int>(width_) - 1));
+        strut.top_start_x = static_cast<uint32_t>(std::max<int>(0, primary_mon_rect_.x));
+        strut.top_end_x = static_cast<uint32_t>(
+            std::max<int>(0, primary_mon_rect_.x + static_cast<int>(primary_mon_rect_.width) - 1));
         xcb_ewmh_set_wm_strut_partial(&ewmh_, win_, strut);
         xcb_ewmh_set_wm_strut(&ewmh_, win_, 0, 0, strut.top, 0);
     }
@@ -360,13 +852,16 @@ void Panel::publish_dock_properties() {
 int Panel::run() {
     running_ = true;
     const int xfd = xcb_get_file_descriptor(conn_);
+    auto prev_tick = std::chrono::steady_clock::now();
+    UniqueMalloc<xcb_generic_event_t> next_ev;
 
     while (running_) {
-        bool need_panel_redraw = false;
-        bool need_popup_redraw = false;
+        panel_dirty_ = false;
+        popup_dirty_ = false;
 
         UniqueMalloc<xcb_generic_event_t> pending_motion;
-        while (xcb_generic_event_t* raw_ev = xcb_poll_for_event(conn_)) {
+        while (xcb_generic_event_t* raw_ev =
+                   next_ev ? next_ev.release() : xcb_poll_for_event(conn_)) {
             const uint8_t etype = raw_ev->response_type & ~0x80;
             if (etype == XCB_MOTION_NOTIFY) {
                 pending_motion.reset(raw_ev);
@@ -375,49 +870,140 @@ int Panel::run() {
             if (pending_motion) {
                 handle_event(pending_motion.get());
                 pending_motion.reset();
-                need_popup_redraw = true;
             }
             UniqueMalloc<xcb_generic_event_t> ev(raw_ev);
             handle_event(ev.get());
-            if (etype == XCB_KEY_PRESS || etype == XCB_KEY_RELEASE) {
-                need_popup_redraw = true;
-            } else {
-                need_panel_redraw = true;
-                need_popup_redraw = true;
-            }
         }
         if (pending_motion) {
             handle_event(pending_motion.get());
-            need_popup_redraw = true;
         }
 
-        const std::string now_clock = format_clock();
-        if (now_clock != last_clock_) {
-            last_clock_ = now_clock;
-            need_panel_redraw = true;
+        const auto tick_now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(
+            std::chrono::duration<float>(tick_now - prev_tick).count(),
+            0.001f, 0.05f);
+        prev_tick = tick_now;
+
+        const std::time_t now_s = std::time(nullptr);
+        if (now_s != last_clock_sec_) {
+            last_clock_sec_ = now_s;
+            const std::string now_clock = format_clock();
+            if (now_clock != last_clock_) {
+                last_clock_ = now_clock;
+                panel_dirty_ = true;
+                if (popup_kind_ == PopupKind::GnomeAppGrid) {
+                    popup_dirty_ = true;
+                }
+            }
+            if (refresh_recording_status()) {
+                panel_dirty_ = true;
+            }
+            if (refresh_tray_items()) {
+                panel_dirty_ = true;
+            }
+            if (notify_fd_ < 0 && now_s - last_notify_retry_sec_ >= 1) {
+                last_notify_retry_sec_ = now_s;
+                connect_notify_daemon();
+            }
+            const std::time_t bg_interval = (popup_kind_ == PopupKind::BackgroundApps) ? 2 : 4;
+            if (now_s - last_bg_scan_sec_ >= bg_interval) {
+                const int prev_bg_only = bg_only_count_;
+                const size_t prev_bg_total = bg_apps_.size();
+                refresh_background_apps();
+                if (bg_only_count_ != prev_bg_only) {
+                    panel_dirty_ = true;
+                }
+                if (popup_kind_ == PopupKind::BackgroundApps &&
+                    (bg_only_count_ != prev_bg_only || bg_apps_.size() != prev_bg_total)) {
+                    popup_dirty_ = true;
+                }
+            }
         }
-        if (refresh_live_status()) {
-            need_panel_redraw = true;
-            if (popup_kind_ == PopupKind::GeminiLive) need_popup_redraw = true;
+        if (bg_pending_refresh_ && tick_now >= bg_pending_refresh_at_) {
+            bg_pending_refresh_ = false;
+            refresh_background_apps();
+            panel_dirty_ = true;
+            if (popup_kind_ == PopupKind::BackgroundApps) {
+                popup_dirty_ = true;
+            }
+        }
+        if (refresh_live_status(false)) {
+            panel_dirty_ = true;
+            if (popup_kind_ == PopupKind::GeminiLive) {
+                popup_dirty_ = true;
+            }
+        }
+        if (quick_async_ && quick_async_->ready.exchange(false, std::memory_order_acq_rel)) {
+            QuickStatus next_qs;
+            uint64_t rgen = 0;
+            {
+                std::lock_guard<std::mutex> lk(quick_async_->mtx);
+                next_qs = quick_async_->result;
+                rgen = quick_async_->result_gen;
+            }
+            if (!dragging_volume_ && rgen == quick_async_->gen.load(std::memory_order_acquire)) {
+                quick_status_ = std::move(next_qs);
+                if (popup_kind_ == PopupKind::QuickSettings) {
+                    popup_dirty_ = true;
+                }
+            }
         }
         if (wallpaper_cycle_) {
-            const std::time_t now_t = std::time(nullptr);
-            if (now_t - last_cycle_time_ >= 15) {
-                last_cycle_time_ = now_t;
+            const int interval = std::max(5, settings_.wallpaper_cycle_seconds);
+            if (now_s - last_cycle_time_ >= interval) {
+                last_cycle_time_ = now_s;
                 advance_cycle_wallpaper();
-                need_panel_redraw = true;
+                panel_dirty_ = true;
             }
         }
 
         if (popup_kind_ != PopupKind::None && !popup_kb_grabbed_) {
             popup_kb_grabbed_ = acquire_popup_keyboard_grab();
         }
-
-        if (need_panel_redraw || need_popup_redraw) {
-            if (need_panel_redraw) redraw();
-            if (need_popup_redraw && popup_kind_ != PopupKind::None) {
-                redraw_popup();
+        if (step_popup_animations(dt)) {
+            popup_dirty_ = true;
+        }
+        if (bg_fade_active_) {
+            const float elapsed = std::chrono::duration<float>(tick_now - bg_fade_start_).count();
+            const float t = std::clamp(elapsed / 0.55f, 0.0f, 1.0f);
+            if (t >= 1.0f) {
+                bg_fade_active_ = false;
+                bg_strip_.pixels = std::move(bg_fade_to_);
+                bg_fade_from_.clear();
+                panel_dirty_ = true;
+            } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                           tick_now - bg_fade_last_step_).count() >= 16) {
+                bg_fade_last_step_ = tick_now;
+                const float e = t * t * (3.0f - 2.0f * t);
+                const uint32_t a_w = static_cast<uint32_t>(std::lround(e * 256.0f));
+                const uint32_t inv_w = 256u - a_w;
+                const size_t n = std::min(bg_fade_from_.size(), bg_fade_to_.size());
+                if (bg_strip_.pixels.size() != n) bg_strip_.pixels.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t p0 = bg_fade_from_[i];
+                    const uint32_t p1 = bg_fade_to_[i];
+                    const uint32_t rb =
+                        (((p0 & 0x00FF00FFu) * inv_w + (p1 & 0x00FF00FFu) * a_w) >> 8) & 0x00FF00FFu;
+                    const uint32_t g =
+                        (((p0 & 0x0000FF00u) * inv_w + (p1 & 0x0000FF00u) * a_w) >> 8) & 0x0000FF00u;
+                    bg_strip_.pixels[i] = rb | g;
+                }
+                panel_dirty_ = true;
             }
+        }
+
+        bool need_flush = false;
+        if (panel_dirty_) {
+            redraw();
+            panel_dirty_ = false;
+            need_flush = true;
+        }
+        if (popup_dirty_ && popup_kind_ != PopupKind::None) {
+            redraw_popup();
+            popup_dirty_ = false;
+            need_flush = true;
+        }
+        if (need_flush) {
             xcb_flush(conn_);
         }
 
@@ -427,13 +1013,41 @@ int Panel::run() {
         }
         if (!running_) break;
 
-        struct pollfd pfd{};
-        pfd.fd = xfd;
-        pfd.events = POLLIN;
-        const int poll_ms = (popup_kind_ != PopupKind::None && !popup_kb_grabbed_) ? 15 : 250;
-        int ret = poll(&pfd, 1, poll_ms);
+        next_ev.reset(xcb_poll_for_queued_event(conn_));
+        if (next_ev) {
+            continue;
+        }
+
+        struct pollfd pfds[2]{};
+        nfds_t nfds = 1;
+        pfds[0].fd = xfd;
+        pfds[0].events = POLLIN;
+        if (notify_fd_ >= 0) {
+            pfds[1].fd = notify_fd_;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+        int poll_ms = 500;
+        if (has_active_popup_animation() || bg_fade_active_) {
+            poll_ms = 14;
+        } else if (quick_async_ && quick_async_->pending.load(std::memory_order_acquire)) {
+            poll_ms = 35;
+        } else if (popup_kind_ != PopupKind::None && !popup_kb_grabbed_) {
+            poll_ms = 25;
+        } else if (popup_kind_ != PopupKind::None || recording_active_) {
+            poll_ms = 250;
+        }
+        int ret = poll(pfds, nfds, poll_ms);
         if (ret < 0 && errno != EINTR) {
             break;
+        }
+        if (ret > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (poll_notify_ipc()) {
+                panel_dirty_ = true;
+                if (popup_kind_ == PopupKind::NotificationCenter) {
+                    popup_dirty_ = true;
+                }
+            }
         }
     }
     return 0;
@@ -451,10 +1065,11 @@ void Panel::handle_event(xcb_generic_event_t* event) {
     }
     case XCB_EXPOSE: {
         const auto* ex = reinterpret_cast<const xcb_expose_event_t*>(event);
+        if (ex->count > 0) break;
         if (ex->window == popup_win_ && popup_kind_ != PopupKind::None) {
-            redraw_popup();
-        } else {
-            redraw();
+            popup_dirty_ = true;
+        } else if (ex->window == win_) {
+            panel_dirty_ = true;
         }
         break;
     }
@@ -483,6 +1098,11 @@ void Panel::handle_event(xcb_generic_event_t* event) {
         on_client_message(reinterpret_cast<const xcb_client_message_event_t*>(event));
         break;
     default:
+        if (randr_event_base_ != 0 &&
+            (type == randr_event_base_ + XCB_RANDR_SCREEN_CHANGE_NOTIFY ||
+             type == randr_event_base_ + XCB_RANDR_NOTIFY)) {
+            recheck_primary_monitor();
+        }
         break;
     }
 }
@@ -491,49 +1111,127 @@ void Panel::on_property_notify(const xcb_property_notify_event_t* ev) {
     if (!ewmh_initialized_) return;
     if (ev->window == screen_->root) {
         if (ev->atom == ewmh_._NET_ACTIVE_WINDOW) {
+            const xcb_window_t prev_active = active_window_;
+            const std::string prev_title = active_title_;
             refresh_active_window();
-            refresh_client_list();
+            bool known = (active_window_ == XCB_WINDOW_NONE);
+            if (!known) {
+                for (const auto& item : task_items_) {
+                    if (item.window == active_window_) {
+                        known = true;
+                        break;
+                    }
+                }
+            }
+            if (!known) {
+                refresh_client_list();
+                panel_dirty_ = true;
+            } else if (active_window_ != prev_active || active_title_ != prev_title) {
+                panel_dirty_ = true;
+            }
         } else if (ev->atom == ewmh_._NET_CLIENT_LIST) {
             refresh_client_list();
-        } else if (ev->atom == ewmh_._NET_CURRENT_DESKTOP) {
+            panel_dirty_ = true;
+            if (popup_kind_ == PopupKind::GnomeAppGrid) {
+                popup_dirty_ = true;
+            }
+        } else if (ev->atom == ewmh_._NET_CURRENT_DESKTOP ||
+                   ev->atom == ewmh_._NET_NUMBER_OF_DESKTOPS) {
             refresh_current_desktop();
+            panel_dirty_ = true;
+            if (popup_kind_ == PopupKind::GnomeAppGrid) {
+                popup_dirty_ = true;
+            }
         }
-    } else if (ev->window == active_window_ &&
-               (ev->atom == ewmh_._NET_WM_NAME || ev->atom == XCB_ATOM_WM_NAME)) {
-        active_title_ = read_window_title(active_window_);
+    } else if (ev->atom == ewmh_._NET_WM_NAME || ev->atom == XCB_ATOM_WM_NAME) {
+        const std::string new_title = read_window_title(ev->window);
+        bool changed = false;
+        if (ev->window == active_window_ && new_title != active_title_) {
+            active_title_ = new_title;
+            changed = true;
+        }
+        bool found = false;
+        for (auto& item : task_items_) {
+            if (item.window == ev->window) {
+                found = true;
+                if (item.title != new_title) {
+                    item.title = new_title;
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if (!found && ev->window == active_window_) {
+            refresh_client_list();
+            changed = true;
+        }
+        if (changed) {
+            panel_dirty_ = true;
+        }
+    } else if (ev->atom == ewmh_._NET_WM_DESKTOP || ev->atom == XCB_ATOM_WM_HINTS ||
+               ev->atom == ewmh_._NET_WM_STATE) {
         refresh_client_list();
+        panel_dirty_ = true;
+    }
+}
+
+void Panel::recheck_primary_monitor() {
+    if (!conn_ || !screen_) return;
+    const MonitorInfo pmon = primary_monitor(query_monitors(conn_, screen_));
+    int16_t next_x = 0, next_y = 0;
+    uint16_t next_w = 0, next_h = 0;
+    compute_bar_geometry(pmon.rect, bar_layout_, next_x, next_y, next_w, next_h);
+    if (next_x != panel_x_ || next_y != panel_y_ || next_w != width_ ||
+        next_h != height_ || pmon.rect.height != screen_height_ ||
+        pmon.rect.width != primary_mon_rect_.width ||
+        pmon.rect.x != primary_mon_rect_.x || pmon.rect.y != primary_mon_rect_.y) {
+        primary_mon_rect_ = pmon.rect;
+        panel_x_ = next_x;
+        panel_y_ = next_y;
+        width_ = next_w;
+        height_ = next_h;
+        screen_height_ = pmon.rect.height;
+        apply_panel_window_geometry();
+        recreate_backbuffer();
+        rebuild_background_strip();
+        publish_dock_properties();
+        gnome_bg_key_.clear();
+        close_popup();
+        panel_dirty_ = true;
     }
 }
 
 void Panel::on_configure_notify(const xcb_configure_notify_event_t* ev) {
     if (ev->window == screen_->root && ev->width > 0 && ev->height > 0) {
-        const MonitorInfo pmon = primary_monitor(query_monitors(conn_, screen_));
-        const int16_t next_y = is_bottom_bar()
-                                   ? static_cast<int16_t>(pmon.rect.y + pmon.rect.height - height_)
-                                   : pmon.rect.y;
-        if (pmon.rect.x != panel_x_ || next_y != panel_y_ ||
-            pmon.rect.width != width_ || pmon.rect.height != screen_height_) {
-            primary_mon_rect_ = pmon.rect;
-            panel_x_ = pmon.rect.x;
-            panel_y_ = next_y;
-            width_ = pmon.rect.width;
-            screen_height_ = pmon.rect.height;
-            const uint32_t vals[] = {
-                static_cast<uint32_t>(static_cast<int32_t>(panel_x_)),
-                static_cast<uint32_t>(static_cast<int32_t>(panel_y_)),
-                width_,
-                height_
-            };
-            xcb_configure_window(conn_, win_,
-                                 XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-                                     XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
-                                 vals);
-            recreate_backbuffer();
-            rebuild_background_strip();
-            publish_dock_properties();
-            close_popup();
-            redraw();
+        recheck_primary_monitor();
+    }
+}
+
+void Panel::activate_pinned_item(const PinnedItem& pin, bool shift_held) {
+    if (!pin.running_windows.empty() && !shift_held) {
+        close_popup();
+        if (pin.running_windows.size() == 1) {
+            const xcb_window_t w = pin.running_windows[0];
+            if (w == active_window_ && !pin.all_minimized) {
+                send_toggle_minimize(w);
+            } else {
+                send_activate_window(w);
+            }
+        } else {
+            size_t next_idx = 0;
+            for (size_t i = 0; i < pin.running_windows.size(); ++i) {
+                if (pin.running_windows[i] == active_window_) {
+                    next_idx = (i + 1) % pin.running_windows.size();
+                    break;
+                }
+            }
+            send_activate_window(pin.running_windows[next_idx]);
         }
+    } else if (pin.app.id == "zorin-appearance.desktop") {
+        open_popup(PopupKind::Appearance);
+    } else {
+        close_popup();
+        AppRegistry::launch_app(pin.app);
     }
 }
 
@@ -544,87 +1242,338 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
     }
     if (ev->event != win_) return;
 
-    // Check pinned taskbar icons first (LMB launches, MMB/RMB unpins)
+    // Check pinned taskbar icons first:
+    // - LMB: drag-to-reorder on motion, or activate/minimize/cycle/launch on release
+    // - MMB: launch new
+    // - RMB: open taskbar app context menu (Start, Pin/Unpin, Close All)
     for (const auto& pin : pinned_hit_items_) {
         if (ev->event_x >= pin.x1 && ev->event_x <= pin.x2) {
-            if (ev->detail == XCB_BUTTON_INDEX_2 || ev->detail == XCB_BUTTON_INDEX_3) {
-                toggle_taskbar_pin(app_registry_, pin.app);
-                taskbar_pins_ = load_taskbar_pins(app_registry_);
-                redraw();
-                xcb_flush(conn_);
-            } else if (ev->detail == XCB_BUTTON_INDEX_1) {
-                if (pin.app.id == "zorin-appearance.desktop") {
-                    open_popup(PopupKind::Appearance);
-                } else {
-                    close_popup();
-                    AppRegistry::launch_app(pin.app);
+            if (ev->detail == XCB_BUTTON_INDEX_3) {
+                clear_desktop_context_hint();
+                taskbar_ctx_target_ = TaskbarCtxTarget{};
+                taskbar_ctx_target_.valid = true;
+                taskbar_ctx_target_.has_app = true;
+                taskbar_ctx_target_.app = pin.app;
+                taskbar_ctx_target_.title = pin.app.name;
+                if (!pin.running_windows.empty()) {
+                    taskbar_ctx_target_.window = pin.running_windows.front();
                 }
+                const int16_t ctx_x = static_cast<int16_t>(panel_x_ + (pin.x1 + pin.x2) / 2);
+                const int16_t ctx_y = is_bottom_bar()
+                                          ? static_cast<int16_t>(panel_y_ - 4)
+                                          : static_cast<int16_t>(panel_y_ + height_ + 4);
+                open_popup(PopupKind::ContextMenu, ctx_x, ctx_y);
+            } else if (ev->detail == XCB_BUTTON_INDEX_2) {
+                close_popup();
+                AppRegistry::launch_app(pin.app);
+            } else if (ev->detail == XCB_BUTTON_INDEX_1) {
+                task_drag_kind_ = TaskDragKind::Pinned;
+                task_drag_active_ = false;
+                task_drag_shift_ = (ev->state & XCB_MOD_MASK_SHIFT) != 0;
+                task_drag_start_x_ = ev->event_x;
+                task_drag_cur_x_ = ev->event_x;
+                task_drag_pin_id_ = pin.app.id;
+                task_drag_win_ = XCB_WINDOW_NONE;
+                xcb_grab_pointer(conn_, 0, win_,
+                                 XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE,
+                                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+                                 XCB_WINDOW_NONE, XCB_CURSOR_NONE, ev->time);
             }
             return;
         }
     }
 
-    // Check taskbar window pills next (LMB activates/minimizes, MMB/RMB closes)
+    // Check taskbar window pills next (LMB drag-to-reorder or click activate/minimize, MMB closes, RMB context menu)
     for (const auto& item : task_items_) {
         if (ev->event_x >= item.x1 && ev->event_x <= item.x2) {
-            close_popup();
-            if (ev->detail == XCB_BUTTON_INDEX_2 || ev->detail == XCB_BUTTON_INDEX_3) {
+            if (ev->detail == XCB_BUTTON_INDEX_3) {
+                clear_desktop_context_hint();
+                taskbar_ctx_target_ = TaskbarCtxTarget{};
+                taskbar_ctx_target_.valid = true;
+                taskbar_ctx_target_.window = item.window;
+                taskbar_ctx_target_.wm_instance = item.wm_instance;
+                taskbar_ctx_target_.wm_class = item.wm_class;
+                taskbar_ctx_target_.title = item.title;
+                if (const DesktopApp* matched = find_app_for_task(item)) {
+                    taskbar_ctx_target_.has_app = true;
+                    taskbar_ctx_target_.app = *matched;
+                }
+                const int16_t ctx_x = static_cast<int16_t>(panel_x_ + (item.x1 + item.x2) / 2);
+                const int16_t ctx_y = is_bottom_bar()
+                                          ? static_cast<int16_t>(panel_y_ - 4)
+                                          : static_cast<int16_t>(panel_y_ + height_ + 4);
+                open_popup(PopupKind::ContextMenu, ctx_x, ctx_y);
+            } else if (ev->detail == XCB_BUTTON_INDEX_2) {
+                close_popup();
                 send_close_window(item.window);
             } else if (ev->detail == XCB_BUTTON_INDEX_1) {
-                if (item.window == active_window_ && !item.minimized) {
-                    send_toggle_minimize(item.window);
-                } else {
-                    send_activate_window(item.window);
-                }
+                task_drag_kind_ = TaskDragKind::Task;
+                task_drag_active_ = false;
+                task_drag_shift_ = false;
+                task_drag_start_x_ = ev->event_x;
+                task_drag_cur_x_ = ev->event_x;
+                task_drag_pin_id_.clear();
+                task_drag_win_ = item.window;
+                xcb_grab_pointer(conn_, 0, win_,
+                                 XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE,
+                                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+                                 XCB_WINDOW_NONE, XCB_CURSOR_NONE, ev->time);
             }
             return;
         }
     }
 
-    // RMB anywhere else on panel opens context menu unless clicking the top-right cluster
+    // RMB anywhere else on panel opens panel context menu (clear any stale desktop/taskbar hint)
     if (ev->detail == XCB_BUTTON_INDEX_3) {
+        taskbar_ctx_target_ = TaskbarCtxTarget{};
         if (ev->event_x >= tray_hit_min_x_) {
             open_popup(popup_kind_ == PopupKind::QuickSettings
                            ? PopupKind::None
                            : PopupKind::QuickSettings);
         } else {
+            clear_desktop_context_hint();
             const int16_t ctx_y = is_bottom_bar()
-                                      ? static_cast<int16_t>(panel_y_ - kCtxH - 4)
+                                      ? static_cast<int16_t>(panel_y_ - 4)
                                       : static_cast<int16_t>(panel_y_ + height_ + 4);
             open_popup(PopupKind::ContextMenu, ev->root_x, ctx_y);
         }
         return;
     }
 
+    // Scroll wheel over workspace bar cycles workspaces smoothly
+    if ((ev->detail == XCB_BUTTON_INDEX_4 || ev->detail == XCB_BUTTON_INDEX_5) &&
+        ev->event_x >= ws_hit_min_x_ && ev->event_x <= ws_hit_max_x_ && num_desktops_ > 1) {
+        close_popup();
+        const uint32_t next_ws = (ev->detail == XCB_BUTTON_INDEX_4)
+            ? ((current_desktop_ + num_desktops_ - 1) % num_desktops_)
+            : ((current_desktop_ + 1) % num_desktops_);
+        send_switch_desktop(next_ws);
+        return;
+    }
+
     if (ev->detail != XCB_BUTTON_INDEX_1) return;
 
     if (ev->event_x >= apps_hit_min_x_ && ev->event_x <= apps_hit_max_x_) {
-        open_popup(popup_kind_ == PopupKind::AppMenu ? PopupKind::None : PopupKind::AppMenu);
+        const auto now = std::chrono::steady_clock::now();
+        const bool dbl = (popup_kind_ == PopupKind::AppMenu &&
+                          std::chrono::duration_cast<std::chrono::milliseconds>(
+                              now - last_apps_btn_click_time_).count() <= 450);
+        last_apps_btn_click_time_ = now;
+        open_popup(dbl ? PopupKind::GnomeAppGrid
+                       : (popup_kind_ == PopupKind::AppMenu ? PopupKind::None : PopupKind::AppMenu));
     } else if (ev->event_x >= ws_hit_min_x_ && ev->event_x <= ws_hit_max_x_) {
         close_popup();
-        send_switch_desktop((current_desktop_ + 1) % num_desktops_);
-    } else if (ev->event_x >= live_hit_min_x_ && ev->event_x <= live_hit_max_x_) {
-        open_popup(popup_kind_ == PopupKind::GeminiLive
+        bool switched = false;
+        for (const auto& pill : ws_pill_hits_) {
+            if (ev->event_x >= pill.x1 && ev->event_x <= pill.x2) {
+                send_switch_desktop(pill.desktop);
+                switched = true;
+                break;
+            }
+        }
+        if (!switched) {
+            send_switch_desktop((current_desktop_ + 1) % num_desktops_);
+        }
+    } else if (recording_active_ && ev->event_x >= rec_hit_min_x_ && ev->event_x <= rec_hit_max_x_) {
+        close_popup();
+        spawn_lunar_capture("stop");
+    } else if (ev->event_x >= bg_hit_min_x_ && ev->event_x <= bg_hit_max_x_) {
+        open_popup(popup_kind_ == PopupKind::BackgroundApps
                        ? PopupKind::None
-                       : PopupKind::GeminiLive);
+                       : PopupKind::BackgroundApps);
+    } else if (ev->event_x >= live_hit_min_x_ && ev->event_x <= live_hit_max_x_) {
+        if (popup_kind_ != PopupKind::GeminiLive) {
+            ensure_gemini_live_daemon_running();
+            open_popup(PopupKind::GeminiLive);
+        } else {
+            open_popup(PopupKind::None);
+        }
     } else if (ev->event_x >= term_hit_min_x_ && ev->event_x <= term_hit_max_x_) {
         close_popup();
         spawn_terminal();
+    } else if (ev->event_x >= notif_hit_min_x_ && ev->event_x <= notif_hit_max_x_) {
+        open_popup(popup_kind_ == PopupKind::NotificationCenter
+                       ? PopupKind::None
+                       : PopupKind::NotificationCenter);
     } else if (ev->event_x >= tray_hit_min_x_) {
         open_popup(popup_kind_ == PopupKind::QuickSettings
                        ? PopupKind::None
                        : PopupKind::QuickSettings);
     } else {
-        close_popup();
+        bool hit_sni = false;
+        for (const auto& ti : tray_items_) {
+            if (ev->event_x >= ti.x1 && ev->event_x <= ti.x2) {
+                close_popup();
+                const std::string tool = resolve_lunar_tool("lunar-tray-watcher");
+                if (!tool.empty()) {
+                    const std::string cmd = shell_single_quote(tool) + " activate " +
+                        shell_single_quote(ti.service) + " " +
+                        shell_single_quote(ti.path) + " " +
+                        std::to_string(ev->root_x) + " " + std::to_string(ev->root_y);
+                    spawn_command(cmd.c_str());
+                }
+                hit_sni = true;
+                break;
+            }
+        }
+        if (!hit_sni) {
+            close_popup();
+        }
     }
 }
 
 void Panel::on_button_release(const xcb_button_release_event_t* ev) {
-    (void)ev;
     dragging_volume_ = false;
+    if (task_drag_kind_ == TaskDragKind::None) return;
+
+    xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
+    const TaskDragKind kind = task_drag_kind_;
+    const bool was_drag = task_drag_active_;
+    const bool shift_held = task_drag_shift_;
+    const std::string pin_id = task_drag_pin_id_;
+    const xcb_window_t dwin = task_drag_win_;
+
+    task_drag_kind_ = TaskDragKind::None;
+    task_drag_active_ = false;
+    task_drag_shift_ = false;
+    task_drag_pin_id_.clear();
+    task_drag_win_ = XCB_WINDOW_NONE;
+
+    if (ev->detail != XCB_BUTTON_INDEX_1) {
+        panel_dirty_ = true;
+        return;
+    }
+
+    if (was_drag) {
+        if (kind == TaskDragKind::Pinned) {
+            save_taskbar_pins(taskbar_pins_);
+        }
+        panel_dirty_ = true;
+        return;
+    }
+
+    // Short click (below drag threshold): trigger normal click action
+    if (kind == TaskDragKind::Pinned) {
+        for (const auto& pin : pinned_hit_items_) {
+            if (pin.app.id == pin_id) {
+                activate_pinned_item(pin, shift_held);
+                break;
+            }
+        }
+    } else if (kind == TaskDragKind::Task) {
+        for (const auto& item : task_items_) {
+            if (item.window == dwin) {
+                close_popup();
+                if (item.window == active_window_ && !item.minimized) {
+                    send_toggle_minimize(item.window);
+                } else {
+                    send_activate_window(item.window);
+                }
+                break;
+            }
+        }
+    }
+    panel_dirty_ = true;
 }
 
 void Panel::on_motion_notify(const xcb_motion_notify_event_t* ev) {
+    if (ev->event == win_ && task_drag_kind_ != TaskDragKind::None) {
+        task_drag_cur_x_ = ev->event_x;
+        if (!task_drag_active_ && std::abs(ev->event_x - task_drag_start_x_) >= 6) {
+            task_drag_active_ = true;
+            close_popup();
+            panel_dirty_ = true;
+        }
+        if (task_drag_active_) {
+            if (task_drag_kind_ == TaskDragKind::Pinned && !pinned_hit_items_.empty()) {
+                int cur_idx = -1;
+                for (size_t i = 0; i < taskbar_pins_.size(); ++i) {
+                    if (taskbar_pins_[i].id == task_drag_pin_id_) {
+                        cur_idx = static_cast<int>(i);
+                        break;
+                    }
+                }
+                int target_idx = cur_idx;
+                if (cur_idx >= 0 && static_cast<size_t>(cur_idx) < pinned_hit_items_.size()) {
+                    const int cur_x1 = pinned_hit_items_[cur_idx].x1;
+                    const int cur_x2 = pinned_hit_items_[cur_idx].x2;
+                    if (ev->event_x < cur_x1 || ev->event_x > cur_x2) {
+                        if (ev->event_x < pinned_hit_items_.front().x1) {
+                            target_idx = 0;
+                        } else if (ev->event_x > pinned_hit_items_.back().x2) {
+                            target_idx = static_cast<int>(pinned_hit_items_.size()) - 1;
+                        } else {
+                            for (size_t i = 0; i < pinned_hit_items_.size(); ++i) {
+                                if (ev->event_x >= pinned_hit_items_[i].x1 &&
+                                    ev->event_x <= pinned_hit_items_[i].x2) {
+                                    target_idx = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (target_idx != cur_idx && target_idx >= 0 &&
+                        static_cast<size_t>(target_idx) < taskbar_pins_.size()) {
+                        DesktopApp moved = std::move(taskbar_pins_[cur_idx]);
+                        taskbar_pins_.erase(taskbar_pins_.begin() + cur_idx);
+                        taskbar_pins_.insert(taskbar_pins_.begin() + target_idx, std::move(moved));
+                        rebind_task_pins();
+                        panel_dirty_ = true;
+                    }
+                }
+            } else if (task_drag_kind_ == TaskDragKind::Task) {
+                std::vector<size_t> vis_indices;
+                for (size_t i = 0; i < task_items_.size(); ++i) {
+                    if (task_items_[i].pinned_idx < 0 && task_items_[i].x2 > task_items_[i].x1) {
+                        vis_indices.push_back(i);
+                    }
+                }
+                int cur_pos = -1;
+                for (size_t k = 0; k < vis_indices.size(); ++k) {
+                    if (task_items_[vis_indices[k]].window == task_drag_win_) {
+                        cur_pos = static_cast<int>(k);
+                        break;
+                    }
+                }
+                if (cur_pos >= 0) {
+                    const auto& cur_item = task_items_[vis_indices[cur_pos]];
+                    int target_pos = cur_pos;
+                    if (ev->event_x < cur_item.x1 || ev->event_x > cur_item.x2) {
+                        if (ev->event_x < task_items_[vis_indices.front()].x1) {
+                            target_pos = 0;
+                        } else if (ev->event_x > task_items_[vis_indices.back()].x2) {
+                            target_pos = static_cast<int>(vis_indices.size()) - 1;
+                        } else {
+                            for (size_t k = 0; k < vis_indices.size(); ++k) {
+                                const auto& cand = task_items_[vis_indices[k]];
+                                if (ev->event_x >= cand.x1 && ev->event_x <= cand.x2) {
+                                    target_pos = static_cast<int>(k);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (target_pos != cur_pos) {
+                        const xcb_window_t target_win = task_items_[vis_indices[target_pos]].window;
+                        const size_t src_ti = vis_indices[cur_pos];
+                        const size_t dst_ti = vis_indices[target_pos];
+                        TaskItem moved = std::move(task_items_[src_ti]);
+                        task_items_.erase(task_items_.begin() + static_cast<ptrdiff_t>(src_ti));
+                        task_items_.insert(task_items_.begin() + static_cast<ptrdiff_t>(dst_ti), std::move(moved));
+                        std::erase(custom_task_order_, task_drag_win_);
+                        auto ins_it = std::find(custom_task_order_.begin(), custom_task_order_.end(), target_win);
+                        if (target_pos > cur_pos && ins_it != custom_task_order_.end()) {
+                            ++ins_it;
+                        }
+                        custom_task_order_.insert(ins_it, task_drag_win_);
+                        panel_dirty_ = true;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (popup_kind_ == PopupKind::None || ev->event != popup_win_) return;
     popup_hover_x_ = ev->event_x;
     popup_hover_y_ = ev->event_y;
@@ -634,7 +1583,14 @@ void Panel::on_motion_notify(const xcb_motion_notify_event_t* ev) {
             ((ev->event_x - kSliderX) * 100) / std::max(1, kSliderW), 0, 100);
         if (pct != quick_status_.volume_pct) {
             set_system_volume(pct);
+            popup_dirty_ = true;
         }
+    }
+
+    const int next_hover_id = compute_popup_hover_id(ev->event_x, ev->event_y);
+    if (next_hover_id != last_popup_hover_id_) {
+        last_popup_hover_id_ = next_hover_id;
+        popup_dirty_ = true;
     }
 }
 
@@ -656,14 +1612,35 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
         return;
     }
 
+    if (popup_kind_ == PopupKind::GnomeAppGrid) {
+        handle_gnome_app_grid_key(ev, ks);
+        if (popup_kind_ != PopupKind::None) popup_dirty_ = true;
+        return;
+    }
+
     if (popup_kind_ == PopupKind::WallpaperPicker) {
         const int total_rows = static_cast<int>(
             (filtered_wp_indices_.size() + kWpCols - 1) / kWpCols);
         const int max_scroll = std::max(0, total_rows - kWpVisibleRows);
         if (ks == XK_Down || ks == XK_Page_Down) {
             wp_scroll_row_ = std::min(max_scroll, wp_scroll_row_ + 1);
+            popup_dirty_ = true;
         } else if (ks == XK_Up || ks == XK_Page_Up) {
             wp_scroll_row_ = std::max(0, wp_scroll_row_ - 1);
+            popup_dirty_ = true;
+        }
+        return;
+    }
+
+    if (popup_kind_ == PopupKind::BackgroundApps) {
+        const int max_vis = std::max(1, (static_cast<int>(popup_h_) - 68) / 48);
+        const int max_scroll = std::max(0, static_cast<int>(bg_apps_.size()) - max_vis);
+        if (ks == XK_Down || ks == XK_Page_Down) {
+            bg_scroll_offset_ = std::min(max_scroll, bg_scroll_offset_ + 1);
+            popup_dirty_ = true;
+        } else if (ks == XK_Up || ks == XK_Page_Up) {
+            bg_scroll_offset_ = std::max(0, bg_scroll_offset_ - 1);
+            popup_dirty_ = true;
         }
         return;
     }
@@ -672,41 +1649,104 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
         if (ks == XK_BackSpace) {
             if (!api_key_input_.empty()) {
                 api_key_input_.pop_back();
-                redraw_popup();
-                xcb_flush(conn_);
+                popup_dirty_ = true;
             }
         } else if (ks == XK_Return || ks == XK_KP_Enter) {
             save_gemini_api_key(api_key_input_);
             editing_api_key_ = false;
-            redraw_popup();
-            xcb_flush(conn_);
+            popup_dirty_ = true;
         } else if (ks >= 0x20 && ks <= 0x7E) {
             if (api_key_input_.size() < 128) {
                 api_key_input_.push_back(static_cast<char>(ks));
-                redraw_popup();
-                xcb_flush(conn_);
+                popup_dirty_ = true;
             }
         }
         return;
     }
 
+    if (popup_kind_ == PopupKind::RunHelp) {
+        if (ks == XK_Down) {
+            ++run_help_scroll_;
+            popup_dirty_ = true;
+        } else if (ks == XK_Up) {
+            run_help_scroll_ = std::max(0, run_help_scroll_ - 1);
+            popup_dirty_ = true;
+        } else if (ks == XK_Page_Down) {
+            run_help_scroll_ += 8;
+            popup_dirty_ = true;
+        } else if (ks == XK_Page_Up) {
+            run_help_scroll_ = std::max(0, run_help_scroll_ - 8);
+            popup_dirty_ = true;
+        } else if (ks == XK_BackSpace) {
+            open_popup(PopupKind::RunDialog);
+        }
+        return;
+    }
+
     if (popup_kind_ == PopupKind::RunDialog) {
-        if ((ev->state & XCB_MOD_MASK_1) && ks == XK_F2) {
+        const ParsedShortcut run_sc = parse_shortcut_spec(settings_.shortcut_run_dialog);
+        const uint16_t pressed_mods = ev->state &
+            (XCB_MOD_MASK_SHIFT | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_1 | XCB_MOD_MASK_4);
+        xcb_keysym_t ks0 = xcb_key_symbols_get_keysym(keysyms_, ev->detail, 0);
+        if (ks0 >= XK_A && ks0 <= XK_Z) ks0 = static_cast<xcb_keysym_t>(ks0 - XK_A + XK_a);
+        if ((run_sc.valid && pressed_mods == run_sc.mods && ks0 == run_sc.keysym) ||
+            ((ev->state & XCB_MOD_MASK_1) && ks == XK_F2)) {
             close_popup();
             return;
         }
         if ((ev->state & XCB_MOD_MASK_CONTROL) && (ks == XK_u || ks == XK_U)) {
             run_query_.clear();
+            update_run_suggestions();
+            popup_dirty_ = true;
+            return;
+        }
+        if (ks == XK_Down) {
+            if (!run_suggestions_.empty()) {
+                run_selected_idx_ = (run_selected_idx_ + 1) % static_cast<int>(run_suggestions_.size());
+                popup_dirty_ = true;
+            }
+            return;
+        }
+        if (ks == XK_Up) {
+            if (!run_suggestions_.empty()) {
+                const int n = static_cast<int>(run_suggestions_.size());
+                run_selected_idx_ = (run_selected_idx_ - 1 + n) % n;
+                popup_dirty_ = true;
+            }
+            return;
+        }
+        if (ks == XK_Tab) {
+            if (run_selected_idx_ >= 0 &&
+                static_cast<size_t>(run_selected_idx_) < run_suggestions_.size()) {
+                const RunSuggestion& sug = run_suggestions_[run_selected_idx_];
+                if (!sug.payload.empty()) {
+                    run_query_ = (sug.kind == "calc") ? ("=" + sug.payload) : sug.payload;
+                    update_run_suggestions();
+                    popup_dirty_ = true;
+                }
+            }
             return;
         }
         if (ks == XK_BackSpace) {
-            if (!run_query_.empty()) run_query_.pop_back();
+            if (!run_query_.empty()) {
+                run_query_.pop_back();
+                update_run_suggestions();
+                popup_dirty_ = true;
+            }
         } else if (ks == XK_Return || ks == XK_KP_Enter) {
-            execute_run_command(run_query_);
-        } else if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL)) &&
+            if (run_selected_idx_ >= 0 &&
+                static_cast<size_t>(run_selected_idx_) < run_suggestions_.size() &&
+                !(trim_copy(run_query_).empty() && run_suggestions_.empty())) {
+                execute_run_suggestion(run_suggestions_[run_selected_idx_]);
+            } else {
+                execute_run_command(run_query_);
+            }
+        } else if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_4)) &&
                    ks >= 0x20 && ks <= 0x7E) {
             if (run_query_.size() < 120) {
                 run_query_.push_back(static_cast<char>(ks));
+                update_run_suggestions();
+                popup_dirty_ = true;
             }
         }
         return;
@@ -714,10 +1754,33 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
 
     if (popup_kind_ != PopupKind::AppMenu) return;
 
+    if ((ev->state & XCB_MOD_MASK_CONTROL) && (ks == XK_u || ks == XK_U)) {
+        if (!search_query_.empty()) {
+            search_query_.clear();
+            update_filtered_apps();
+            popup_dirty_ = true;
+        }
+        return;
+    }
+
+    if (ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+        size_t cur_i = 0;
+        for (size_t i = 0; i < kCategories.size(); ++i) {
+            if (active_category_ == kCategories[i]) { cur_i = i; break; }
+        }
+        const int step = (ev->state & XCB_MOD_MASK_SHIFT) ? -1 : 1;
+        cur_i = (cur_i + kCategories.size() + step) % kCategories.size();
+        active_category_ = kCategories[cur_i];
+        update_filtered_apps();
+        popup_dirty_ = true;
+        return;
+    }
+
     if (ks == XK_BackSpace) {
         if (!search_query_.empty()) {
             search_query_.pop_back();
             update_filtered_apps();
+            popup_dirty_ = true;
         }
     } else if (ks == XK_Return || ks == XK_KP_Enter) {
         if (selected_app_pos_ >= 0 &&
@@ -730,24 +1793,45 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
             close_popup();
             AppRegistry::launch_app(app);
         }
+    } else if (ks == XK_Page_Down || ks == XK_Next) {
+        const int total_rows = static_cast<int>((filtered_app_indices_.size() + kAppCols - 1) / kAppCols);
+        const int max_scroll = std::max(0, total_rows - kAppVisibleRows);
+        app_scroll_row_ = std::min(max_scroll, app_scroll_row_ + 1);
+        selected_app_pos_ = std::min(static_cast<int>(filtered_app_indices_.size()) - 1,
+                                     std::max(0, app_scroll_row_ * kAppCols));
+        popup_dirty_ = true;
+        return;
+    } else if (ks == XK_Page_Up || ks == XK_Prior) {
+        app_scroll_row_ = std::max(0, app_scroll_row_ - 1);
+        selected_app_pos_ = std::max(0, app_scroll_row_ * kAppCols);
+        popup_dirty_ = true;
+        return;
     } else if (ks == XK_Right) {
         if (selected_app_pos_ + 1 < static_cast<int>(filtered_app_indices_.size())) {
             ++selected_app_pos_;
+            popup_dirty_ = true;
         }
     } else if (ks == XK_Left) {
-        if (selected_app_pos_ > 0) --selected_app_pos_;
+        if (selected_app_pos_ > 0) {
+            --selected_app_pos_;
+            popup_dirty_ = true;
+        }
     } else if (ks == XK_Down) {
         if (selected_app_pos_ + kAppCols < static_cast<int>(filtered_app_indices_.size())) {
             selected_app_pos_ += kAppCols;
+            popup_dirty_ = true;
         }
     } else if (ks == XK_Up) {
         if (selected_app_pos_ - kAppCols >= 0) {
             selected_app_pos_ -= kAppCols;
+            popup_dirty_ = true;
         }
-    } else if (ks >= 0x20 && ks <= 0x7E) {
+    } else if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_4)) &&
+               ks >= 0x20 && ks <= 0x7E) {
         if (search_query_.size() < 40) {
             search_query_.push_back(static_cast<char>(ks));
             update_filtered_apps();
+            popup_dirty_ = true;
         }
     }
 
@@ -766,7 +1850,19 @@ void Panel::on_key_release(const xcb_key_release_event_t* ev) {
         super_tap_pending_ = false;
         super_keycode_ = 0;
         if (was_tap) {
-            close_popup();
+            const auto now = std::chrono::steady_clock::now();
+            if (popup_kind_ == PopupKind::AppMenu &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - last_super_open_time_).count() <= 450) {
+                open_popup(PopupKind::GnomeAppGrid);
+            } else if (popup_kind_ == PopupKind::GnomeAppGrid) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - gnome_opened_time_).count() >= 120) {
+                    close_popup();
+                }
+            } else {
+                close_popup();
+            }
         }
     }
 }
@@ -776,7 +1872,26 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
     const uint32_t action = ev->data.data32[0];
     switch (action) {
     case ipc::kPanelToggleAppMenu:
-        open_popup(popup_kind_ == PopupKind::AppMenu ? PopupKind::None : PopupKind::AppMenu);
+        if (ev->data.data32[1] == 1 && settings_.super_opens_fullscreen_grid) {
+            open_popup(popup_kind_ == PopupKind::GnomeAppGrid
+                           ? PopupKind::None
+                           : PopupKind::GnomeAppGrid);
+        } else if (popup_kind_ == PopupKind::AppMenu) {
+            close_popup();
+        } else {
+            if (ev->data.data32[1] == 1) {
+                last_super_open_time_ = std::chrono::steady_clock::now();
+            }
+            open_popup(PopupKind::AppMenu);
+        }
+        break;
+    case ipc::kPanelOpenGnomeAppGrid:
+        open_popup(PopupKind::GnomeAppGrid);
+        break;
+    case ipc::kPanelToggleGnomeAppGrid:
+        open_popup(popup_kind_ == PopupKind::GnomeAppGrid
+                       ? PopupKind::None
+                       : PopupKind::GnomeAppGrid);
         break;
     case ipc::kPanelToggleQuickSettings:
         open_popup(popup_kind_ == PopupKind::QuickSettings
@@ -795,13 +1910,57 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
         open_popup(PopupKind::WallpaperPicker);
         break;
     case ipc::kPanelReloadWallpaper:
-        rebuild_background_strip();
-        redraw();
+        wallpaper_cycle_ = is_wallpaper_cycle_enabled();
+        if (wallpaper_cycle_) {
+            last_cycle_time_ = std::time(nullptr);
+            std::error_code ec;
+            if (!std::filesystem::exists(kCycleActiveFile, ec)) {
+                advance_cycle_wallpaper();
+                break;
+            }
+        }
+        rebuild_background_strip(true);
+        gnome_bg_key_.clear();
+        panel_dirty_ = true;
+        if (popup_kind_ == PopupKind::GnomeAppGrid) {
+            ensure_gnome_backdrop();
+            popup_dirty_ = true;
+        }
         break;
     case ipc::kPanelToggleGeminiLive:
-        open_popup(popup_kind_ == PopupKind::GeminiLive
+        if (ev->data.data32[1] == 1) {
+            ensure_gemini_live_daemon_running();
+            refresh_live_status(true);
+            const bool active = (live_status_.status == "live" ||
+                                 live_status_.status == "connecting" ||
+                                 live_status_.status == "speaking");
+            if (!active) {
+                send_live_command("start_live");
+                open_popup(PopupKind::GeminiLive);
+            } else if (popup_kind_ == PopupKind::GeminiLive) {
+                send_live_command("stop_live");
+                close_popup();
+            } else {
+                open_popup(PopupKind::GeminiLive);
+            }
+        } else {
+            if (popup_kind_ != PopupKind::GeminiLive) {
+                ensure_gemini_live_daemon_running();
+                open_popup(PopupKind::GeminiLive);
+            } else {
+                open_popup(PopupKind::None);
+            }
+        }
+        break;
+    case ipc::kPanelToggleBackgroundApps:
+        open_popup(popup_kind_ == PopupKind::BackgroundApps
                        ? PopupKind::None
-                       : PopupKind::GeminiLive);
+                       : PopupKind::BackgroundApps);
+        break;
+    case ipc::kPanelToggleNotifications:
+        open_popup(popup_kind_ == PopupKind::NotificationCenter
+                       ? PopupKind::None
+                       : PopupKind::NotificationCenter);
         break;
     case ipc::kPanelOpenAppearance:
         open_popup(popup_kind_ == PopupKind::Appearance
@@ -813,9 +1972,338 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
                        ? PopupKind::None
                        : PopupKind::RunDialog);
         break;
+    case ipc::kPanelReloadSettings:
+        reload_settings();
+        break;
     default:
         break;
     }
+}
+
+Panel::GnomeLayout Panel::compute_gnome_layout() const {
+    GnomeLayout gl;
+    const int pw = std::max<int>(640, popup_w_);
+    const int ph = std::max<int>(480, popup_h_);
+
+    gl.top_bar_h = (ph >= 860) ? 38 : 34;
+    gl.search_w = std::clamp(pw * 30 / 100, 320, 480);
+    gl.search_h = (ph >= 860) ? 42 : 38;
+    gl.search_x = (pw - gl.search_w) / 2;
+    gl.search_y = gl.top_bar_h + ((ph >= 860) ? 14 : 10);
+
+    gl.cat_h = (ph >= 860) ? 28 : 26;
+    gl.cat_y = gl.search_y + gl.search_h + ((ph >= 860) ? 14 : 10);
+
+    gl.dock_h = (ph >= 860) ? 68 : 60;
+    gl.dock_slot = (ph >= 860) ? 56 : 48;
+    gl.dock_icon = (ph >= 860) ? 44 : 36;
+    gl.dock_y = ph - gl.dock_h - ((ph >= 860) ? 24 : 18);
+    gl.dots_y = gl.dock_y - ((ph >= 860) ? 26 : 22);
+
+    const int n_pins = static_cast<int>(taskbar_pins_.size());
+    const int n_open = static_cast<int>(collect_gnome_dock_open_tasks().size());
+    const int max_dock_w = std::max(200, pw - 80);
+    const int extra_div = (n_pins > 0 && n_open > 0) ? 14 : 0;
+    const int desired_dock_w = (n_pins + n_open + 1) * gl.dock_slot + 36 + extra_div;
+    gl.dock_w = std::min(max_dock_w, std::max(gl.dock_slot + 40, desired_dock_w));
+    gl.dock_x = (pw - gl.dock_w) / 2;
+
+    if (pw >= 1560) gl.cols = 6;
+    else if (pw >= 1060) gl.cols = 5;
+    else gl.cols = 4;
+
+    gl.rows = (ph >= 880) ? 4 : 3;
+    gl.per_page = gl.cols * gl.rows;
+
+    const int grid_top_bound = gl.cat_y + gl.cat_h + 14;
+    const int grid_bot_bound = gl.dots_y - 12;
+    const int avail_h = std::max(240, grid_bot_bound - grid_top_bound);
+    const int avail_w = std::max(400, pw - 160);
+
+    gl.cell_w = std::clamp(avail_w / gl.cols, 128, 176);
+    gl.cell_h = std::clamp(avail_h / gl.rows, 110, 152);
+    gl.grid_w = gl.cols * gl.cell_w;
+    gl.grid_h = gl.rows * gl.cell_h;
+    gl.grid_x = (pw - gl.grid_w) / 2;
+    gl.grid_y = grid_top_bound + std::max(0, (avail_h - gl.grid_h) / 2);
+    gl.icon_sz = (gl.cell_h >= 148 && pw >= 1500) ? 64 : ((gl.cell_h >= 132) ? 52 : 44);
+    return gl;
+}
+
+void Panel::ensure_gnome_backdrop() {
+    if (popup_w_ == 0 || popup_h_ == 0) return;
+    compositor_active_ = is_compositor_active(conn_, screen_idx_);
+    active_live_wp_ = read_active_live_wallpaper();
+
+    if (active_live_wp_.active) {
+        if (popup_depth_ == 32 && compositor_active_) {
+            gnome_live_glass_active_ = true;
+            const std::string key = "live-glass|" + active_live_wp_.id + "|" +
+                                    std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
+            if (gnome_bg_key_ == key &&
+                gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+                return;
+            }
+            gnome_bg_cache_.width = popup_w_;
+            gnome_bg_cache_.height = popup_h_;
+            gnome_bg_cache_.pixels.assign(static_cast<size_t>(popup_w_) * popup_h_, 0x080c16u);
+            gnome_bg_key_ = key;
+            return;
+        }
+        gnome_live_glass_active_ = false;
+        const std::string wp_src = !active_live_wp_.thumbnail.empty()
+            ? active_live_wp_.thumbnail
+            : resolve_wallpaper_path();
+        const std::string key = "live-thumb|" + wp_src + "|" +
+                                std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
+        if (gnome_bg_key_ == key &&
+            gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+            return;
+        }
+        gnome_bg_cache_ = make_blurred_backdrop(wp_src, popup_w_, popup_h_, 0x0b101b, 0.68f);
+        gnome_bg_key_ = key;
+        return;
+    }
+
+    gnome_live_glass_active_ = false;
+    const std::string wp_path = resolve_wallpaper_path();
+    const std::string key = wp_path + "|" + std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
+    if (gnome_bg_key_ == key &&
+        gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+        return;
+    }
+    gnome_bg_cache_ = make_blurred_backdrop(wp_path, popup_w_, popup_h_, 0x0b101b, 0.72f);
+    gnome_bg_key_ = key;
+}
+
+void Panel::set_gnome_page(int next_page) {
+    const GnomeLayout gl = compute_gnome_layout();
+    const int total_pages = std::max(1, static_cast<int>(
+        (filtered_app_indices_.size() + gl.per_page - 1) / gl.per_page));
+    const int clamped = std::clamp(next_page, 0, total_pages - 1);
+    if (clamped == gnome_page_) return;
+    const int dir = (clamped > gnome_page_) ? 1 : -1;
+    gnome_prev_page_ = gnome_page_;
+    gnome_page_ = clamped;
+    gnome_page_anim_offset_ = static_cast<float>(dir * (gl.grid_w + 80));
+    popup_dirty_ = true;
+}
+
+bool Panel::has_active_popup_animation() const noexcept {
+    if (popup_kind_ == PopupKind::NotificationCenter) {
+        return notify_slide_anim_;
+    }
+    if (popup_kind_ != PopupKind::GnomeAppGrid) return false;
+    return gnome_opening_anim_ || std::fabs(gnome_page_anim_offset_) > 0.5f;
+}
+
+bool Panel::step_popup_animations(float dt) {
+    if (popup_kind_ == PopupKind::NotificationCenter && notify_slide_anim_) {
+        const float elapsed = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - notify_slide_start_).count();
+        const float t = std::clamp(elapsed / 0.15f, 0.0f, 1.0f);
+        const float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        const int16_t cur_x = static_cast<int16_t>(
+            notify_target_x_ + static_cast<int>(std::lround((1.0f - ease) * 64.0f)));
+        const uint32_t xy[] = {
+            static_cast<uint32_t>(static_cast<int32_t>(cur_x)),
+            static_cast<uint32_t>(static_cast<int32_t>(notify_target_y_))
+        };
+        xcb_configure_window(conn_, popup_win_, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, xy);
+        if (compositor_active_) {
+            set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 0.35f + 0.65f * ease);
+        }
+        xcb_flush(conn_);
+        if (t >= 1.0f) {
+            notify_slide_anim_ = false;
+            if (compositor_active_) {
+                set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
+            }
+            xcb_flush(conn_);
+        }
+        return false;
+    }
+    if (popup_kind_ != PopupKind::GnomeAppGrid) return false;
+    bool changed = false;
+    if (gnome_opening_anim_) {
+        const float elapsed = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - gnome_open_anim_start_).count();
+        const float t = std::clamp(elapsed / 0.16f, 0.0f, 1.0f);
+        gnome_open_progress_ = t;
+        if (compositor_active_) {
+            const float ease = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+            set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 0.35f + 0.65f * ease);
+        }
+        if (t >= 1.0f) {
+            gnome_opening_anim_ = false;
+            gnome_open_progress_ = 1.0f;
+            if (compositor_active_) {
+                set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
+            }
+            changed = true;
+        } else if (!compositor_active_) {
+            changed = true;
+        } else {
+            xcb_flush(conn_);
+        }
+    }
+    if (std::fabs(gnome_page_anim_offset_) > 0.5f) {
+        gnome_page_anim_offset_ *= std::exp(-18.0f * dt);
+        if (std::fabs(gnome_page_anim_offset_) <= 1.0f) {
+            gnome_page_anim_offset_ = 0.0f;
+        }
+        changed = true;
+    }
+    return changed;
+}
+
+int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
+    if (popup_kind_ == PopupKind::None || x < 0 || y < 0 || x >= popup_w_ || y >= popup_h_) {
+        return -1;
+    }
+    if (popup_kind_ == PopupKind::AppMenu) {
+        if (y >= kSearchBoxY && y <= kSearchBoxY + kSearchBoxH) {
+            if (x >= popup_w_ - kAppPadX - 30 && x <= popup_w_ - kAppPadX) return 100;
+            const int search_w = popup_w_ - 2 * kAppPadX - 36;
+            if (!search_query_.empty() &&
+                x >= kAppPadX + search_w - 30 && x <= kAppPadX + search_w) {
+                return 401;
+            }
+        }
+        if (y >= kCatRowY && y <= kCatRowY + kCatRowH) {
+            return 200 + x / 48;
+        }
+        if (y >= kGridTopY && y < kGridTopY + kAppVisibleRows * kCellH &&
+            x >= kAppPadX && x < kAppPadX + kAppCols * kCellW) {
+            return 300 + ((y - kGridTopY) / kCellH) * kAppCols + ((x - kAppPadX) / kCellW);
+        }
+        if (y >= popup_h_ - 28 && x >= popup_w_ - kAppPadX - 104) {
+            return 400;
+        }
+        if (y >= popup_h_ - 28 && x >= popup_w_ - kAppPadX - 194 && x < popup_w_ - kAppPadX - 110) {
+            return 402;
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::GnomeAppGrid) {
+        const GnomeLayout gl = compute_gnome_layout();
+        if (y <= gl.top_bar_h && x >= popup_w_ - 42) return 10;
+        if (y <= gl.top_bar_h && x >= popup_w_ - 154 && x <= popup_w_ - 46) return 12;
+        if (y >= gl.search_y && y <= gl.search_y + gl.search_h &&
+            x >= gl.search_x + gl.search_w - 38 && x <= gl.search_x + gl.search_w) {
+            return 11;
+        }
+        if (y >= gl.cat_y && y <= gl.cat_y + gl.cat_h) return 100 + x / 60;
+        if (x >= gl.grid_x && x < gl.grid_x + gl.grid_w &&
+            y >= gl.grid_y && y < gl.grid_y + gl.grid_h) {
+            return 1000 + ((y - gl.grid_y) / gl.cell_h) * gl.cols + ((x - gl.grid_x) / gl.cell_w);
+        }
+        if (y >= gl.grid_y + gl.grid_h / 2 - 28 && y <= gl.grid_y + gl.grid_h / 2 + 28) {
+            if (x >= gl.grid_x - 62 && x < gl.grid_x) return 20;
+            if (x > gl.grid_x + gl.grid_w && x <= gl.grid_x + gl.grid_w + 62) return 21;
+        }
+        if (y >= gl.dock_y && y <= gl.dock_y + gl.dock_h &&
+            x >= gl.dock_x && x <= gl.dock_x + gl.dock_w) {
+            return 500 + (x - gl.dock_x) / std::max(1, gl.dock_slot);
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::QuickSettings) {
+        if (y >= 12 && y <= 44 && x >= popup_w_ - 46) return 10;
+        if (y >= 12 && y <= 44 && x >= popup_w_ - 82 && x < popup_w_ - 48) return 11;
+        if (y >= kTileY1 && y <= kTileY3 + kTileH) {
+            return 20 + ((y - kTileY1) / 56) * 2 + (x >= kTileX2 ? 1 : 0);
+        }
+        if (y >= kMediaCardY && y <= kMediaCardY + kMediaCardH) {
+            if (x >= popup_w_ - 114 && x < popup_w_ - 82) return 30;
+            if (x >= popup_w_ - 82 && x < popup_w_ - 48) return 31;
+            if (x >= popup_w_ - 48 && x <= popup_w_ - 16) return 32;
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::PowerMenu) {
+        if (x >= popup_w_ - 36 && y <= 36) return 10;
+        if (y >= kPowerRowY && y < kPowerRowY + 5 * kPowerRowH) {
+            return 20 + (y - kPowerRowY) / kPowerRowH;
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::Appearance) {
+        if (x >= popup_w_ - 36 && y <= 36) return 10;
+        if (y >= 56 && y < 344) {
+            const int card_w = (static_cast<int>(popup_w_) - 60) / 3;
+            const int row = (y >= 204) ? 1 : 0;
+            const int col = std::clamp((x - 18) / std::max(1, card_w + 12), 0, 2);
+            return 100 + row * 3 + col;
+        }
+        if (y >= 358 && y <= 394) {
+            const int btn_w = std::max(80, (static_cast<int>(popup_w_) - 72) / 4);
+            return 200 + std::clamp((x - 18) / std::max(1, btn_w + 12), 0, 3);
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::ContextMenu) {
+        return 10 + (y - 6) / kCtxRowH;
+    }
+    if (popup_kind_ == PopupKind::WallpaperPicker) {
+        if (y >= 14 && y <= 44 && x >= popup_w_ - kAppPadX - 28) return 10;
+        if (y >= kWpGridY && x >= kAppPadX && x < kAppPadX + kWpCols * kWpCellW) {
+            return 100 + ((y - kWpGridY) / kWpCellH) * kWpCols + ((x - kAppPadX) / kWpCellW);
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::BackgroundApps) {
+        if (y >= 10 && y <= 34 && x >= popup_w_ - 34 && x <= popup_w_ - 10) return 10;
+        if (y >= 11 && y <= 33 && x >= popup_w_ - 126 && x <= popup_w_ - 42) return 11;
+        if (y >= 52) {
+            const int vis = (y - 52) / 48;
+            const int local_y = (y - 52) % 48;
+            if (local_y <= 42) {
+                if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
+                    return 200 + vis;
+                }
+                return 100 + vis;
+            }
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::NotificationCenter) {
+        if (y >= 12 && y <= 36 && x >= popup_w_ - 36 && x <= popup_w_ - 12) return 10; // Close X
+        if (y >= 48 && y <= 74 && x >= 14 && x <= 186) return 11; // DND toggle
+        if (!notify_state_.notifications.empty() &&
+            y >= 48 && y <= 74 && x >= popup_w_ - 96 && x <= popup_w_ - 14) return 12; // Clear All
+        for (size_t i = 0; i < notif_card_hits_.size(); ++i) {
+            const auto& c = notif_card_hits_[i];
+            if (y >= c.y && y <= c.y + c.h) {
+                if (x >= c.dismiss_x && x <= c.dismiss_x + c.dismiss_w &&
+                    y >= c.dismiss_y && y <= c.dismiss_y + c.dismiss_h) {
+                    return 200 + static_cast<int>(i);
+                }
+                for (size_t a = 0; a < c.actions.size(); ++a) {
+                    const auto& ar = c.actions[a];
+                    if (x >= ar.x && x <= ar.x + ar.w && y >= ar.y && y <= ar.y + ar.h) {
+                        return 400 + static_cast<int>(i) * 8 + static_cast<int>(a);
+                    }
+                }
+                return 100 + static_cast<int>(i);
+            }
+        }
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::RunHelp) {
+        if (x >= popup_w_ - 38 && y <= 38) return 10;
+        if (x >= popup_w_ - 116 && x <= popup_w_ - 46 && y >= 12 && y <= 36) return 11;
+        if (y >= kRunHelpListY) return 20 + (y - kRunHelpListY) / kRunHelpRowH;
+        return 0;
+    }
+    if (popup_kind_ == PopupKind::RunDialog) {
+        if (x >= popup_w_ - 38 && y <= 38) return 10;
+        if (x >= 210 && x <= 274 && y >= 13 && y <= 35) return 12;
+        if (!run_query_.empty() && y >= 46 && y <= 86 && x >= popup_w_ - 52 && x <= popup_w_ - 18) return 11;
+        if (y >= kRunListY) return 20 + (y - kRunListY) / kRunRowH;
+        return 0;
+    }
+    return 0;
 }
 
 void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
@@ -824,90 +2312,201 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
         return;
     }
 
+    // Unmap before resizing/renaming when switching directly between popups to
+    // prevent picom v10 GLX win_bind_mask assertions on mapped resize transitions.
+    if (popup_kind_ != PopupKind::None && conn_ && popup_win_ != XCB_WINDOW_NONE) {
+        xcb_unmap_window(conn_, popup_win_);
+        xcb_flush(conn_);
+    }
+
+    compositor_active_ = is_compositor_active(conn_, screen_idx_);
     popup_kind_ = kind;
     popup_hover_x_ = -1;
     popup_hover_y_ = -1;
+    last_popup_hover_id_ = -1;
     dragging_volume_ = false;
+    gnome_opening_anim_ = false;
+    gnome_open_progress_ = 1.0f;
+    gnome_page_anim_offset_ = 0.0f;
 
     const bool is_bottom = is_bottom_bar();
-    int16_t px = static_cast<int16_t>(panel_x_ + 10);
+    const int mon_w = std::max<int>(360, primary_mon_rect_.width);
+    const int gap_y = is_floating_dock() ? 8 : 6;
+    int16_t px = static_cast<int16_t>(primary_mon_rect_.x + 10);
     int16_t py = static_cast<int16_t>(panel_y_ + height_ + 6);
 
     if (kind == PopupKind::AppMenu) {
-        popup_w_ = std::min<uint16_t>(kAppMenuW, static_cast<uint16_t>(std::max<int>(320, width_ - 20)));
-        popup_h_ = std::min<uint16_t>(kAppMenuH, static_cast<uint16_t>(std::max<int>(240, screen_height_ - height_ - 20)));
+        popup_w_ = std::min<uint16_t>(kAppMenuW, static_cast<uint16_t>(std::max<int>(320, mon_w - 20)));
+        popup_h_ = std::min<uint16_t>(kAppMenuH, static_cast<uint16_t>(std::max<int>(240, screen_height_ - height_ - 24)));
         px = is_taskbar_style()
-                 ? static_cast<int16_t>(panel_x_ + std::max<int>(10, (static_cast<int>(width_) - popup_w_) / 2))
-                 : static_cast<int16_t>(panel_x_ + 10);
+                 ? static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2))
+                 : static_cast<int16_t>(primary_mon_rect_.x + 10);
         py = is_bottom
-                 ? static_cast<int16_t>(panel_y_ - popup_h_ - 8)
-                 : static_cast<int16_t>(panel_y_ + height_ + 6);
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                 : static_cast<int16_t>(panel_y_ + height_ + gap_y);
         search_query_.clear();
         active_category_ = "All";
         desktop_icons_ = load_desktop_icons(app_registry_);
         taskbar_pins_ = load_taskbar_pins(app_registry_);
         update_filtered_apps();
+        set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::GnomeAppGrid) {
+        popup_w_ = std::max<uint16_t>(320, primary_mon_rect_.width);
+        popup_h_ = std::max<uint16_t>(240, primary_mon_rect_.height);
+        px = primary_mon_rect_.x;
+        py = primary_mon_rect_.y;
+        search_query_.clear();
+        active_category_ = "All";
+        desktop_icons_ = load_desktop_icons(app_registry_);
+        taskbar_pins_ = load_taskbar_pins(app_registry_);
+        update_filtered_apps();
+        ensure_gnome_backdrop();
+        gnome_opened_time_ = std::chrono::steady_clock::now();
+        gnome_opening_anim_ = true;
+        gnome_open_progress_ = 0.0f;
+        gnome_open_anim_start_ = gnome_opened_time_;
+        gnome_page_ = 0;
+        gnome_prev_page_ = 0;
+        gnome_page_anim_offset_ = 0.0f;
+        set_popup_wm_name("lunar-app-overview");
     } else if (kind == PopupKind::QuickSettings) {
         popup_w_ = kQuickW;
         popup_h_ = kQuickH;
         px = static_cast<int16_t>(panel_x_ + std::max<int>(8, static_cast<int>(width_) - popup_w_ - 10));
         py = is_bottom
-                 ? static_cast<int16_t>(panel_y_ - popup_h_ - 8)
-                 : static_cast<int16_t>(panel_y_ + height_ + 6);
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                 : static_cast<int16_t>(panel_y_ + height_ + gap_y);
         refresh_quick_status();
+        set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::ContextMenu) {
+        build_context_menu_items();
         popup_w_ = kCtxW;
-        popup_h_ = kCtxH;
+        popup_h_ = static_cast<uint16_t>(12 + ctx_items_.size() * kCtxRowH);
         const Rect mon = monitor_for_point(query_monitors(conn_, screen_), anchor_x, anchor_y);
         const int min_x = mon.x + 4;
         const int max_x = std::max<int>(min_x, mon.x + static_cast<int>(mon.width) - popup_w_ - 8);
         const int min_y = is_bottom ? (mon.y + 4) : (mon.y + height_ + 4);
-        const int max_y = std::max<int>(min_y, mon.y + static_cast<int>(mon.height) - (is_bottom ? height_ + 4 : 8) - popup_h_);
+        const int max_y = std::max<int>(min_y, mon.y + static_cast<int>(mon.height) - (is_bottom ? height_ + 14 : 8) - popup_h_);
+        const bool flip_above =
+            (is_bottom && !ctx_desktop_hint_.valid && anchor_y >= panel_y_ - 12) ||
+            (static_cast<int>(anchor_y) + static_cast<int>(popup_h_) > mon.y + static_cast<int>(mon.height) - 10);
+        const int eff_y = flip_above
+                              ? (static_cast<int>(anchor_y) - static_cast<int>(popup_h_) - 4)
+                              : static_cast<int>(anchor_y);
         px = static_cast<int16_t>(std::clamp<int>(anchor_x, min_x, max_x));
-        py = static_cast<int16_t>(std::clamp<int>(anchor_y, min_y, max_y));
+        py = static_cast<int16_t>(std::clamp<int>(eff_y, min_y, max_y));
+        set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::WallpaperPicker) {
-        popup_w_ = std::min<uint16_t>(kAppMenuW, static_cast<uint16_t>(std::max<int>(360, width_ - 20)));
-        popup_h_ = std::min<uint16_t>(kAppMenuH, static_cast<uint16_t>(std::max<int>(260, screen_height_ - height_ - 20)));
-        px = static_cast<int16_t>(panel_x_ + std::max<int>(10, (static_cast<int>(width_) - popup_w_) / 2));
+        popup_w_ = std::min<uint16_t>(kAppMenuW, static_cast<uint16_t>(std::max<int>(360, mon_w - 20)));
+        popup_h_ = std::min<uint16_t>(kAppMenuH, static_cast<uint16_t>(std::max<int>(260, screen_height_ - height_ - 28)));
+        px = static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2));
         py = is_bottom
-                 ? static_cast<int16_t>(panel_y_ - popup_h_ - 8)
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
                  : static_cast<int16_t>(panel_y_ + height_ + 10);
+        active_live_wp_ = read_active_live_wallpaper();
         wallpapers_ = collect_wallpapers();
         update_filtered_wallpapers();
+        set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::GeminiLive) {
-        refresh_live_status();
+        refresh_live_status(true);
         popup_w_ = 380;
         popup_h_ = 328;
         px = static_cast<int16_t>(panel_x_ + std::max<int>(10, static_cast<int>(width_) - popup_w_ - 12));
         py = is_bottom
-                 ? static_cast<int16_t>(panel_y_ - popup_h_ - 8)
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
                  : static_cast<int16_t>(panel_y_ + height_ + 8);
         editing_api_key_ = false;
-    } else if (kind == PopupKind::Appearance) {
-        popup_w_ = std::min<uint16_t>(648, static_cast<uint16_t>(std::max<int>(360, width_ - 20)));
-        popup_h_ = 268;
-        px = static_cast<int16_t>(panel_x_ + std::max<int>(10, (static_cast<int>(width_) - popup_w_) / 2));
+        set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::BackgroundApps) {
+        refresh_background_apps();
+        bg_scroll_offset_ = 0;
+        popup_w_ = 392;
+        const int max_h = std::max(220, std::min(436, static_cast<int>(screen_height_) - static_cast<int>(height_) - 28));
+        const int desired_h = 82 + std::max(1, static_cast<int>(bg_apps_.size())) * 48;
+        popup_h_ = static_cast<uint16_t>(std::clamp(desired_h, 190, max_h));
+        px = static_cast<int16_t>(panel_x_ + std::max<int>(10, static_cast<int>(width_) - popup_w_ - 12));
         py = is_bottom
-                 ? static_cast<int16_t>(panel_y_ - popup_h_ - 8)
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                 : static_cast<int16_t>(panel_y_ + height_ + gap_y);
+        set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::NotificationCenter) {
+        if (notify_fd_ < 0) connect_notify_daemon();
+        notify_scroll_offset_ = 0;
+        popup_w_ = 396;
+        const int avail_h = static_cast<int>(screen_height_) - static_cast<int>(height_) - 20;
+        popup_h_ = static_cast<uint16_t>(std::clamp(avail_h, 300, 760));
+        notify_target_x_ = static_cast<int16_t>(
+            primary_mon_rect_.x + std::max<int>(10, static_cast<int>(primary_mon_rect_.width) - popup_w_ - 10));
+        notify_target_y_ = is_bottom
+                               ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                               : static_cast<int16_t>(panel_y_ + height_ + gap_y);
+        px = static_cast<int16_t>(notify_target_x_ + 64);
+        py = notify_target_y_;
+        notify_slide_anim_ = true;
+        notify_slide_start_ = std::chrono::steady_clock::now();
+        if (notify_state_.unread_count > 0) {
+            send_notify_command("{\"cmd\":\"mark_read\"}");
+        }
+        set_popup_wm_name("lunar-notification-center");
+    } else if (kind == PopupKind::Appearance) {
+        popup_w_ = std::min<uint16_t>(680, static_cast<uint16_t>(std::max<int>(360, mon_w - 20)));
+        popup_h_ = std::min<uint16_t>(412, static_cast<uint16_t>(std::max<int>(320, screen_height_ - height_ - 28)));
+        px = static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2));
+        py = is_bottom
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
                  : static_cast<int16_t>(panel_y_ + height_ + 10);
+        set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::RunDialog) {
-        popup_w_ = kRunDialogW;
-        popup_h_ = kRunDialogH;
-        px = static_cast<int16_t>(panel_x_ + std::max<int>(10, (static_cast<int>(width_) - popup_w_) / 2));
+        popup_w_ = std::min<uint16_t>(kRunDialogW, static_cast<uint16_t>(std::max<int>(360, mon_w - 20)));
+        popup_h_ = std::min<uint16_t>(kRunDialogH, static_cast<uint16_t>(std::max<int>(260, screen_height_ - height_ - 32)));
+        px = static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2));
         py = static_cast<int16_t>(primary_mon_rect_.y +
-                                  std::max<int>(is_bottom ? 60 : height_ + 40,
-                                                static_cast<int>(screen_height_) / 3 - popup_h_ / 2));
+                                  std::max<int>(is_bottom ? 48 : height_ + 36,
+                                                static_cast<int>(screen_height_) / 4 - popup_h_ / 4));
         run_query_.clear();
+        update_run_suggestions();
+        set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::RunHelp) {
+        popup_w_ = std::min<uint16_t>(kRunHelpW, static_cast<uint16_t>(std::max<int>(420, mon_w - 24)));
+        popup_h_ = std::min<uint16_t>(kRunHelpH, static_cast<uint16_t>(std::max<int>(300, screen_height_ - height_ - 32)));
+        px = static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2));
+        py = static_cast<int16_t>(primary_mon_rect_.y + std::max<int>(is_bottom ? 24 : height_ + 20,
+                                                                      (static_cast<int>(screen_height_) - popup_h_) / 2));
+        run_help_scroll_ = 0;
+        set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::PowerMenu) {
+        popup_w_ = kPowerMenuW;
+        popup_h_ = kPowerMenuH;
+        px = static_cast<int16_t>(primary_mon_rect_.x + std::max<int>(10, (mon_w - popup_w_) / 2));
+        py = static_cast<int16_t>(primary_mon_rect_.y + std::max<int>(is_bottom ? 24 : height_ + 20,
+                                                                      (static_cast<int>(screen_height_) - popup_h_) / 2));
+        set_popup_wm_name("lunar-popup");
     }
 
-    if (popup_backbuf_ != XCB_PIXMAP_NONE) {
-        xcb_free_pixmap(conn_, popup_backbuf_);
+    if (popup_backbuf_ == XCB_PIXMAP_NONE || popup_backbuf_w_ != popup_w_ || popup_backbuf_h_ != popup_h_) {
+        if (popup_backbuf_ != XCB_PIXMAP_NONE) {
+            xcb_free_pixmap(conn_, popup_backbuf_);
+        }
+        popup_backbuf_ = xcb_generate_id(conn_);
+        xcb_create_pixmap(conn_, popup_depth_, popup_backbuf_, popup_win_, popup_w_, popup_h_);
+        popup_backbuf_w_ = popup_w_;
+        popup_backbuf_h_ = popup_h_;
     }
-    popup_backbuf_ = xcb_generate_id(conn_);
-    xcb_create_pixmap(conn_, screen_->root_depth, popup_backbuf_, popup_win_, popup_w_, popup_h_);
     popup_canvas_.width = popup_w_;
     popup_canvas_.height = popup_h_;
     popup_canvas_.pixels.assign(static_cast<size_t>(popup_w_) * popup_h_, 0x161a22);
+    if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
+        const uint32_t one = 1;
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
+                            lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &one);
+    }
+
+    if (compositor_active_) {
+        set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_,
+                           kind == PopupKind::GnomeAppGrid ? 0.30f : 1.0f);
+    } else {
+        set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
+    }
 
     const uint32_t vals[] = {
         static_cast<uint32_t>(static_cast<int32_t>(px)),
@@ -921,7 +2520,15 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
                              XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT |
                              XCB_CONFIG_WINDOW_STACK_MODE,
                          vals);
-    apply_rounded_shape(conn_, popup_win_, popup_w_, popup_h_, 12, 0);
+    if (compositor_active_ || kind == PopupKind::GnomeAppGrid) {
+        if (popup_has_xshape_) {
+            apply_rounded_shape(conn_, popup_win_, popup_w_, popup_h_, 0, 0);
+            popup_has_xshape_ = false;
+        }
+    } else {
+        apply_rounded_shape(conn_, popup_win_, popup_w_, popup_h_, 12, 0);
+        popup_has_xshape_ = true;
+    }
 
     xcb_map_window(conn_, popup_win_);
     redraw_popup();
@@ -948,10 +2555,24 @@ bool Panel::acquire_popup_keyboard_grab() {
 
 void Panel::close_popup() {
     if (popup_kind_ == PopupKind::None) return;
+    const bool was_ctx = (popup_kind_ == PopupKind::ContextMenu);
     popup_kind_ = PopupKind::None;
     dragging_volume_ = false;
     popup_kb_grabbed_ = false;
+    gnome_opening_anim_ = false;
+    notify_slide_anim_ = false;
+    gnome_page_anim_offset_ = 0.0f;
+    last_popup_hover_id_ = -1;
+    if (was_ctx) {
+        taskbar_ctx_target_ = TaskbarCtxTarget{};
+    }
     if (conn_ && popup_win_ != XCB_WINDOW_NONE) {
+        if (lunar_popup_open_atom_ != XCB_ATOM_NONE && screen_) {
+            const uint32_t zero = 0;
+            xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
+                                lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &zero);
+        }
+        set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
         xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
         xcb_ungrab_keyboard(conn_, XCB_CURRENT_TIME);
         xcb_unmap_window(conn_, popup_win_);
@@ -964,7 +2585,11 @@ void Panel::update_filtered_apps() {
     const std::string q = to_lower_copy(search_query_);
     const auto& all = app_registry_.apps();
     for (size_t i = 0; i < all.size(); ++i) {
-        if (active_category_ != "All" && all[i].category != active_category_) continue;
+        if (active_category_ == "Pinned") {
+            if (!is_on_desktop(taskbar_pins_, all[i].id)) continue;
+        } else if (active_category_ != "All" && all[i].category != active_category_) {
+            continue;
+        }
         if (!q.empty()) {
             const std::string n = to_lower_copy(all[i].name);
             const std::string c = to_lower_copy(all[i].comment);
@@ -975,21 +2600,39 @@ void Panel::update_filtered_apps() {
         filtered_app_indices_.push_back(i);
     }
     app_scroll_row_ = 0;
+    gnome_page_ = 0;
+    gnome_prev_page_ = 0;
+    gnome_page_anim_offset_ = 0.0f;
     selected_app_pos_ = filtered_app_indices_.empty() ? -1 : 0;
 }
 
 void Panel::handle_popup_button_press(const xcb_button_press_event_t* ev) {
     if (popup_kind_ == PopupKind::None) return;
 
-    // Click outside popup closes it cleanly
+    // Click outside popup closes it cleanly — unless double-clicking Start button into GnomeAppGrid
     if (ev->event_x < 0 || ev->event_y < 0 ||
         ev->event_x >= popup_w_ || ev->event_y >= popup_h_) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool hit_apps_btn =
+            ev->root_x >= panel_x_ + apps_hit_min_x_ &&
+            ev->root_x <= panel_x_ + apps_hit_max_x_ &&
+            ev->root_y >= panel_y_ &&
+            ev->root_y <= panel_y_ + static_cast<int>(height_);
+        if (popup_kind_ == PopupKind::AppMenu && ev->detail == XCB_BUTTON_INDEX_1 &&
+            hit_apps_btn &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_apps_btn_click_time_).count() <= 450) {
+            open_popup(PopupKind::GnomeAppGrid);
+            return;
+        }
         close_popup();
         return;
     }
 
     if (popup_kind_ == PopupKind::AppMenu) {
         handle_app_menu_click(ev->event_x, ev->event_y, ev->detail);
+    } else if (popup_kind_ == PopupKind::GnomeAppGrid) {
+        handle_gnome_app_grid_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::QuickSettings) {
         handle_quick_settings_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::ContextMenu) {
@@ -1000,10 +2643,342 @@ void Panel::handle_popup_button_press(const xcb_button_press_event_t* ev) {
         handle_wallpaper_picker_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::GeminiLive) {
         handle_gemini_live_click(ev->event_x, ev->event_y, ev->detail);
+    } else if (popup_kind_ == PopupKind::BackgroundApps) {
+        handle_background_apps_click(ev->event_x, ev->event_y, ev->detail, ev->state);
+    } else if (popup_kind_ == PopupKind::NotificationCenter) {
+        handle_notification_center_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::Appearance) {
         handle_appearance_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::RunDialog) {
         handle_run_dialog_click(ev->event_x, ev->event_y, ev->detail);
+    } else if (popup_kind_ == PopupKind::RunHelp) {
+        handle_run_help_click(ev->event_x, ev->event_y, ev->detail);
+    } else if (popup_kind_ == PopupKind::PowerMenu) {
+        handle_power_menu_click(ev->event_x, ev->event_y, ev->detail);
+    }
+    if (popup_kind_ != PopupKind::None) {
+        popup_dirty_ = true;
+    }
+}
+
+void Panel::handle_gnome_app_grid_key(const xcb_key_press_event_t* ev, xcb_keysym_t ks) {
+    const GnomeLayout gl = compute_gnome_layout();
+    const int n_apps = static_cast<int>(filtered_app_indices_.size());
+    const int total_pages = std::max(1, (n_apps + gl.per_page - 1) / gl.per_page);
+
+    if ((ev->state & XCB_MOD_MASK_CONTROL) && (ks == XK_u || ks == XK_U)) {
+        if (!search_query_.empty()) {
+            search_query_.clear();
+            update_filtered_apps();
+        }
+        return;
+    }
+
+    if (ks == XK_BackSpace) {
+        if (!search_query_.empty()) {
+            search_query_.pop_back();
+            update_filtered_apps();
+        }
+        return;
+    }
+
+    if (ks == XK_Return || ks == XK_KP_Enter) {
+        if (selected_app_pos_ >= 0 &&
+            static_cast<size_t>(selected_app_pos_) < filtered_app_indices_.size()) {
+            const DesktopApp app = app_registry_.apps()[filtered_app_indices_[selected_app_pos_]];
+            if (app.id == "zorin-appearance.desktop") {
+                open_popup(PopupKind::Appearance);
+                return;
+            }
+            close_popup();
+            AppRegistry::launch_app(app);
+        }
+        return;
+    }
+
+    if (ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+        size_t cur_i = 0;
+        for (size_t i = 0; i < kCategories.size(); ++i) {
+            if (active_category_ == kCategories[i]) { cur_i = i; break; }
+        }
+        const int step = (ev->state & XCB_MOD_MASK_SHIFT) ? -1 : 1;
+        cur_i = (cur_i + kCategories.size() + step) % kCategories.size();
+        active_category_ = kCategories[cur_i];
+        update_filtered_apps();
+        return;
+    }
+
+    if (ks == XK_Home) {
+        if (n_apps > 0) {
+            selected_app_pos_ = 0;
+            if (gnome_page_ != 0) set_gnome_page(0);
+        }
+        return;
+    }
+    if (ks == XK_End) {
+        if (n_apps > 0) {
+            selected_app_pos_ = n_apps - 1;
+            const int target_page = selected_app_pos_ / gl.per_page;
+            if (target_page != gnome_page_) set_gnome_page(target_page);
+        }
+        return;
+    }
+
+    if (ks == XK_Page_Down || ks == XK_Next) {
+        if (gnome_page_ + 1 < total_pages) {
+            set_gnome_page(gnome_page_ + 1);
+            if (n_apps > 0) {
+                selected_app_pos_ = std::min(n_apps - 1, gnome_page_ * gl.per_page);
+            }
+        }
+        return;
+    }
+    if (ks == XK_Page_Up || ks == XK_Prior) {
+        if (gnome_page_ > 0) {
+            set_gnome_page(gnome_page_ - 1);
+            if (n_apps > 0) {
+                selected_app_pos_ = gnome_page_ * gl.per_page;
+            }
+        }
+        return;
+    }
+
+    if (ks == XK_Right || ks == XK_Left || ks == XK_Down || ks == XK_Up) {
+        if (n_apps <= 0) return;
+        int next = selected_app_pos_ < 0 ? 0 : selected_app_pos_;
+        if (ks == XK_Right && next + 1 < n_apps) ++next;
+        else if (ks == XK_Left && next > 0) --next;
+        else if (ks == XK_Down && next + gl.cols < n_apps) next += gl.cols;
+        else if (ks == XK_Up && next - gl.cols >= 0) next -= gl.cols;
+        selected_app_pos_ = next;
+        const int target_page = selected_app_pos_ / gl.per_page;
+        if (target_page != gnome_page_) {
+            set_gnome_page(target_page);
+        }
+        return;
+    }
+
+    if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_4)) && ks >= 0x20 && ks <= 0x7E) {
+        if (search_query_.size() < 40) {
+            search_query_.push_back(static_cast<char>(ks));
+            update_filtered_apps();
+        }
+    }
+}
+
+void Panel::handle_gnome_app_grid_click(int16_t x, int16_t y, uint8_t button) {
+    const GnomeLayout gl = compute_gnome_layout();
+    const int n_apps = static_cast<int>(filtered_app_indices_.size());
+    const int total_pages = std::max(1, (n_apps + gl.per_page - 1) / gl.per_page);
+
+    if (button == XCB_BUTTON_INDEX_4) {
+        set_gnome_page(gnome_page_ - 1);
+        return;
+    }
+    if (button == XCB_BUTTON_INDEX_5) {
+        set_gnome_page(gnome_page_ + 1);
+        return;
+    }
+    if (button != XCB_BUTTON_INDEX_1 && button != XCB_BUTTON_INDEX_2 &&
+        button != XCB_BUTTON_INDEX_3) {
+        return;
+    }
+
+    // Top bar: workspace pills on left, Lunar Settings + Close X on right
+    if (y <= gl.top_bar_h) {
+        if (x >= popup_w_ - 42 && x <= popup_w_ - 8) {
+            close_popup();
+            return;
+        }
+        if (x >= popup_w_ - 154 && x < popup_w_ - 46) {
+            close_popup();
+            spawn_lunar_settings();
+            return;
+        }
+        if (x >= 12 && x <= 180) {
+            const uint32_t clicked_ws = static_cast<uint32_t>((x - 16) / 28);
+            if (clicked_ws < num_desktops_) {
+                send_switch_desktop(clicked_ws);
+            } else {
+                send_switch_desktop((current_desktop_ + 1) % num_desktops_);
+            }
+            return;
+        }
+        return;
+    }
+
+    // Search bar pill (click X inside pill clears search; click pill keeps open)
+    if (y >= gl.search_y && y <= gl.search_y + gl.search_h &&
+        x >= gl.search_x && x <= gl.search_x + gl.search_w) {
+        if (!search_query_.empty() && x >= gl.search_x + gl.search_w - 38) {
+            search_query_.clear();
+            update_filtered_apps();
+        }
+        return;
+    }
+
+    // Centered Category Pills
+    if (y >= gl.cat_y && y <= gl.cat_y + gl.cat_h) {
+        const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+        int total_cw = 0;
+        for (size_t i = 0; i < kCategories.size(); ++i) {
+            total_cw += f_bold.measure_text(kCategories[i], 11) + 20 + (i + 1 < kCategories.size() ? 8 : 0);
+        }
+        int cx = (popup_w_ - total_cw) / 2;
+        for (const char* cat : kCategories) {
+            const int cw = f_bold.measure_text(cat, 11) + 20;
+            if (x >= cx && x <= cx + cw) {
+                active_category_ = cat;
+                update_filtered_apps();
+                return;
+            }
+            cx += cw + 8;
+        }
+        return;
+    }
+
+    // Page arrow chevrons
+    if (total_pages > 1 &&
+        y >= gl.grid_y + gl.grid_h / 2 - 32 && y <= gl.grid_y + gl.grid_h / 2 + 32) {
+        if (x >= gl.grid_x - 66 && x < gl.grid_x - 6) {
+            set_gnome_page(gnome_page_ - 1);
+            return;
+        }
+        if (x > gl.grid_x + gl.grid_w + 6 && x <= gl.grid_x + gl.grid_w + 66) {
+            set_gnome_page(gnome_page_ + 1);
+            return;
+        }
+    }
+
+    // Paginated App Grid Tiles
+    if (x >= gl.grid_x && x < gl.grid_x + gl.grid_w &&
+        y >= gl.grid_y && y < gl.grid_y + gl.grid_h) {
+        const int col = (x - gl.grid_x) / gl.cell_w;
+        const int row = (y - gl.grid_y) / gl.cell_h;
+        if (col >= 0 && col < gl.cols && row >= 0 && row < gl.rows) {
+            const int idx = gnome_page_ * gl.per_page + row * gl.cols + col;
+            if (idx >= 0 && static_cast<size_t>(idx) < filtered_app_indices_.size()) {
+                const DesktopApp app = app_registry_.apps()[filtered_app_indices_[idx]];
+                if (button == XCB_BUTTON_INDEX_2) {
+                    toggle_taskbar_pin(app_registry_, app);
+                    taskbar_pins_ = load_taskbar_pins(app_registry_);
+                    if (active_category_ == "Pinned") {
+                        update_filtered_apps();
+                    }
+                    panel_dirty_ = true;
+                    return;
+                }
+                if (button == XCB_BUTTON_INDEX_3) {
+                    toggle_desktop_icon(app_registry_, app);
+                    desktop_icons_ = load_desktop_icons(app_registry_);
+                    send_wm_reload_desktop_icons();
+                    return;
+                }
+                if (app.id == "zorin-appearance.desktop") {
+                    open_popup(PopupKind::Appearance);
+                    return;
+                }
+                close_popup();
+                AppRegistry::launch_app(app);
+                return;
+            }
+        }
+    }
+
+    // Bottom Page Indicator Dots
+    if (total_pages > 1 && y >= gl.dots_y - 6 && y <= gl.dots_y + 16) {
+        int total_dw = (total_pages - 1) * 16 + 24;
+        int dx = (popup_w_ - total_dw) / 2;
+        for (int p = 0; p < total_pages; ++p) {
+            const int w = (p == gnome_page_) ? 24 : 8;
+            if (x >= dx - 4 && x <= dx + w + 4) {
+                set_gnome_page(p);
+                return;
+            }
+            dx += w + 8;
+        }
+        return;
+    }
+
+    // Bottom Floating GNOME Dock (Pinned Apps + Open Apps + Close Overview)
+    if (y >= gl.dock_y && y <= gl.dock_y + gl.dock_h &&
+        x >= gl.dock_x && x <= gl.dock_x + gl.dock_w) {
+        const auto open_tasks = collect_gnome_dock_open_tasks();
+        const int n_pins = static_cast<int>(taskbar_pins_.size());
+        const int n_open = static_cast<int>(open_tasks.size());
+        const int max_total = std::max(0, (gl.dock_w - 36 - gl.dock_slot) / gl.dock_slot);
+        const int vis_pins = std::min(n_pins, max_total);
+        const int vis_open = std::min(n_open, std::max(0, max_total - vis_pins));
+        const int extra_div = (vis_pins > 0 && vis_open > 0) ? 14 : 0;
+        const int content_w = (vis_pins + vis_open) * gl.dock_slot + extra_div + 14 + gl.dock_slot;
+        int ix = gl.dock_x + (gl.dock_w - content_w) / 2;
+
+        for (int i = 0; i < vis_pins; ++i) {
+            if (x >= ix && x < ix + gl.dock_slot) {
+                const DesktopApp& pin = taskbar_pins_[i];
+                if (button == XCB_BUTTON_INDEX_3) {
+                    clear_desktop_context_hint();
+                    taskbar_ctx_target_ = TaskbarCtxTarget{};
+                    taskbar_ctx_target_.valid = true;
+                    taskbar_ctx_target_.has_app = true;
+                    taskbar_ctx_target_.app = pin;
+                    taskbar_ctx_target_.title = pin.name;
+                    const int16_t ctx_x = static_cast<int16_t>(primary_mon_rect_.x + ix + gl.dock_slot / 2);
+                    const int16_t ctx_y = static_cast<int16_t>(primary_mon_rect_.y + gl.dock_y - 4);
+                    open_popup(PopupKind::ContextMenu, ctx_x, ctx_y);
+                } else if (button == XCB_BUTTON_INDEX_2) {
+                    close_popup();
+                    AppRegistry::launch_app(pin);
+                } else if (pin.id == "zorin-appearance.desktop") {
+                    open_popup(PopupKind::Appearance);
+                } else {
+                    close_popup();
+                    AppRegistry::launch_app(pin);
+                }
+                return;
+            }
+            ix += gl.dock_slot;
+        }
+        if (vis_pins > 0 && vis_open > 0) ix += 14;
+        for (int i = 0; i < vis_open; ++i) {
+            if (x >= ix && x < ix + gl.dock_slot) {
+                const TaskItem& item = task_items_[open_tasks[i]];
+                if (button == XCB_BUTTON_INDEX_3) {
+                    clear_desktop_context_hint();
+                    taskbar_ctx_target_ = TaskbarCtxTarget{};
+                    taskbar_ctx_target_.valid = true;
+                    taskbar_ctx_target_.window = item.window;
+                    taskbar_ctx_target_.wm_instance = item.wm_instance;
+                    taskbar_ctx_target_.wm_class = item.wm_class;
+                    taskbar_ctx_target_.title = item.title;
+                    if (const DesktopApp* matched = find_app_for_task(item)) {
+                        taskbar_ctx_target_.has_app = true;
+                        taskbar_ctx_target_.app = *matched;
+                    }
+                    const int16_t ctx_x = static_cast<int16_t>(primary_mon_rect_.x + ix + gl.dock_slot / 2);
+                    const int16_t ctx_y = static_cast<int16_t>(primary_mon_rect_.y + gl.dock_y - 4);
+                    open_popup(PopupKind::ContextMenu, ctx_x, ctx_y);
+                } else if (button == XCB_BUTTON_INDEX_2) {
+                    close_popup();
+                    send_close_window(item.window);
+                } else {
+                    close_popup();
+                    send_activate_window(item.window);
+                }
+                return;
+            }
+            ix += gl.dock_slot;
+        }
+        ix += 14;
+        if (x >= ix && x <= ix + gl.dock_slot) {
+            close_popup();
+        }
+        return;
+    }
+
+    // Click anywhere on empty backdrop closes GNOME Overview (stock GNOME behavior)
+    if (button == XCB_BUTTON_INDEX_1) {
+        close_popup();
     }
 }
 
@@ -1025,11 +3000,32 @@ void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
         return;
     }
 
-    // Top-right Close (X) button in App Menu header
-    if (y >= kSearchBoxY && y <= kSearchBoxY + kSearchBoxH &&
-        x >= popup_w_ - kAppPadX - 30 && x <= popup_w_ - kAppPadX) {
-        close_popup();
-        return;
+    // Bottom-right "All Apps Grid" + "Settings" pill buttons
+    if (button == XCB_BUTTON_INDEX_1 && y >= popup_h_ - 28 && y <= popup_h_ - 4) {
+        if (x >= popup_w_ - kAppPadX - 104 && x <= popup_w_ - kAppPadX) {
+            open_popup(PopupKind::GnomeAppGrid);
+            return;
+        }
+        if (x >= popup_w_ - kAppPadX - 194 && x <= popup_w_ - kAppPadX - 110) {
+            close_popup();
+            spawn_lunar_settings();
+            return;
+        }
+    }
+
+    // Clear search button or Top-right Close (X) button in App Menu header
+    if (y >= kSearchBoxY && y <= kSearchBoxY + kSearchBoxH) {
+        const int search_w = popup_w_ - 2 * kAppPadX - 36;
+        if (x >= popup_w_ - kAppPadX - 30 && x <= popup_w_ - kAppPadX) {
+            close_popup();
+            return;
+        }
+        if (!search_query_.empty() &&
+            x >= kAppPadX + search_w - 30 && x <= kAppPadX + search_w) {
+            search_query_.clear();
+            update_filtered_apps();
+            return;
+        }
     }
 
     // Category filter chip hit check
@@ -1059,7 +3055,7 @@ void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
                 if (button == XCB_BUTTON_INDEX_2) {
                     toggle_taskbar_pin(app_registry_, app);
                     taskbar_pins_ = load_taskbar_pins(app_registry_);
-                    redraw();
+                    panel_dirty_ = true;
                     return;
                 }
                 if (button == XCB_BUTTON_INDEX_3) {
@@ -1093,10 +3089,14 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
         return;
     }
 
-    // Top-right power circle button in QuickSettings header (powers off system; Exit tile logs out)
+    // Top-right power circle button & Lunar Settings button in QuickSettings header
     if (y >= 12 && y <= 44 && x >= popup_w_ - 46 && x <= popup_w_ - 14) {
+        open_popup(PopupKind::PowerMenu);
+        return;
+    }
+    if (y >= 12 && y <= 44 && x >= popup_w_ - 82 && x < popup_w_ - 48) {
         close_popup();
-        power_off_system();
+        spawn_lunar_settings();
         return;
     }
 
@@ -1147,189 +3147,524 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
     if (y >= kTileY3 && y <= kTileY3 + kTileH) {
         if (x >= kTileX1 && x <= kTileX1 + kTileW) {
             open_popup(PopupKind::Appearance);
+            return;
         } else if (x >= kTileX2 && x <= kTileX2 + kTileW) {
-            close_popup();
-            send_wm_exit();
+            open_popup(PopupKind::PowerMenu);
+            return;
         }
     }
+
+    // MPRIS Media Player controls (Prev / Play-Pause / Next)
+    if (y >= kMediaCardY && y <= kMediaCardY + kMediaCardH) {
+        const std::string osd = resolve_lunar_tool("lunar-osd-action");
+        if (x >= popup_w_ - 114 && x < popup_w_ - 82) {
+            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-prev").c_str());
+            else spawn_command("playerctl previous");
+            refresh_quick_status();
+            return;
+        }
+        if (x >= popup_w_ - 82 && x < popup_w_ - 48) {
+            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-play-pause").c_str());
+            else spawn_command("playerctl play-pause");
+            quick_status_.media_playing = !quick_status_.media_playing;
+            popup_dirty_ = true;
+            refresh_quick_status();
+            return;
+        }
+        if (x >= popup_w_ - 48 && x <= popup_w_ - 16) {
+            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-next").c_str());
+            else spawn_command("playerctl next");
+            refresh_quick_status();
+            return;
+        }
+    }
+}
+
+std::string Panel::current_display_tag() {
+    std::string tag = "0";
+    if (const char* disp_env = std::getenv("DISPLAY"); disp_env && *disp_env) {
+        std::string raw(disp_env);
+        const size_t colon = raw.find(':');
+        if (colon != std::string::npos) raw = raw.substr(colon + 1);
+        const size_t dot = raw.find('.');
+        if (dot != std::string::npos) raw.erase(dot);
+        std::string clean;
+        for (unsigned char c : raw) {
+            if (std::isalnum(c) || c == '-' || c == '_') {
+                clean.push_back(static_cast<char>(c));
+            }
+        }
+        if (!clean.empty()) tag = clean;
+    }
+    return tag;
+}
+
+Panel::DesktopCtxHint Panel::read_desktop_context_hint() const {
+    DesktopCtxHint h;
+    const std::string p = "/tmp/lunar-desktop-ctx-" + current_display_tag() + ".ini";
+    std::ifstream in(p);
+    if (!in.is_open()) return h;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = trim_copy(line.substr(0, eq));
+        const std::string v = trim_copy(line.substr(eq + 1));
+        if (k == "col") {
+            h.col = std::atoi(v.c_str());
+            h.valid = true;
+        } else if (k == "row") {
+            h.row = std::atoi(v.c_str());
+            h.valid = true;
+        } else if (k == "has_item") {
+            h.has_item = (v == "1" || v == "true");
+        } else if (k == "kind") {
+            h.kind = v;
+        } else if (k == "key") {
+            h.key = v;
+        } else if (k == "name") {
+            h.name = v;
+        } else if (k == "path") {
+            h.path = v;
+        } else if (k == "app_id") {
+            h.app_id = v;
+        }
+    }
+    return h;
+}
+
+void Panel::clear_desktop_context_hint() const {
+    const std::string p = "/tmp/lunar-desktop-ctx-" + current_display_tag() + ".ini";
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+void Panel::build_context_menu_items() {
+    ctx_items_.clear();
+    if (taskbar_ctx_target_.valid) {
+        const auto matched_wins = collect_matching_windows_for_ctx(taskbar_ctx_target_);
+        const std::string app_label = taskbar_ctx_target_.has_app
+            ? taskbar_ctx_target_.app.name
+            : (!taskbar_ctx_target_.wm_class.empty() ? taskbar_ctx_target_.wm_class : taskbar_ctx_target_.title);
+        const std::string short_lbl = app_label.size() > 18 ? (app_label.substr(0, 17) + "…") : app_label;
+
+        if (taskbar_ctx_target_.has_app) {
+            ctx_items_.push_back({"Start " + short_lbl, "tb_start", false, false});
+            const bool is_pinned = is_on_desktop(taskbar_pins_, taskbar_ctx_target_.app.id);
+            ctx_items_.push_back({is_pinned ? "Unpin from Taskbar" : "Pin to Taskbar",
+                                  "tb_toggle_pin", false, false});
+        } else {
+            ctx_items_.push_back({"Focus Window", "tb_focus", false, false});
+        }
+
+        ctx_items_.push_back({"Per-Window Scripts...", "tb_scripts", true, false});
+
+        const std::string close_lbl = matched_wins.size() > 1
+            ? ("Close All (" + std::to_string(matched_wins.size()) + " windows)")
+            : (matched_wins.size() == 1 ? "Close All (1 window)" : "Close All (0 running)");
+        ctx_items_.push_back({close_lbl, "tb_close_all", true, true});
+        return;
+    }
+
+    ctx_desktop_hint_ = read_desktop_context_hint();
+
+    if (ctx_desktop_hint_.valid && ctx_desktop_hint_.has_item) {
+        ctx_items_.push_back({"Open", "open_item", false, false});
+        if (ctx_desktop_hint_.kind == "folder" || ctx_desktop_hint_.kind == "file" ||
+            ctx_desktop_hint_.kind == "desktop") {
+            ctx_items_.push_back({"Rename...", "rename_item", false, false});
+            ctx_items_.push_back({"Delete", "delete_item", false, true});
+        } else {
+            ctx_items_.push_back({"Remove from Desktop", "unpin_desktop_app", false, true});
+        }
+        ctx_items_.push_back({"New Folder...", "new_folder", true, false});
+        ctx_items_.push_back({"New File...", "new_file", false, false});
+        ctx_items_.push_back({"Open Desktop in Files", "open_desktop", false, false});
+        ctx_items_.push_back({"Change Wallpaper...", "wallpaper", true, false});
+        ctx_items_.push_back({"Lunar Settings", "settings", false, false});
+        return;
+    }
+
+    if (ctx_desktop_hint_.valid) {
+        ctx_items_.push_back({"New Folder...", "new_folder", false, false});
+        ctx_items_.push_back({"New File...", "new_file", false, false});
+        ctx_items_.push_back({"Open Desktop in Files", "open_desktop", false, false});
+        ctx_items_.push_back({"Open Terminal Here", "terminal_desktop", false, false});
+        ctx_items_.push_back({"All Applications", "apps", true, false});
+        ctx_items_.push_back({"Change Wallpaper...", "wallpaper", false, false});
+        ctx_items_.push_back({"Appearance (6 Layouts)", "appearance", false, false});
+        ctx_items_.push_back({"Lunar Settings", "settings", false, false});
+        ctx_items_.push_back({"Display Settings", "displays", false, false});
+        ctx_items_.push_back({"Switch Workspace", "workspace", true, false});
+        ctx_items_.push_back({"Log Out", "exit", true, true});
+        return;
+    }
+
+    // Panel right-click menu
+    ctx_items_.push_back({"All Applications", "apps", false, false});
+    ctx_items_.push_back({"Change Wallpaper (48+)", "wallpaper", false, false});
+    ctx_items_.push_back({"Appearance (6 Layouts)", "appearance", false, false});
+    ctx_items_.push_back({"Lunar Settings", "settings", true, false});
+    ctx_items_.push_back({"Display Settings", "displays", false, false});
+    ctx_items_.push_back({"Open Terminal", "terminal", false, false});
+    ctx_items_.push_back({"Files (Desktop)", "open_desktop", false, false});
+    ctx_items_.push_back({"Switch Workspace", "workspace", false, false});
+    ctx_items_.push_back({"Log Out Lunar DE", "exit", true, true});
 }
 
 void Panel::handle_context_menu_click(int16_t x, int16_t y) {
     (void)x;
     const int idx = (y - 6) / kCtxRowH;
-    if (idx < 0 || static_cast<size_t>(idx) >= kCtxLabels.size()) return;
+    if (idx < 0 || static_cast<size_t>(idx) >= ctx_items_.size()) return;
 
-    switch (idx) {
-    case 0:
+    const std::string act = ctx_items_[idx].action;
+    const DesktopCtxHint hint = ctx_desktop_hint_;
+    const TaskbarCtxTarget tb_target = taskbar_ctx_target_;
+    taskbar_ctx_target_ = TaskbarCtxTarget{};
+    const std::string action_tool = shell_single_quote(resolve_lunar_tool("lunar-desktop-action"));
+
+    if (act == "tb_start") {
+        close_popup();
+        if (tb_target.has_app) {
+            if (tb_target.app.id == "zorin-appearance.desktop") {
+                open_popup(PopupKind::Appearance);
+            } else {
+                AppRegistry::launch_app(tb_target.app);
+            }
+        }
+    } else if (act == "tb_focus") {
+        close_popup();
+        if (tb_target.window != XCB_WINDOW_NONE) {
+            send_activate_window(tb_target.window);
+        }
+    } else if (act == "tb_toggle_pin") {
+        close_popup();
+        if (tb_target.has_app) {
+            toggle_taskbar_pin(app_registry_, tb_target.app);
+            taskbar_pins_ = load_taskbar_pins(app_registry_);
+            bind_tasks_to_pins();
+            panel_dirty_ = true;
+        }
+    } else if (act == "tb_scripts") {
+        close_popup();
+        const std::string tool = resolve_lunar_tool("lunar-settings");
+        if (!tool.empty()) {
+            const std::string cmd = shell_single_quote(tool) + " --page scripts";
+            spawn_command(cmd.c_str());
+        } else {
+            spawn_lunar_settings();
+        }
+    } else if (act == "tb_close_all") {
+        close_popup();
+        const auto wins = collect_matching_windows_for_ctx(tb_target);
+        for (xcb_window_t w : wins) {
+            send_close_window(w);
+        }
+    } else if (act == "apps") {
         open_popup(PopupKind::AppMenu);
-        break;
-    case 1:
+    } else if (act == "wallpaper") {
         open_popup(PopupKind::WallpaperPicker);
-        break;
-    case 2:
+    } else if (act == "appearance") {
         open_popup(PopupKind::Appearance);
-        break;
-    case 3:
+    } else if (act == "settings") {
+        close_popup();
+        spawn_lunar_settings();
+    } else if (act == "displays") {
         close_popup();
         spawn_display_settings();
-        break;
-    case 4:
+    } else if (act == "terminal") {
         close_popup();
         spawn_terminal();
-        break;
-    case 5:
+    } else if (act == "terminal_desktop") {
         close_popup();
-        spawn_command("nautilus");
-        break;
-    case 6:
+        const std::string ddir = resolve_desktop_dir();
+        if (!ddir.empty()) {
+            const std::string lterm = resolve_lunar_tool("lunar-terminal");
+            const std::string cmd = !lterm.empty()
+                ? (shell_single_quote(lterm) + " --workdir " + shell_single_quote(ddir))
+                : ("cd " + shell_single_quote(ddir) + " && x-terminal-emulator");
+            spawn_command(cmd.c_str());
+        } else {
+            spawn_terminal();
+        }
+    } else if (act == "open_desktop") {
         close_popup();
-        spawn_command("gnome-control-center");
-        break;
-    case 7:
+        const std::string cmd = action_tool + " open-desktop";
+        spawn_command(cmd.c_str());
+    } else if (act == "new_folder" || act == "new_file") {
         close_popup();
-        send_switch_desktop((current_desktop_ + 1) % num_desktops_);
-        break;
-    case 8:
+        std::string cmd = action_tool + (act == "new_folder" ? " new-folder" : " new-file");
+        if (hint.valid && hint.col >= 0 && hint.row >= 0 && !hint.has_item) {
+            cmd += " --col " + std::to_string(hint.col) + " --row " + std::to_string(hint.row);
+        }
+        spawn_command(cmd.c_str());
+    } else if (act == "rename_item") {
         close_popup();
-        send_wm_exit();
-        break;
-    default:
-        break;
-    }
-}
-
-void Panel::refresh_quick_status() {
-    // Audio volume & mute via pactl
-    const std::string vol_str = run_capture_first_line(
-        "pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%'");
-    if (!vol_str.empty()) {
-        quick_status_.volume_pct = std::clamp(std::atoi(vol_str.c_str()), 0, 100);
-    }
-    const std::string mute_str = run_capture_first_line(
-        "pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null");
-    quick_status_.muted = (mute_str.find("yes") != std::string::npos);
-
-    // Wi-Fi status via nmcli
-    const std::string radio = run_capture_first_line("nmcli radio wifi 2>/dev/null");
-    quick_status_.wifi_enabled = (radio != "disabled");
-    const std::string ssid = run_capture_first_line(
-        "nmcli -t -f TYPE,STATE,CONNECTION dev 2>/dev/null | awk -F: '$1==\"wifi\" && $2==\"connected\" {print $3; exit}'");
-    if (!ssid.empty()) {
-        quick_status_.wifi_connected = true;
-        quick_status_.wifi_name = ssid;
-    } else {
-        quick_status_.wifi_connected = false;
-        quick_status_.wifi_name = quick_status_.wifi_enabled ? "Disconnected" : "Wi-Fi Off";
-    }
-
-    // Battery or AC Power
-    quick_status_.power_label = "AC Power";
-    std::error_code ec;
-    if (std::filesystem::exists("/sys/class/power_supply", ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator("/sys/class/power_supply", ec)) {
-            const std::string fname = entry.path().filename().string();
-            if (fname.rfind("BAT", 0) == 0) {
-                std::ifstream cap(entry.path() / "capacity");
-                int pct = 0;
-                if (cap >> pct) {
-                    quick_status_.power_label = "Battery " + std::to_string(pct) + "%";
+        if (!hint.path.empty()) {
+            const std::string cmd = action_tool + " rename --path " + shell_single_quote(hint.path);
+            spawn_command(cmd.c_str());
+        }
+    } else if (act == "delete_item") {
+        close_popup();
+        if (!hint.path.empty()) {
+            const std::string cmd = action_tool + " delete --path " + shell_single_quote(hint.path);
+            spawn_command(cmd.c_str());
+        }
+    } else if (act == "open_item") {
+        close_popup();
+        const auto items = load_desktop_items(app_registry_);
+        for (const auto& di : items) {
+            if (di.key == hint.key) {
+                if ((di.kind == DesktopItemKind::PinnedApp || di.kind == DesktopItemKind::DesktopEntry) &&
+                    di.app.id == "zorin-appearance.desktop") {
+                    open_popup(PopupKind::Appearance);
+                } else {
+                    open_desktop_item(di);
                 }
                 break;
             }
         }
+    } else if (act == "unpin_desktop_app") {
+        close_popup();
+        for (const auto& app : app_registry_.apps()) {
+            if (app.id == hint.app_id) {
+                toggle_desktop_icon(app_registry_, app);
+                send_wm_reload_desktop_icons();
+                break;
+            }
+        }
+    } else if (act == "workspace") {
+        close_popup();
+        send_switch_desktop((current_desktop_ + 1) % num_desktops_);
+    } else if (act == "exit") {
+        close_popup();
+        send_wm_exit();
     }
 }
 
+void Panel::refresh_quick_status() {
+    if (!quick_async_ || quick_async_->pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    const std::shared_ptr<QuickAsyncState> state = quick_async_;
+    const uint64_t req_gen = state->gen.load(std::memory_order_acquire);
+    std::thread([state, req_gen]() {
+        QuickStatus qs;
+        FILE* pipe = popen(
+            "{ echo \"$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%')\";"
+            "  echo \"$(pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | head -n1)\";"
+            "  echo \"$(nmcli radio wifi 2>/dev/null | head -n1)\";"
+            "  echo \"$(nmcli -t -f TYPE,STATE,CONNECTION dev 2>/dev/null | awk -F: '$1==\"wifi\" && $2==\"connected\" {print $3; exit}')\";"
+            "  echo \"$(playerctl metadata --format '{{status}}|{{playerName}}|{{title}}|{{artist}}' 2>/dev/null | head -n1)\";"
+            "}",
+            "r");
+        std::array<std::string, 5> lines{};
+        if (pipe) {
+            char buf[512]{};
+            for (int i = 0; i < 5 && std::fgets(buf, sizeof(buf), pipe); ++i) {
+                std::string s(buf);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                lines[i] = std::move(s);
+            }
+            pclose(pipe);
+        }
+
+        if (!lines[0].empty()) {
+            qs.volume_pct = std::clamp(std::atoi(lines[0].c_str()), 0, 100);
+        }
+        qs.muted = (lines[1].find("yes") != std::string::npos);
+
+        qs.wifi_enabled = (lines[2] != "disabled");
+        if (!lines[3].empty()) {
+            qs.wifi_connected = true;
+            qs.wifi_name = lines[3];
+        } else {
+            qs.wifi_connected = false;
+            qs.wifi_name = qs.wifi_enabled ? "Disconnected" : "Wi-Fi Off";
+        }
+
+        if (!lines[4].empty()) {
+            const size_t p1 = lines[4].find('|');
+            const size_t p2 = (p1 == std::string::npos) ? std::string::npos : lines[4].find('|', p1 + 1);
+            const size_t p3 = (p2 == std::string::npos) ? std::string::npos : lines[4].find('|', p2 + 1);
+            if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos) {
+                const std::string st = lines[4].substr(0, p1);
+                qs.media_player = lines[4].substr(p1 + 1, p2 - p1 - 1);
+                qs.media_title = lines[4].substr(p2 + 1, p3 - p2 - 1);
+                qs.media_artist = lines[4].substr(p3 + 1);
+                qs.media_playing = (st == "Playing");
+                qs.media_active = (st == "Playing" || st == "Paused" || !qs.media_title.empty());
+            }
+        }
+
+        qs.power_label = "AC Power";
+        std::error_code ec;
+        if (std::filesystem::exists("/sys/class/power_supply", ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator("/sys/class/power_supply", ec)) {
+                const std::string fname = entry.path().filename().string();
+                if (fname.rfind("BAT", 0) == 0) {
+                    std::ifstream cap(entry.path() / "capacity");
+                    int pct = 0;
+                    if (cap >> pct) {
+                        qs.power_label = "Battery " + std::to_string(pct) + "%";
+                    }
+                    break;
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(state->mtx);
+            state->result = std::move(qs);
+            state->result_gen = req_gen;
+        }
+        state->ready.store(true, std::memory_order_release);
+        state->pending.store(false, std::memory_order_release);
+    }).detach();
+}
+
 void Panel::set_system_volume(int pct) {
+    if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
     quick_status_.volume_pct = std::clamp(pct, 0, 100);
-    const std::string cmd =
-        "pactl set-sink-volume @DEFAULT_SINK@ " + std::to_string(quick_status_.volume_pct) +
-        "% >/dev/null 2>&1 &";
-    std::system(cmd.c_str());
+    const std::string pct_arg = std::to_string(quick_status_.volume_pct) + "%";
+    spawn_argv_detached({"pactl", "set-sink-volume", "@DEFAULT_SINK@", pct_arg.c_str(), nullptr});
 }
 
 void Panel::toggle_system_mute() {
+    if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
     quick_status_.muted = !quick_status_.muted;
-    std::system("pactl set-sink-mute @DEFAULT_SINK@ toggle >/dev/null 2>&1 &");
+    spawn_argv_detached({"pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle", nullptr});
 }
 
 void Panel::toggle_wifi() {
+    if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
     const bool next_on = !quick_status_.wifi_enabled;
     quick_status_.wifi_enabled = next_on;
     if (!next_on) {
         quick_status_.wifi_connected = false;
         quick_status_.wifi_name = "Wi-Fi Off";
-        std::system("nmcli radio wifi off >/dev/null 2>&1 &");
+        spawn_argv_detached({"nmcli", "radio", "wifi", "off", nullptr});
     } else {
         quick_status_.wifi_name = "Connecting...";
-        std::system("nmcli radio wifi on >/dev/null 2>&1 &");
+        spawn_argv_detached({"nmcli", "radio", "wifi", "on", nullptr});
     }
 }
 
 void Panel::redraw_popup() {
     if (popup_kind_ == PopupKind::None || popup_backbuf_ == XCB_PIXMAP_NONE) return;
 
-    std::fill(popup_canvas_.pixels.begin(), popup_canvas_.pixels.end(), 0x161a22);
+    if (popup_kind_ == PopupKind::GnomeAppGrid) {
+        draw_gnome_app_grid();
+    } else {
+        std::fill(popup_canvas_.pixels.begin(), popup_canvas_.pixels.end(), 0x161a22);
 
-    if (popup_kind_ == PopupKind::AppMenu) {
-        draw_app_menu();
-    } else if (popup_kind_ == PopupKind::QuickSettings) {
-        draw_quick_settings();
-    } else if (popup_kind_ == PopupKind::ContextMenu) {
-        draw_context_menu();
-    } else if (popup_kind_ == PopupKind::WallpaperPicker) {
-        draw_wallpaper_picker();
-    } else if (popup_kind_ == PopupKind::GeminiLive) {
-        draw_gemini_live();
-    } else if (popup_kind_ == PopupKind::Appearance) {
-        draw_appearance();
-    } else if (popup_kind_ == PopupKind::RunDialog) {
-        draw_run_dialog();
+        if (popup_kind_ == PopupKind::AppMenu) {
+            draw_app_menu();
+        } else if (popup_kind_ == PopupKind::QuickSettings) {
+            draw_quick_settings();
+        } else if (popup_kind_ == PopupKind::ContextMenu) {
+            draw_context_menu();
+        } else if (popup_kind_ == PopupKind::WallpaperPicker) {
+            draw_wallpaper_picker();
+        } else if (popup_kind_ == PopupKind::GeminiLive) {
+            draw_gemini_live();
+        } else if (popup_kind_ == PopupKind::BackgroundApps) {
+            draw_background_apps();
+        } else if (popup_kind_ == PopupKind::NotificationCenter) {
+            draw_notification_center();
+        } else if (popup_kind_ == PopupKind::Appearance) {
+            draw_appearance();
+        } else if (popup_kind_ == PopupKind::RunDialog) {
+            draw_run_dialog();
+        } else if (popup_kind_ == PopupKind::RunHelp) {
+            draw_run_help();
+        } else if (popup_kind_ == PopupKind::PowerMenu) {
+            draw_power_menu();
+        }
+
+        stroke_rounded_rect_aa(popup_canvas_, 0.5f, 0.5f,
+                               static_cast<float>(popup_w_ - 1),
+                               static_cast<float>(popup_h_ - 1),
+                               11.5f, 1.0f, 0x334155, 0.85f);
     }
 
-    stroke_rounded_rect_aa(popup_canvas_, 0.5f, 0.5f,
-                           static_cast<float>(popup_w_ - 1),
-                           static_cast<float>(popup_h_ - 1),
-                           11.5f, 1.0f, 0x334155, 0.85f);
-
-    upload_pixels_to_pixmap(conn_, screen_, popup_backbuf_, popup_w_, popup_h_, popup_canvas_.pixels);
+    if (popup_depth_ == 32) {
+        const bool use_glass =
+            (popup_kind_ == PopupKind::GnomeAppGrid && gnome_live_glass_active_);
+        fill_argb32_premul_buffer(popup_canvas_.pixels, popup_argb_buf_, use_glass,
+                                  0x080c16u, 148);
+        popup_shm_.upload_subrect(conn_, screen_, popup_backbuf_, popup_gc_,
+                                  popup_w_, popup_h_, 0, 0, 0, 0, popup_w_, popup_h_,
+                                  popup_argb_buf_, popup_depth_);
+    } else {
+        popup_shm_.upload(conn_, screen_, popup_backbuf_, popup_gc_,
+                          popup_w_, popup_h_, popup_canvas_.pixels);
+    }
     xcb_copy_area(conn_, popup_backbuf_, popup_win_, popup_gc_, 0, 0, 0, 0, popup_w_, popup_h_);
 }
 
 void Panel::draw_app_menu() {
     const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
     const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+
+    // Subtle glass header backdrop + hairline divider above app grid
+    fill_rect_alpha(popup_canvas_, 0, 0, popup_w_, kGridTopY - 4, 0xffffff, 0.025f);
+    fill_rect_alpha(popup_canvas_, kAppPadX, kGridTopY - 4,
+                    popup_w_ - 2 * kAppPadX, 1, 0xffffff, 0.08f);
 
     // Search input bar (leave room on right for Close 'X' button)
     const int search_w = popup_w_ - 2 * kAppPadX - 36;
     fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kAppPadX), static_cast<float>(kSearchBoxY),
                          static_cast<float>(search_w), static_cast<float>(kSearchBoxH),
-                         8.0f, 0x222834, 1.0f);
+                         9.0f, 0x202736, 1.0f);
+    stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(kAppPadX) + 0.5f,
+                           static_cast<float>(kSearchBoxY) + 0.5f,
+                           static_cast<float>(search_w - 1), static_cast<float>(kSearchBoxH - 1),
+                           8.5f, 1.0f,
+                           !search_query_.empty() ? acc : 0x334155,
+                           !search_query_.empty() ? 0.85f : 0.65f);
+
     // Magnifier icon inside search box
-    stroke_circle_aa(popup_canvas_, kAppPadX + 16.0f, kSearchBoxY + 15.0f, 5.0f, 1.6f, 0x9ca3af, 0.9f);
+    stroke_circle_aa(popup_canvas_, kAppPadX + 16.0f, kSearchBoxY + 15.0f, 5.0f, 1.6f,
+                     !search_query_.empty() ? acc : 0x9ca3af, 0.95f);
     draw_line_aa(popup_canvas_, kAppPadX + 19.5f, kSearchBoxY + 18.5f,
-                 kAppPadX + 23.5f, kSearchBoxY + 22.5f, 1.8f, 0x9ca3af, 0.9f);
+                 kAppPadX + 23.5f, kSearchBoxY + 22.5f, 1.8f,
+                 !search_query_.empty() ? acc : 0x9ca3af, 0.95f);
 
     if (search_query_.empty()) {
         f_reg.draw_text(popup_canvas_, kAppPadX + 34, kSearchBoxY + 22,
-                        "Type to search Zorin OS applications...", 13, 0x9ca3af);
+                        "Search applications...", 13, 0x9ca3af);
     } else {
-        f_bold.draw_text(popup_canvas_, kAppPadX + 34, kSearchBoxY + 22,
-                         search_query_ + "_", 13, 0xf3f4f6);
+        const std::string q_disp = ellipsize(f_bold, search_query_ + "|", 13, search_w - 110);
+        f_bold.draw_text(popup_canvas_, kAppPadX + 34, kSearchBoxY + 22, q_disp, 13, 0xf3f4f6);
     }
 
     const std::string count_str = std::to_string(filtered_app_indices_.size()) + " apps";
     const int cw_count = f_reg.measure_text(count_str, 11);
-    f_reg.draw_text(popup_canvas_, kAppPadX + search_w - cw_count - 12,
+    const int count_right = search_query_.empty() ? (kAppPadX + search_w - 12)
+                                                  : (kAppPadX + search_w - 34);
+    f_reg.draw_text(popup_canvas_, count_right - cw_count,
                     kSearchBoxY + 21, count_str, 11, 0x9ca3af);
+
+    // Clickable 'x' clear pill when search query is non-empty
+    if (!search_query_.empty()) {
+        const float clr_x = static_cast<float>(kAppPadX + search_w - 15);
+        const float clr_y = static_cast<float>(kSearchBoxY) + static_cast<float>(kSearchBoxH) * 0.5f;
+        const bool clr_hov = (last_popup_hover_id_ == 401);
+        fill_circle_aa(popup_canvas_, clr_x, clr_y, 9.5f, clr_hov ? 0x475569 : 0x2b3446, 1.0f);
+        draw_line_aa(popup_canvas_, clr_x - 3.0f, clr_y - 3.0f, clr_x + 3.0f, clr_y + 3.0f,
+                     1.4f, 0xe2e8f0, 0.95f);
+        draw_line_aa(popup_canvas_, clr_x + 3.0f, clr_y - 3.0f, clr_x - 3.0f, clr_y + 3.0f,
+                     1.4f, 0xe2e8f0, 0.95f);
+    }
 
     // Top-right Close (X) button
     {
         const float cx = static_cast<float>(popup_w_ - kAppPadX - 13);
         const float cy = static_cast<float>(kSearchBoxY + kSearchBoxH / 2);
-        const bool hov = (popup_hover_x_ >= popup_w_ - kAppPadX - 30 &&
-                          popup_hover_y_ >= kSearchBoxY &&
-                          popup_hover_y_ <= kSearchBoxY + kSearchBoxH);
+        const bool hov = (last_popup_hover_id_ == 100);
         fill_circle_aa(popup_canvas_, cx, cy, 13.0f, hov ? 0xef4444 : 0x262d3b, 1.0f);
         const uint32_t xcol = hov ? 0xffffff : 0xcbd5e1;
         draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.6f, xcol, 0.95f);
@@ -1342,9 +3677,11 @@ void Panel::draw_app_menu() {
         const bool is_active = (active_category_ == cat);
         const int chip_w = f_bold.measure_text(cat, 11) + 18;
         if (cx + chip_w > popup_w_ - kAppPadX) break;
+        const bool chip_hov = (popup_hover_y_ >= kCatRowY && popup_hover_y_ <= kCatRowY + kCatRowH &&
+                               popup_hover_x_ >= cx && popup_hover_x_ <= cx + chip_w);
         fill_rounded_rect_aa(popup_canvas_, static_cast<float>(cx), static_cast<float>(kCatRowY),
                              static_cast<float>(chip_w), static_cast<float>(kCatRowH),
-                             13.0f, is_active ? 0x2563eb : 0x232936, 1.0f);
+                             13.0f, is_active ? acc_fill : (chip_hov ? 0x2b3447 : 0x202736), 1.0f);
         f_bold.draw_text(popup_canvas_, cx + 9, kCatRowY + 17, cat, 11,
                          is_active ? 0xffffff : 0xcbd5e1);
         cx += chip_w + 6;
@@ -1374,30 +3711,45 @@ void Panel::draw_app_menu() {
                                      static_cast<float>(ty + 4),
                                      static_cast<float>(kCellW - 8),
                                      static_cast<float>(kCellH - 8),
-                                     10.0f, hovered ? 0x2a3548 : 0x222a38, 1.0f);
+                                     10.0f, hovered ? 0x293448 : 0x202837, 1.0f);
                 stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(tx + 4.5f),
                                        static_cast<float>(ty + 4.5f),
                                        static_cast<float>(kCellW - 9),
                                        static_cast<float>(kCellH - 9),
-                                       10.0f, 1.0f, hovered ? 0x38bdf8 : 0x475569, 0.85f);
+                                       10.0f, 1.0f, hovered ? acc : 0x475569, 0.88f);
+            } else {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx + 4),
+                                     static_cast<float>(ty + 4),
+                                     static_cast<float>(kCellW - 8),
+                                     static_cast<float>(kCellH - 8),
+                                     10.0f, 0xffffff, 0.025f);
             }
 
             if (pinned_bar) {
                 fill_circle_aa(popup_canvas_, static_cast<float>(tx + 14),
-                               static_cast<float>(ty + 14), 4.0f, 0x34d399, 0.95f);
+                               static_cast<float>(ty + 14), 3.8f, 0x34d399, 0.95f);
             }
             if (pinned_desktop) {
                 fill_circle_aa(popup_canvas_, static_cast<float>(tx + kCellW - 14),
-                               static_cast<float>(ty + 14), 4.0f, 0x38bdf8, 0.95f);
+                               static_cast<float>(ty + 14), 3.8f, acc, 0.95f);
             }
 
             const int icon_x = tx + (kCellW - kIconSize) / 2;
-            const int icon_y = ty + 12;
+            const int icon_y = ty + 10;
+            fill_circle_aa(popup_canvas_,
+                           static_cast<float>(icon_x) + static_cast<float>(kIconSize) * 0.5f,
+                           static_cast<float>(icon_y) + static_cast<float>(kIconSize) * 0.5f,
+                           static_cast<float>(kIconSize) * 0.56f,
+                           0xffffff, hovered ? 0.11f : 0.045f);
             app_registry_.draw_app_icon(popup_canvas_, app, icon_x, icon_y, kIconSize, f_bold);
 
-            const std::string label = ellipsize(f_reg, app.name, 12, kCellW - 18);
-            const int lw = f_reg.measure_text(label, 12);
-            f_reg.draw_text(popup_canvas_, tx + (kCellW - lw) / 2, ty + 74, label, 12, 0xf1f5f9);
+            const auto lines = f_reg.wrap_text_lines(app.name, 11, kCellW - 14, 2);
+            int line_y = (lines.size() > 1) ? (ty + 70) : (ty + 74);
+            for (const auto& ln : lines) {
+                const int lw = f_reg.measure_text(ln, 11);
+                f_reg.draw_text(popup_canvas_, tx + (kCellW - lw) / 2, line_y, ln, 11, 0xf1f5f9);
+                line_y += 13;
+            }
         }
     }
 
@@ -1414,32 +3766,522 @@ void Panel::draw_app_menu() {
                              thumb_y, 4.0f, thumb_h, 2.0f, 0x64748b, 0.85f);
     }
 
-    // Subtle footer hint or hovered app description
-    std::string footer = "Left: Launch  |  Right: Desktop Icon  |  Middle: Pin to Taskbar";
+    // Footer bar + Settings pill + All Apps Grid pill
+    fill_rect_alpha(popup_canvas_, kAppPadX, popup_h_ - 34, popup_w_ - 2 * kAppPadX, 1, 0xffffff, 0.07f);
+
+    const int set_btn_w = 84;
+    const int set_btn_x = popup_w_ - kAppPadX - 194;
+    const int set_btn_y = popup_h_ - 27;
+    const bool set_btn_hov = (last_popup_hover_id_ == 402);
+    fill_rounded_rect_aa(popup_canvas_, static_cast<float>(set_btn_x), static_cast<float>(set_btn_y),
+                         static_cast<float>(set_btn_w), 21.0f, 10.5f,
+                         set_btn_hov ? 0x334155 : 0x202736, 1.0f);
+    stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(set_btn_x) + 0.5f,
+                           static_cast<float>(set_btn_y) + 0.5f,
+                           static_cast<float>(set_btn_w - 1), 20.0f, 10.0f, 1.0f,
+                           set_btn_hov ? acc : 0x334155, 0.9f);
+    const std::string sb_lbl = "Settings";
+    const int sb_tw = f_bold.measure_text(sb_lbl, 10);
+    f_bold.draw_text(popup_canvas_, set_btn_x + (set_btn_w - sb_tw) / 2, set_btn_y + 14,
+                     sb_lbl, 10, set_btn_hov ? 0xffffff : 0xcbd5e1);
+
+    const int grid_btn_w = 104;
+    const int grid_btn_x = popup_w_ - kAppPadX - grid_btn_w;
+    const int grid_btn_y = popup_h_ - 27;
+    const bool grid_btn_hov = (last_popup_hover_id_ == 400);
+    fill_rounded_rect_aa(popup_canvas_, static_cast<float>(grid_btn_x), static_cast<float>(grid_btn_y),
+                         static_cast<float>(grid_btn_w), 21.0f, 10.5f,
+                         grid_btn_hov ? acc_fill : 0x222938, 1.0f);
+    stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(grid_btn_x) + 0.5f,
+                           static_cast<float>(grid_btn_y) + 0.5f,
+                           static_cast<float>(grid_btn_w - 1), 20.0f, 10.0f, 1.0f,
+                           grid_btn_hov ? acc : 0x334155, 0.9f);
+    const std::string gb_lbl = "All Apps Grid";
+    const int gb_tw = f_bold.measure_text(gb_lbl, 10);
+    f_bold.draw_text(popup_canvas_, grid_btn_x + (grid_btn_w - gb_tw) / 2, grid_btn_y + 14,
+                     gb_lbl, 10, grid_btn_hov ? 0xffffff : 0x93c5fd);
+
+    const int max_footer_w = std::max(80, set_btn_x - kAppPadX - 10);
+    std::string footer = "Left: Launch  |  Right: Desktop  |  Middle: Pin";
     const int inspect_idx = (hovered_app_idx >= 0) ? hovered_app_idx : selected_app_pos_;
     if (inspect_idx >= 0 && static_cast<size_t>(inspect_idx) < filtered_app_indices_.size()) {
         const DesktopApp& happ = app_registry_.apps()[filtered_app_indices_[inspect_idx]];
         if (!happ.comment.empty()) {
-            footer = ellipsize(f_reg, happ.name + " - " + happ.comment + "  (Middle-click: Pin to Taskbar)",
-                               11, popup_w_ - 2 * kAppPadX);
+            footer = ellipsize(f_reg, happ.name + " - " + happ.comment, 11, max_footer_w);
         }
     }
+    footer = ellipsize(f_reg, footer, 11, max_footer_w);
     f_reg.draw_text(popup_canvas_, kAppPadX, popup_h_ - 12, footer, 11, 0x94a3b8);
+}
+
+void Panel::draw_gnome_app_grid_page(const GnomeLayout& gl, int page, int offset_x,
+                                     int y_shift, int clip_x0, int clip_x1) {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+
+    const int n_apps = static_cast<int>(filtered_app_indices_.size());
+    const int start_idx = page * gl.per_page;
+    for (int r = 0; r < gl.rows; ++r) {
+        for (int c = 0; c < gl.cols; ++c) {
+            const int idx = start_idx + r * gl.cols + c;
+            if (idx < 0 || idx >= n_apps) return;
+
+            const int tx = gl.grid_x + c * gl.cell_w + offset_x;
+            const int ty = gl.grid_y + r * gl.cell_h + y_shift;
+            if (tx + gl.cell_w <= clip_x0 || tx >= clip_x1) continue;
+
+            const bool hovered = (offset_x == 0 &&
+                                  popup_hover_x_ >= tx && popup_hover_x_ < tx + gl.cell_w &&
+                                  popup_hover_y_ >= ty && popup_hover_y_ < ty + gl.cell_h);
+            const bool selected = (idx == selected_app_pos_);
+            const DesktopApp& app = app_registry_.apps()[filtered_app_indices_[idx]];
+            const bool pinned_bar = is_on_desktop(taskbar_pins_, app.id);
+            const bool pinned_desktop = is_on_desktop(desktop_icons_, app.id);
+
+            const int card_pad = 6;
+            const int card_w = gl.cell_w - 2 * card_pad;
+            const int card_h = gl.cell_h - 2 * card_pad;
+            fill_rounded_rect_aa(popup_canvas_,
+                                 static_cast<float>(tx + card_pad),
+                                 static_cast<float>(ty + card_pad),
+                                 static_cast<float>(card_w),
+                                 static_cast<float>(card_h),
+                                 18.0f, 0xffffff, hovered ? 0.16f : (selected ? 0.10f : 0.04f));
+            if (hovered || selected) {
+                stroke_rounded_rect_aa(popup_canvas_,
+                                       static_cast<float>(tx + card_pad) + 0.5f,
+                                       static_cast<float>(ty + card_pad) + 0.5f,
+                                       static_cast<float>(card_w - 1),
+                                       static_cast<float>(card_h - 1),
+                                       18.0f, 1.1f,
+                                       hovered ? acc : 0x64748b,
+                                       hovered ? 0.78f : 0.45f);
+            } else {
+                stroke_rounded_rect_aa(popup_canvas_,
+                                       static_cast<float>(tx + card_pad) + 0.5f,
+                                       static_cast<float>(ty + card_pad) + 0.5f,
+                                       static_cast<float>(card_w - 1),
+                                       static_cast<float>(card_h - 1),
+                                       18.0f, 1.0f, 0xffffff, 0.06f);
+            }
+
+            if (pinned_bar) {
+                fill_circle_aa(popup_canvas_, static_cast<float>(tx + card_pad + 12),
+                               static_cast<float>(ty + card_pad + 12), 3.6f, 0x34d399, 0.95f);
+            }
+            if (pinned_desktop) {
+                fill_circle_aa(popup_canvas_, static_cast<float>(tx + gl.cell_w - card_pad - 12),
+                               static_cast<float>(ty + card_pad + 12), 3.6f, acc, 0.95f);
+            }
+
+            const int icon_x = tx + (gl.cell_w - gl.icon_sz) / 2;
+            const int icon_y = ty + (gl.cell_h >= 148 ? 16 : 13) - (hovered ? 3 : 0);
+            fill_circle_aa(popup_canvas_,
+                           static_cast<float>(icon_x) + static_cast<float>(gl.icon_sz) * 0.5f,
+                           static_cast<float>(icon_y) + static_cast<float>(gl.icon_sz) * 0.5f,
+                           static_cast<float>(gl.icon_sz) * 0.55f,
+                           0xffffff, hovered ? 0.12f : 0.045f);
+            app_registry_.draw_app_icon(popup_canvas_, app, icon_x, icon_y, gl.icon_sz, f_bold);
+
+            const auto lines = f_reg.wrap_text_lines(app.name, 13, card_w - 12, 2);
+            int line_y = icon_y + gl.icon_sz + 18;
+            for (const auto& ln : lines) {
+                const int lw = f_reg.measure_text(ln, 13);
+                const int lx = tx + (gl.cell_w - lw) / 2;
+                f_reg.draw_text(popup_canvas_, lx + 1, line_y + 1, ln, 13, 0x050811);
+                f_reg.draw_text(popup_canvas_, lx, line_y, ln, 13, 0xf8fafc);
+                line_y += 17;
+            }
+        }
+    }
+}
+
+void Panel::draw_gnome_app_grid() {
+    ensure_gnome_backdrop();
+    if (gnome_bg_cache_.pixels.size() == popup_canvas_.pixels.size()) {
+        std::copy_n(gnome_bg_cache_.pixels.begin(), popup_canvas_.pixels.size(),
+                    popup_canvas_.pixels.begin());
+    } else {
+        std::fill(popup_canvas_.pixels.begin(), popup_canvas_.pixels.end(), 0x0d121f);
+    }
+
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const GnomeLayout gl = compute_gnome_layout();
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+
+    const float ease = (gnome_opening_anim_ && !compositor_active_)
+        ? (1.0f - std::pow(1.0f - gnome_open_progress_, 3.0f))
+        : 1.0f;
+    const int grid_y_shift = static_cast<int>(std::lround((1.0f - ease) * 28.0f));
+    const int dock_y_shift = static_cast<int>(std::lround((1.0f - ease) * 22.0f));
+
+    // 1. Top GNOME Bar Strip (Workspaces left, Clock center, Lunar Settings + Close X right)
+    fill_rect_alpha(popup_canvas_, 0, 0, popup_w_, gl.top_bar_h, 0x050811, 0.48f);
+    fill_rect_alpha(popup_canvas_, 0, gl.top_bar_h - 1, popup_w_, 1, 0xffffff, 0.09f);
+    {
+        for (uint32_t i = 0; i < num_desktops_; ++i) {
+            const int px = 16 + static_cast<int>(i) * 28;
+            const int py = (gl.top_bar_h - 20) / 2;
+            const bool active = (i == current_desktop_);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py),
+                                 24.0f, 20.0f, 10.0f,
+                                 active ? acc_fill : 0xffffff, active ? 0.94f : 0.12f);
+            const std::string ws_lbl = std::to_string(i + 1);
+            const int wsw = f_bold.measure_text(ws_lbl, 10);
+            f_bold.draw_text(popup_canvas_, px + (24 - wsw) / 2, py + 14,
+                             ws_lbl, 10, active ? 0xffffff : 0xdbeafe);
+        }
+
+        const std::string clock_str = last_clock_.empty() ? format_clock() : last_clock_;
+        const int cw = f_bold.measure_text(clock_str, 13);
+        f_bold.draw_text(popup_canvas_, (static_cast<int>(popup_w_) - cw) / 2,
+                         gl.top_bar_h / 2 + 5, clock_str, 13, 0xf8fafc);
+
+        // Lunar Settings pill button [popup_w_ - 154 .. popup_w_ - 46]
+        const int sb_x = static_cast<int>(popup_w_) - 154;
+        const int sb_w = 108;
+        const int sb_y = (gl.top_bar_h - 22) / 2;
+        const bool sb_hov = (last_popup_hover_id_ == 12);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(sb_x), static_cast<float>(sb_y),
+                             static_cast<float>(sb_w), 22.0f, 11.0f,
+                             sb_hov ? acc_fill : 0xffffff, sb_hov ? 0.92f : 0.12f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(sb_x) + 0.5f,
+                               static_cast<float>(sb_y) + 0.5f,
+                               static_cast<float>(sb_w - 1), 21.0f, 10.5f, 1.0f,
+                               sb_hov ? acc : 0xffffff, sb_hov ? 0.9f : 0.18f);
+        const std::string slbl = "Lunar Settings";
+        const int stw = f_bold.measure_text(slbl, 10);
+        f_bold.draw_text(popup_canvas_, sb_x + (sb_w - stw) / 2, sb_y + 15,
+                         slbl, 10, sb_hov ? 0xffffff : 0xe2e8f0);
+
+        const float cx = static_cast<float>(popup_w_ - 22);
+        const float cy = static_cast<float>(gl.top_bar_h) * 0.5f;
+        const bool close_hov = (last_popup_hover_id_ == 10);
+        fill_circle_aa(popup_canvas_, cx, cy, 11.0f, close_hov ? 0xef4444 : 0x262d3b, 0.92f);
+        draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.5f, 0xf1f5f9, 0.95f);
+        draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.5f, 0xf1f5f9, 0.95f);
+    }
+
+    // 2. Centered GNOME Frosted Search Pill
+    {
+        const int sy = gl.search_y + grid_y_shift;
+        const float r = static_cast<float>(gl.search_h) * 0.5f;
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(gl.search_x), static_cast<float>(sy),
+                             static_cast<float>(gl.search_w), static_cast<float>(gl.search_h),
+                             r, 0x1e2536, 0.92f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(gl.search_x) + 0.5f,
+                               static_cast<float>(sy) + 0.5f,
+                               static_cast<float>(gl.search_w - 1),
+                               static_cast<float>(gl.search_h - 1),
+                               r - 0.5f, 1.2f,
+                               !search_query_.empty() ? acc : 0x64748b,
+                               !search_query_.empty() ? 0.92f : 0.48f);
+
+        const float mag_cy = static_cast<float>(sy) + r - 1.5f;
+        stroke_circle_aa(popup_canvas_, static_cast<float>(gl.search_x) + 21.0f, mag_cy,
+                         5.5f, 1.7f, !search_query_.empty() ? acc : 0x94a3b8, 0.95f);
+        draw_line_aa(popup_canvas_, static_cast<float>(gl.search_x) + 25.0f, mag_cy + 4.0f,
+                     static_cast<float>(gl.search_x) + 29.5f, mag_cy + 8.5f, 1.9f,
+                     !search_query_.empty() ? acc : 0x94a3b8, 0.95f);
+
+        if (search_query_.empty()) {
+            f_reg.draw_text(popup_canvas_, gl.search_x + 42, sy + gl.search_h / 2 + 5,
+                            "Type to search apps...", 14, 0x94a3b8);
+            const std::string cnt = std::to_string(filtered_app_indices_.size()) + " apps";
+            const int cw = f_reg.measure_text(cnt, 11);
+            f_reg.draw_text(popup_canvas_, gl.search_x + gl.search_w - cw - 18,
+                            sy + gl.search_h / 2 + 4, cnt, 11, 0x64748b);
+        } else {
+            const std::string q_disp = ellipsize(f_bold, search_query_ + "|", 14, gl.search_w - 86);
+            f_bold.draw_text(popup_canvas_, gl.search_x + 42, sy + gl.search_h / 2 + 5,
+                             q_disp, 14, 0xf8fafc);
+            const float clr_x = static_cast<float>(gl.search_x + gl.search_w - 22);
+            const float clr_y = static_cast<float>(sy) + r;
+            fill_circle_aa(popup_canvas_, clr_x, clr_y, 10.0f, last_popup_hover_id_ == 11 ? 0x475569 : 0x334155, 0.95f);
+            draw_line_aa(popup_canvas_, clr_x - 3.5f, clr_y - 3.5f, clr_x + 3.5f, clr_y + 3.5f, 1.4f, 0xe2e8f0, 0.95f);
+            draw_line_aa(popup_canvas_, clr_x + 3.5f, clr_y - 3.5f, clr_x - 3.5f, clr_y + 3.5f, 1.4f, 0xe2e8f0, 0.95f);
+        }
+    }
+
+    // 3. Centered Category Filter Pills
+    {
+        const int cy_row = gl.cat_y + grid_y_shift;
+        int total_cw = 0;
+        for (size_t i = 0; i < kCategories.size(); ++i) {
+            total_cw += f_bold.measure_text(kCategories[i], 11) + 20 + (i + 1 < kCategories.size() ? 8 : 0);
+        }
+        int cx = (static_cast<int>(popup_w_) - total_cw) / 2;
+        for (const char* cat : kCategories) {
+            const int cw = f_bold.measure_text(cat, 11) + 20;
+            const bool active = (active_category_ == cat);
+            const bool hov = (popup_hover_y_ >= cy_row && popup_hover_y_ <= cy_row + gl.cat_h &&
+                              popup_hover_x_ >= cx && popup_hover_x_ <= cx + cw);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(cx), static_cast<float>(cy_row),
+                                 static_cast<float>(cw), static_cast<float>(gl.cat_h),
+                                 14.0f, active ? acc_fill : (hov ? 0x334155 : 0xffffff),
+                                 active ? 0.96f : (hov ? 0.85f : 0.09f));
+            f_bold.draw_text(popup_canvas_, cx + 10, cy_row + 18, cat, 11,
+                             active ? 0xffffff : 0xdbeafe);
+            cx += cw + 8;
+        }
+    }
+
+    // 4. Paginated App Grid (+ smooth horizontal slide transition)
+    const int n_apps = static_cast<int>(filtered_app_indices_.size());
+    const int total_pages = std::max(1, (n_apps + gl.per_page - 1) / gl.per_page);
+    const int clip_x0 = std::max(0, gl.grid_x - 16);
+    const int clip_x1 = std::min<int>(popup_w_, gl.grid_x + gl.grid_w + 16);
+
+    if (n_apps == 0) {
+        const std::string empty_msg = "No applications matching \"" + search_query_ + "\"";
+        const int ew = f_reg.measure_text(empty_msg, 15);
+        f_reg.draw_text(popup_canvas_, (static_cast<int>(popup_w_) - ew) / 2,
+                        gl.grid_y + gl.grid_h / 2 + grid_y_shift, empty_msg, 15, 0x94a3b8);
+    } else if (std::fabs(gnome_page_anim_offset_) > 0.5f) {
+        const int dir = (gnome_page_ > gnome_prev_page_) ? 1 : -1;
+        const int in_off = static_cast<int>(std::lround(gnome_page_anim_offset_));
+        const int out_off = in_off - dir * (gl.grid_w + 80);
+        draw_gnome_app_grid_page(gl, gnome_prev_page_, out_off, grid_y_shift, clip_x0, clip_x1);
+        draw_gnome_app_grid_page(gl, gnome_page_, in_off, grid_y_shift, clip_x0, clip_x1);
+
+        // Cleanly scissor left & right outside the grid clip band using cached backdrop
+        if (gnome_bg_cache_.pixels.size() == popup_canvas_.pixels.size()) {
+            const int sy0 = std::max(gl.top_bar_h, gl.grid_y + grid_y_shift - 8);
+            const int sy1 = std::min<int>(popup_h_, gl.grid_y + gl.grid_h + grid_y_shift + 8);
+            for (int py = sy0; py < sy1; ++py) {
+                const uint32_t* bg_row = gnome_bg_cache_.pixels.data() + static_cast<size_t>(py) * popup_w_;
+                uint32_t* dst_row = popup_canvas_.pixels.data() + static_cast<size_t>(py) * popup_w_;
+                if (clip_x0 > 0) std::copy_n(bg_row, clip_x0, dst_row);
+                if (clip_x1 < popup_w_) std::copy_n(bg_row + clip_x1, popup_w_ - clip_x1, dst_row + clip_x1);
+            }
+        }
+    } else {
+        draw_gnome_app_grid_page(gl, gnome_page_, 0, grid_y_shift, clip_x0, clip_x1);
+    }
+
+    // Left/Right page chevrons
+    if (total_pages > 1) {
+        const float ch_y = static_cast<float>(gl.grid_y + gl.grid_h / 2 + grid_y_shift);
+        if (gnome_page_ > 0 && gl.grid_x >= 50) {
+            const float lx = static_cast<float>(gl.grid_x - 38);
+            const bool lhov = (last_popup_hover_id_ == 20);
+            fill_circle_aa(popup_canvas_, lx, ch_y, 20.0f, lhov ? 0x334155 : 0x1e2536, lhov ? 0.90f : 0.65f);
+            draw_line_aa(popup_canvas_, lx + 4.0f, ch_y - 7.0f, lx - 4.0f, ch_y, 2.2f, 0xf8fafc, 0.95f);
+            draw_line_aa(popup_canvas_, lx - 4.0f, ch_y, lx + 4.0f, ch_y + 7.0f, 2.2f, 0xf8fafc, 0.95f);
+        }
+        if (gnome_page_ + 1 < total_pages && gl.grid_x + gl.grid_w + 50 <= popup_w_) {
+            const float rx = static_cast<float>(gl.grid_x + gl.grid_w + 38);
+            const bool rhov = (last_popup_hover_id_ == 21);
+            fill_circle_aa(popup_canvas_, rx, ch_y, 20.0f, rhov ? 0x334155 : 0x1e2536, rhov ? 0.90f : 0.65f);
+            draw_line_aa(popup_canvas_, rx - 4.0f, ch_y - 7.0f, rx + 4.0f, ch_y, 2.2f, 0xf8fafc, 0.95f);
+            draw_line_aa(popup_canvas_, rx + 4.0f, ch_y, rx - 4.0f, ch_y + 7.0f, 2.2f, 0xf8fafc, 0.95f);
+        }
+
+        // Bottom Page Indicator Dots
+        const int dy = gl.dots_y + grid_y_shift;
+        const int total_dw = (total_pages - 1) * 16 + 24;
+        int dx = (static_cast<int>(popup_w_) - total_dw) / 2;
+        for (int p = 0; p < total_pages; ++p) {
+            if (p == gnome_page_) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(dx), static_cast<float>(dy),
+                                     24.0f, 8.0f, 4.0f, acc, 0.98f);
+                dx += 32;
+            } else {
+                fill_circle_aa(popup_canvas_, static_cast<float>(dx) + 4.0f,
+                               static_cast<float>(dy) + 4.0f, 4.0f, 0xffffff, 0.35f);
+                dx += 16;
+            }
+        }
+    }
+
+    // 5. Bottom Floating GNOME Glass Dock + Hover Tooltip Pill
+    std::string dock_tooltip;
+    int dock_tooltip_cx = 0;
+    {
+        const int dy = gl.dock_y + dock_y_shift;
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(gl.dock_x), static_cast<float>(dy),
+                             static_cast<float>(gl.dock_w), static_cast<float>(gl.dock_h),
+                             22.0f, 0x0e131e, 0.88f);
+        fill_rect_alpha(popup_canvas_, gl.dock_x + 20, dy + 1, gl.dock_w - 40, 1, 0xffffff, 0.14f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(gl.dock_x) + 0.5f,
+                               static_cast<float>(dy) + 0.5f,
+                               static_cast<float>(gl.dock_w - 1),
+                               static_cast<float>(gl.dock_h - 1),
+                               22.0f, 1.0f, 0xffffff, 0.18f);
+
+        auto is_pin_running = [&](const DesktopApp& pin) -> bool {
+            for (const auto& t : task_items_) {
+                if (match_task_to_pin_score(t, pin) > 0) return true;
+            }
+            return false;
+        };
+
+        const auto open_tasks = collect_gnome_dock_open_tasks();
+        const int n_pins = static_cast<int>(taskbar_pins_.size());
+        const int n_open = static_cast<int>(open_tasks.size());
+        const int max_total = std::max(0, (gl.dock_w - 36 - gl.dock_slot) / gl.dock_slot);
+        const int vis_pins = std::min(n_pins, max_total);
+        const int vis_open = std::min(n_open, std::max(0, max_total - vis_pins));
+        const int extra_div = (vis_pins > 0 && vis_open > 0) ? 14 : 0;
+        const int content_w = (vis_pins + vis_open) * gl.dock_slot + extra_div + 14 + gl.dock_slot;
+        int ix = gl.dock_x + (gl.dock_w - content_w) / 2;
+
+        for (int i = 0; i < vis_pins; ++i) {
+            const DesktopApp& pin = taskbar_pins_[i];
+            const bool hov = (popup_hover_y_ >= gl.dock_y && popup_hover_y_ <= gl.dock_y + gl.dock_h &&
+                              popup_hover_x_ >= ix && popup_hover_x_ < ix + gl.dock_slot);
+            if (hov) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(ix + 2),
+                                     static_cast<float>(dy + 4),
+                                     static_cast<float>(gl.dock_slot - 4),
+                                     static_cast<float>(gl.dock_h - 10),
+                                     14.0f, 0xffffff, 0.16f);
+                dock_tooltip = pin.name;
+                dock_tooltip_cx = ix + gl.dock_slot / 2;
+            }
+            const int icon_x = ix + (gl.dock_slot - gl.dock_icon) / 2;
+            const int icon_y = dy + (gl.dock_h - gl.dock_icon) / 2 - (hov ? 3 : 2);
+            app_registry_.draw_app_icon(popup_canvas_, pin, icon_x, icon_y, gl.dock_icon, f_bold);
+            if (is_pin_running(pin)) {
+                fill_circle_aa(popup_canvas_, static_cast<float>(ix + gl.dock_slot * 0.5f),
+                               static_cast<float>(dy + gl.dock_h - 6), 2.5f, acc, 0.96f);
+            }
+            ix += gl.dock_slot;
+        }
+
+        if (vis_pins > 0 && vis_open > 0) {
+            fill_rect_alpha(popup_canvas_, ix + 6, dy + 14, 1, gl.dock_h - 28, 0xffffff, 0.16f);
+            ix += 14;
+        }
+
+        for (int i = 0; i < vis_open; ++i) {
+            const TaskItem& item = task_items_[open_tasks[i]];
+            const bool hov = (popup_hover_y_ >= gl.dock_y && popup_hover_y_ <= gl.dock_y + gl.dock_h &&
+                              popup_hover_x_ >= ix && popup_hover_x_ < ix + gl.dock_slot);
+            const bool is_act = (item.window == active_window_ && !item.minimized);
+            if (hov || is_act) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(ix + 2),
+                                     static_cast<float>(dy + 4),
+                                     static_cast<float>(gl.dock_slot - 4),
+                                     static_cast<float>(gl.dock_h - 10),
+                                     14.0f, 0xffffff, hov ? 0.18f : 0.09f);
+            }
+            if (hov) {
+                dock_tooltip = item.title.empty() ? item.wm_class : item.title;
+                dock_tooltip_cx = ix + gl.dock_slot / 2;
+            }
+            const int icon_x = ix + (gl.dock_slot - gl.dock_icon) / 2;
+            const int icon_y = dy + (gl.dock_h - gl.dock_icon) / 2 - (hov ? 3 : 2);
+            if (const DesktopApp* matched = find_app_for_task(item)) {
+                app_registry_.draw_app_icon(popup_canvas_, *matched, icon_x, icon_y, gl.dock_icon, f_bold);
+            } else {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(icon_x), static_cast<float>(icon_y),
+                                     static_cast<float>(gl.dock_icon), static_cast<float>(gl.dock_icon),
+                                     10.0f, 0x334155, 0.92f);
+                const std::string initial = !item.wm_class.empty()
+                    ? std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(item.wm_class[0]))))
+                    : (!item.title.empty()
+                           ? std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(item.title[0]))))
+                           : "W");
+                const int iw = f_bold.measure_text(initial, 16);
+                f_bold.draw_text(popup_canvas_, icon_x + (gl.dock_icon - iw) / 2,
+                                 icon_y + gl.dock_icon / 2 + 6, initial, 16, 0xf8fafc);
+            }
+            fill_circle_aa(popup_canvas_, static_cast<float>(ix + gl.dock_slot * 0.5f),
+                           static_cast<float>(dy + gl.dock_h - 6), is_act ? 3.0f : 2.3f,
+                           item.minimized ? 0x94a3b8 : acc, 0.96f);
+            ix += gl.dock_slot;
+        }
+
+        // Divider + Show Apps active close pill
+        fill_rect_alpha(popup_canvas_, ix + 6, dy + 14, 1, gl.dock_h - 28, 0xffffff, 0.18f);
+        ix += 14;
+        const bool show_hov = (popup_hover_y_ >= gl.dock_y && popup_hover_y_ <= gl.dock_y + gl.dock_h &&
+                               popup_hover_x_ >= ix && popup_hover_x_ <= ix + gl.dock_slot);
+        if (show_hov) {
+            dock_tooltip = "Close Overview";
+            dock_tooltip_cx = ix + gl.dock_slot / 2;
+        }
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(ix + 4),
+                             static_cast<float>(dy + (gl.dock_h - gl.dock_icon - 8) / 2),
+                             static_cast<float>(gl.dock_slot - 8),
+                             static_cast<float>(gl.dock_icon + 8),
+                             14.0f, show_hov ? acc : acc_fill, 0.95f);
+        const float gx0 = static_cast<float>(ix) + gl.dock_slot * 0.5f - 7.0f;
+        const float gy0 = static_cast<float>(dy) + gl.dock_h * 0.5f - 7.0f;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                fill_circle_aa(popup_canvas_, gx0 + c * 7.0f, gy0 + r * 7.0f,
+                               1.8f, 0xffffff, 0.96f);
+            }
+        }
+    }
+
+    if (!dock_tooltip.empty()) {
+        const std::string tip = ellipsize(f_bold, dock_tooltip, 11, 200);
+        const int tip_w = f_bold.measure_text(tip, 11) + 20;
+        const int tip_x = std::clamp(dock_tooltip_cx - tip_w / 2, 12, std::max(12, static_cast<int>(popup_w_) - tip_w - 12));
+        const int tip_y = std::max(gl.top_bar_h + 6, gl.dock_y + dock_y_shift - 29);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tip_x), static_cast<float>(tip_y),
+                             static_cast<float>(tip_w), 22.0f, 11.0f, 0x0b101b, 0.94f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(tip_x) + 0.5f,
+                               static_cast<float>(tip_y) + 0.5f,
+                               static_cast<float>(tip_w - 1), 21.0f, 10.5f, 1.0f, acc, 0.55f);
+        f_bold.draw_text(popup_canvas_, tip_x + 10, tip_y + 15, tip, 11, 0xf8fafc);
+    }
+
+    if (popup_h_ >= 760) {
+        std::string hint = "Left: Launch  |  Middle: Pin to Dock  |  Right: Desktop  |  Scroll/Arrows: Pages  |  Esc: Close";
+        const int hov_app_pos = (last_popup_hover_id_ >= 1000)
+            ? (gnome_page_ * gl.per_page + (last_popup_hover_id_ - 1000))
+            : selected_app_pos_;
+        if (hov_app_pos >= 0 && static_cast<size_t>(hov_app_pos) < filtered_app_indices_.size()) {
+            const DesktopApp& ha = app_registry_.apps()[filtered_app_indices_[hov_app_pos]];
+            if (!ha.comment.empty()) {
+                hint = ha.name + "  -  " + ha.comment;
+            }
+        }
+        hint = ellipsize(f_reg, hint, 11, static_cast<int>(popup_w_) - 48);
+        const int hw = f_reg.measure_text(hint, 11);
+        f_reg.draw_text(popup_canvas_, (static_cast<int>(popup_w_) - hw) / 2,
+                        popup_h_ - 7, hint, 11, 0x94a3b8);
+    }
 }
 
 void Panel::draw_quick_settings() {
     const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
     const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
 
-    // Header: user@host + power label + exit button
+    // Header: user@host + power label + Lunar Settings button + exit button
     const char* user = std::getenv("USER");
     const std::string header = std::string(user ? user : "lunar") + "  |  " + quick_status_.power_label;
     f_bold.draw_text(popup_canvas_, kQsPad, 33, header, 13, 0xf1f5f9);
 
+    // Top-right Lunar Settings circle button [popup_w_ - 82 .. popup_w_ - 48]
+    {
+        const float set_cx = static_cast<float>(popup_w_ - 65);
+        const float set_cy = 28.0f;
+        const bool set_hover = (last_popup_hover_id_ == 11);
+        fill_circle_aa(popup_canvas_, set_cx, set_cy, 15.0f, set_hover ? acc_fill : 0x262d3b, 1.0f);
+        stroke_circle_aa(popup_canvas_, set_cx, set_cy, 4.4f, 1.6f, 0xf8fafc, 0.95f);
+        for (int a = 0; a < 6; ++a) {
+            const float rad = static_cast<float>(a) * 1.0471975f;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            draw_line_aa(popup_canvas_, set_cx + c * 5.3f, set_cy + s * 5.3f,
+                         set_cx + c * 7.6f, set_cy + s * 7.6f, 1.8f, 0xf8fafc, 0.95f);
+        }
+    }
+
     // Top-right Power / Exit circle button
     const float pwr_cx = static_cast<float>(popup_w_ - 30);
     const float pwr_cy = 28.0f;
-    const bool pwr_hover = (popup_hover_x_ >= popup_w_ - 46 && popup_hover_y_ <= 44);
+    const bool pwr_hover = (last_popup_hover_id_ == 10);
     fill_circle_aa(popup_canvas_, pwr_cx, pwr_cy, 15.0f, pwr_hover ? 0xdc2626 : 0x262d3b, 1.0f);
     draw_arc_aa(popup_canvas_, pwr_cx, pwr_cy + 0.5f, 5.2f, -55.0f, 180.0f, 1.6f, 0xf8fafc, 0.95f);
     draw_arc_aa(popup_canvas_, pwr_cx, pwr_cy + 0.5f, 5.2f, -180.0f, -125.0f, 1.6f, 0xf8fafc, 0.95f);
@@ -1466,7 +4308,7 @@ void Panel::draw_quick_settings() {
     const float fill_w = (static_cast<float>(quick_status_.volume_pct) / 100.0f) * kSliderW;
     fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kSliderX), track_y,
                          std::max(5.0f, fill_w), 5.0f, 2.5f,
-                         quick_status_.muted ? 0x64748b : 0x38bdf8, 1.0f);
+                         quick_status_.muted ? 0x64748b : acc, 1.0f);
     fill_circle_aa(popup_canvas_, static_cast<float>(kSliderX) + fill_w, scy, 7.0f, 0xf8fafc, 1.0f);
 
     const std::string pct_str = quick_status_.muted ? "Mute" : (std::to_string(quick_status_.volume_pct) + "%");
@@ -1477,35 +4319,224 @@ void Panel::draw_quick_settings() {
                          const std::string& title, const std::string& sub) {
         const bool hov = (popup_hover_x_ >= tx && popup_hover_x_ <= tx + tw &&
                           popup_hover_y_ >= ty && popup_hover_y_ <= ty + th);
-        uint32_t bg = active ? (hov ? 0x3b82f6 : 0x2563eb) : (hov ? 0x2b3344 : 0x212734);
+        uint32_t bg = active ? (hov ? acc : acc_fill) : (hov ? 0x2b3344 : 0x212734);
         fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx), static_cast<float>(ty),
                              static_cast<float>(tw), static_cast<float>(th), 12.0f, bg, 1.0f);
+        if (hov) {
+            stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(tx) + 0.5f,
+                                   static_cast<float>(ty) + 0.5f,
+                                   static_cast<float>(tw - 1), static_cast<float>(th - 1),
+                                   11.5f, 1.0f, acc, 0.65f);
+        }
         f_bold.draw_text(popup_canvas_, tx + 14, ty + 23, title, 12, 0xf8fafc);
         const std::string sub_el = ellipsize(f_reg, sub, 11, tw - 24);
         f_reg.draw_text(popup_canvas_, tx + 14, ty + 40, sub_el, 11,
-                        active ? 0xdbeafe : 0x94a3b8);
+                        active ? 0xe2e8f0 : 0x94a3b8);
     };
 
     draw_tile(kTileX1, kTileY1, kTileW, kTileH, quick_status_.wifi_enabled,
               "Wi-Fi", quick_status_.wifi_name);
     draw_tile(kTileX2, kTileY1, kTileW, kTileH, false,
-              "Wallpaper", "32 free & cycle");
+              "Wallpaper", "48 PNG & cycle");
     draw_tile(kTileX1, kTileY2, kTileW, kTileH, false,
-              "Applications", "All Zorin OS apps");
+              "Applications", "Browse all apps");
     draw_tile(kTileX2, kTileY2, kTileW, kTileH, false,
               "Terminal", "Open shell");
     draw_tile(kTileX1, kTileY3, kTileW, kTileH, false,
-              "Appearance",
-              bar_layout_ == BarLayout::Taskbar
-                  ? "Taskbar (Bottom)"
-                  : (bar_layout_ == BarLayout::TaskbarTop ? "Taskbar (Top)" : "Top Bar"));
+              "Appearance", layout_display_name(bar_layout_));
     draw_tile(kTileX2, kTileY3, kTileW, kTileH, false,
-              "Exit Lunar DE", "Quit session");
+              "Power Menu", "Lock, Sleep, Reboot");
+
+    // MPRIS Now Playing card
+    {
+        const int mx = kQsPad;
+        const int my = kMediaCardY;
+        const int mw = popup_w_ - 2 * kQsPad;
+        const int mh = kMediaCardH;
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(mx), static_cast<float>(my),
+                             static_cast<float>(mw), static_cast<float>(mh), 12.0f, 0x1e2432, 1.0f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(mx) + 0.5f, static_cast<float>(my) + 0.5f,
+                               static_cast<float>(mw - 1), static_cast<float>(mh - 1), 11.5f, 1.0f,
+                               quick_status_.media_playing ? acc : 0x334155,
+                               quick_status_.media_playing ? 0.55f : 0.45f);
+
+        const int text_max_w = mw - 122;
+        if (quick_status_.media_active) {
+            const std::string player_lbl = quick_status_.media_player.empty()
+                ? (quick_status_.media_playing ? "PLAYING" : "PAUSED")
+                : (quick_status_.media_player + (quick_status_.media_playing ? " · Playing" : " · Paused"));
+            f_bold.draw_text(popup_canvas_, mx + 12, my + 20,
+                             ellipsize(f_bold, player_lbl, 10, text_max_w), 10,
+                             quick_status_.media_playing ? acc : 0x94a3b8);
+            const std::string title = quick_status_.media_title.empty() ? "Unknown Track" : quick_status_.media_title;
+            f_bold.draw_text(popup_canvas_, mx + 12, my + 40,
+                             ellipsize(f_bold, title, 12, text_max_w), 12, 0xf8fafc);
+            const std::string artist = quick_status_.media_artist.empty() ? "Media Player" : quick_status_.media_artist;
+            f_reg.draw_text(popup_canvas_, mx + 12, my + 58,
+                            ellipsize(f_reg, artist, 11, text_max_w), 11, 0x94a3b8);
+        } else {
+            f_bold.draw_text(popup_canvas_, mx + 12, my + 31, "No Media Playing", 12, 0xcbd5e1);
+            f_reg.draw_text(popup_canvas_, mx + 12, my + 50,
+                            ellipsize(f_reg, "Spotify, browser, or player", 11, text_max_w), 11, 0x64748b);
+        }
+
+        // Prev / Play-Pause / Next circular buttons
+        const float bcy = static_cast<float>(my + mh / 2);
+        const float prev_cx = static_cast<float>(popup_w_ - 98);
+        const float play_cx = static_cast<float>(popup_w_ - 65);
+        const float next_cx = static_cast<float>(popup_w_ - 32);
+
+        fill_circle_aa(popup_canvas_, prev_cx, bcy, 13.0f,
+                       last_popup_hover_id_ == 30 ? 0x334155 : 0x262d3b, 1.0f);
+        f_bold.draw_text(popup_canvas_, static_cast<int>(prev_cx) - 6, static_cast<int>(bcy) + 4, "<<", 10, 0xf1f5f9);
+
+        fill_circle_aa(popup_canvas_, play_cx, bcy, 15.0f,
+                       last_popup_hover_id_ == 31 ? acc : (quick_status_.media_playing ? acc_fill : 0x334155), 1.0f);
+        const char* play_lbl = quick_status_.media_playing ? "||" : ">";
+        f_bold.draw_text(popup_canvas_, static_cast<int>(play_cx) - (quick_status_.media_playing ? 4 : 3),
+                         static_cast<int>(bcy) + 4, play_lbl, 11, 0xffffff);
+
+        fill_circle_aa(popup_canvas_, next_cx, bcy, 13.0f,
+                       last_popup_hover_id_ == 32 ? 0x334155 : 0x262d3b, 1.0f);
+        f_bold.draw_text(popup_canvas_, static_cast<int>(next_cx) - 6, static_cast<int>(bcy) + 4, ">>", 10, 0xf1f5f9);
+    }
+}
+
+void Panel::draw_power_menu() {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+
+    f_bold.draw_text(popup_canvas_, 18, 33, "Power & Session", 14, 0xf8fafc);
+    const bool close_hov = (last_popup_hover_id_ == 10);
+    fill_circle_aa(popup_canvas_, static_cast<float>(popup_w_ - 24), 26.0f, 12.0f,
+                   close_hov ? 0x334155 : 0x242a38, 1.0f);
+    f_bold.draw_text(popup_canvas_, popup_w_ - 28, 30, "x", 11, 0xe2e8f0);
+
+    struct PowerAction {
+        const char* title;
+        const char* subtitle;
+        bool danger;
+    };
+    static constexpr std::array<PowerAction, 5> kActions = {{
+        {"Lock Screen", "Super+L · PAM glass lock", false},
+        {"Sleep", "Suspend PC to RAM", false},
+        {"Log Out", "End Lunar DE session", false},
+        {"Restart", "Reboot computer", false},
+        {"Shut Down", "Power off system", true},
+    }};
+
+    for (size_t i = 0; i < kActions.size(); ++i) {
+        const int ry = kPowerRowY + static_cast<int>(i) * kPowerRowH;
+        const bool hov = (last_popup_hover_id_ == 20 + static_cast<int>(i));
+        const uint32_t bg = hov ? (kActions[i].danger ? 0x991b1b : acc_fill) : 0x202634;
+        fill_rounded_rect_aa(popup_canvas_, 14.0f, static_cast<float>(ry + 2),
+                             static_cast<float>(popup_w_ - 28), static_cast<float>(kPowerRowH - 6),
+                             10.0f, bg, 1.0f);
+        const uint32_t title_col = (kActions[i].danger && !hov) ? 0xfca5a5 : 0xf8fafc;
+        f_bold.draw_text(popup_canvas_, 26, ry + 18, kActions[i].title, 12, title_col);
+        f_reg.draw_text(popup_canvas_, 26, ry + 32, kActions[i].subtitle, 10,
+                        hov ? 0xe2e8f0 : 0x94a3b8);
+    }
+}
+
+void Panel::handle_power_menu_click(int16_t x, int16_t y, uint8_t button) {
+    if (button != XCB_BUTTON_INDEX_1) return;
+    if (x >= popup_w_ - 36 && y <= 36) {
+        close_popup();
+        return;
+    }
+    if (y < kPowerRowY) return;
+    const int idx = (y - kPowerRowY) / kPowerRowH;
+    if (idx < 0 || idx >= 5) return;
+    close_popup();
+    if (idx == 0) {
+        const std::string tool = resolve_lunar_tool("lunar-lock");
+        if (!tool.empty()) spawn_command(shell_single_quote(tool).c_str());
+    } else if (idx == 1) {
+        spawn_command("systemctl suspend");
+    } else if (idx == 2) {
+        send_wm_exit();
+    } else if (idx == 3) {
+        spawn_command("systemctl reboot");
+    } else if (idx == 4) {
+        power_off_system();
+    }
+}
+
+bool Panel::refresh_tray_items() {
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    const std::string path = (xdg && *xdg ? std::string(xdg) : "/tmp") + "/lunar-tray.json";
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (!tray_items_.empty()) {
+            tray_items_.clear();
+            last_tray_mtime_ = 0;
+            return true;
+        }
+        return false;
+    }
+    if (st.st_mtime == last_tray_mtime_) {
+        return false;
+    }
+    last_tray_mtime_ = st.st_mtime;
+
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto extract_str = [](const std::string& obj, const char* key) -> std::string {
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t pos = obj.find(pat);
+        if (pos == std::string::npos) return {};
+        pos = obj.find(':', pos + pat.size());
+        if (pos == std::string::npos) return {};
+        pos = obj.find('"', pos + 1);
+        if (pos == std::string::npos) return {};
+        ++pos;
+        std::string out;
+        while (pos < obj.size()) {
+            char c = obj[pos++];
+            if (c == '\\' && pos < obj.size()) {
+                out.push_back(obj[pos++]);
+            } else if (c == '"') {
+                break;
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
+
+    std::vector<TrayItem> next;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t lb = raw.find('{', pos);
+        if (lb == std::string::npos) break;
+        size_t rb = raw.find('}', lb);
+        if (rb == std::string::npos) break;
+        const std::string obj = raw.substr(lb, rb - lb + 1);
+        TrayItem ti;
+        ti.service = extract_str(obj, "service");
+        ti.path = extract_str(obj, "path");
+        ti.id = extract_str(obj, "id");
+        ti.title = extract_str(obj, "title");
+        ti.icon = extract_str(obj, "icon");
+        if (!ti.service.empty()) {
+            next.push_back(std::move(ti));
+        }
+        pos = rb + 1;
+    }
+
+    tray_items_ = std::move(next);
+    return true;
 }
 
 void Panel::draw_context_menu() {
     const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
-    for (size_t i = 0; i < kCtxLabels.size(); ++i) {
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+    for (size_t i = 0; i < ctx_items_.size(); ++i) {
+        const auto& item = ctx_items_[i];
         const int ry = 6 + static_cast<int>(i) * kCtxRowH;
         const bool hov = (popup_hover_x_ >= 0 && popup_hover_x_ < popup_w_ &&
                           popup_hover_y_ >= ry && popup_hover_y_ < ry + kCtxRowH);
@@ -1513,12 +4544,13 @@ void Panel::draw_context_menu() {
             fill_rounded_rect_aa(popup_canvas_, 6.0f, static_cast<float>(ry + 2),
                                  static_cast<float>(popup_w_ - 12),
                                  static_cast<float>(kCtxRowH - 4),
-                                 6.0f, i + 1 == kCtxLabels.size() ? 0x991b1b : 0x2563eb, 0.95f);
+                                 6.0f, item.danger ? 0x991b1b : acc_fill, 0.95f);
         }
-        if (i + 1 == kCtxLabels.size()) {
+        if (item.separator_before && i > 0) {
             fill_rect_alpha(popup_canvas_, 10, ry, popup_w_ - 20, 1, 0xffffff, 0.08f);
         }
-        f_reg.draw_text(popup_canvas_, 16, ry + 22, kCtxLabels[i], 13, 0xf1f5f9);
+        const uint32_t text_col = (item.danger && !hov) ? 0xfca5a5 : 0xf1f5f9;
+        f_reg.draw_text(popup_canvas_, 16, ry + 22, item.label, 13, text_col);
     }
 }
 
@@ -1535,7 +4567,65 @@ const ImageBuffer& Panel::get_wallpaper_thumb(const std::string& path) {
     auto it = wp_thumbs_.find(path);
     if (it != wp_thumbs_.end()) return it->second;
 
+    constexpr uint32_t kThumbMagic = 0x3154574Cu; // "LWT1"
+    std::string cache_path;
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) {
+        char key_buf[64]{};
+        const std::string sig = path + "|" + std::to_string(st.st_mtim.tv_sec) + "|" +
+                                std::to_string(st.st_mtim.tv_nsec) + "|" + std::to_string(st.st_size);
+        std::snprintf(key_buf, sizeof(key_buf), "/%016llx_%dx%d.raw",
+                      static_cast<unsigned long long>(fnv1a_64_str(sig)), kWpThumbW, kWpThumbH);
+        cache_path = wp_thumbs_cache_dir() + key_buf;
+
+        if (FILE* rf = std::fopen(cache_path.c_str(), "rb")) {
+            uint32_t magic = 0;
+            uint16_t w = 0, h = 0;
+            if (std::fread(&magic, sizeof(magic), 1, rf) == 1 &&
+                std::fread(&w, sizeof(w), 1, rf) == 1 &&
+                std::fread(&h, sizeof(h), 1, rf) == 1 &&
+                magic == kThumbMagic && w == kWpThumbW && h == kWpThumbH) {
+                ImageBuffer cached;
+                cached.width = w;
+                cached.height = h;
+                const size_t n_px = static_cast<size_t>(w) * h;
+                cached.pixels.resize(n_px);
+                if (std::fread(cached.pixels.data(), sizeof(uint32_t), n_px, rf) == n_px) {
+                    std::fclose(rf);
+                    auto [ins_it, ok] = wp_thumbs_.emplace(path, std::move(cached));
+                    (void)ok;
+                    return ins_it->second;
+                }
+            }
+            std::fclose(rf);
+        }
+    }
+
     ImageBuffer thumb = load_image_cover_scaled(path, kWpThumbW, kWpThumbH);
+    if (!cache_path.empty() && thumb.width == kWpThumbW && thumb.height == kWpThumbH &&
+        thumb.pixels.size() == static_cast<size_t>(kWpThumbW) * kWpThumbH) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(cache_path).parent_path(), ec);
+        const std::string tmp_path = cache_path + ".tmp." + std::to_string(getpid());
+        if (FILE* wf = std::fopen(tmp_path.c_str(), "wb")) {
+            const uint32_t magic = kThumbMagic;
+            const uint16_t w = thumb.width;
+            const uint16_t h = thumb.height;
+            const size_t n_px = thumb.pixels.size();
+            const bool ok =
+                std::fwrite(&magic, sizeof(magic), 1, wf) == 1 &&
+                std::fwrite(&w, sizeof(w), 1, wf) == 1 &&
+                std::fwrite(&h, sizeof(h), 1, wf) == 1 &&
+                std::fwrite(thumb.pixels.data(), sizeof(uint32_t), n_px, wf) == n_px;
+            std::fclose(wf);
+            if (ok) {
+                std::rename(tmp_path.c_str(), cache_path.c_str());
+            } else {
+                std::filesystem::remove(tmp_path, ec);
+            }
+        }
+    }
+
     auto [ins_it, ok] = wp_thumbs_.emplace(path, std::move(thumb));
     (void)ok;
     return ins_it->second;
@@ -1545,25 +4635,14 @@ void Panel::advance_cycle_wallpaper() {
     if (wallpapers_.empty()) return;
     for (size_t step = 0; step < wallpapers_.size(); ++step) {
         cycle_index_ = (cycle_index_ + 1) % wallpapers_.size();
-        const std::string& cand = wallpapers_[cycle_index_].path;
-        if (cand != kWallpaperCycleToken) {
-            write_cycle_active_wallpaper(cand);
-            rebuild_background_strip();
+        const WallpaperEntry& entry = wallpapers_[cycle_index_];
+        if (!entry.is_live && !entry.path.empty() && entry.path != kWallpaperCycleToken) {
+            write_cycle_active_wallpaper(entry.path);
+            send_wm_reload_wallpaper();
+            rebuild_background_strip(true);
             current_wp_path_ = kWallpaperCycleToken;
+            panel_dirty_ = true;
             redraw();
-
-            if (lunar_wm_action_atom_ != XCB_ATOM_NONE) {
-                xcb_client_message_event_t msg{};
-                msg.response_type = XCB_CLIENT_MESSAGE;
-                msg.format = 32;
-                msg.window = screen_->root;
-                msg.type = lunar_wm_action_atom_;
-                msg.data.data32[0] = ipc::kWmReloadWallpaper;
-                xcb_send_event(conn_, 0, screen_->root,
-                               XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                               reinterpret_cast<const char*>(&msg));
-            }
-            xcb_flush(conn_);
             return;
         }
     }
@@ -1571,6 +4650,15 @@ void Panel::advance_cycle_wallpaper() {
 
 void Panel::apply_selected_wallpaper(const std::string& path) {
     if (path == kWallpaperCycleToken) {
+        const std::string prev_active = resolve_wallpaper_path();
+        if (!prev_active.empty()) {
+            for (size_t i = 0; i < wallpapers_.size(); ++i) {
+                if (wallpapers_[i].path == prev_active) {
+                    cycle_index_ = i;
+                    break;
+                }
+            }
+        }
         save_wallpaper_path(kWallpaperCycleToken);
         wallpaper_cycle_ = true;
         last_cycle_time_ = std::time(nullptr);
@@ -1580,22 +4668,11 @@ void Panel::apply_selected_wallpaper(const std::string& path) {
 
     wallpaper_cycle_ = false;
     save_wallpaper_path(path);
+    send_wm_reload_wallpaper();
     current_wp_path_ = path;
-    rebuild_background_strip();
+    rebuild_background_strip(true);
+    panel_dirty_ = true;
     redraw();
-
-    if (lunar_wm_action_atom_ != XCB_ATOM_NONE) {
-        xcb_client_message_event_t msg{};
-        msg.response_type = XCB_CLIENT_MESSAGE;
-        msg.format = 32;
-        msg.window = screen_->root;
-        msg.type = lunar_wm_action_atom_;
-        msg.data.data32[0] = ipc::kWmReloadWallpaper;
-        xcb_send_event(conn_, 0, screen_->root,
-                       XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
-                       reinterpret_cast<const char*>(&msg));
-    }
-    xcb_flush(conn_);
 }
 
 void Panel::handle_wallpaper_picker_click(int16_t x, int16_t y, uint8_t button) {
@@ -1645,8 +4722,36 @@ void Panel::handle_wallpaper_picker_click(int16_t x, int16_t y, uint8_t button) 
         if (col >= 0 && col < kWpCols && vis_row >= 0 && vis_row < kWpVisibleRows) {
             const int idx = (wp_scroll_row_ + vis_row) * kWpCols + col;
             if (idx >= 0 && static_cast<size_t>(idx) < filtered_wp_indices_.size()) {
-                const std::string chosen = wallpapers_[filtered_wp_indices_[idx]].path;
-                apply_selected_wallpaper(chosen);
+                const WallpaperEntry& chosen = wallpapers_[filtered_wp_indices_[idx]];
+                if (chosen.is_live) {
+                    const std::string lw_tool = resolve_lunar_tool("lunar-live-wallpaper");
+                    if (chosen.live_id == "__STOP_LIVE__") {
+                        spawn_argv_detached({lw_tool.c_str(), "stop", nullptr});
+                        active_live_wp_ = ActiveLiveWallpaper{};
+                    } else {
+                        spawn_argv_detached({lw_tool.c_str(), "start", chosen.live_id.c_str(), nullptr});
+                        active_live_wp_.active = true;
+                        active_live_wp_.id = chosen.live_id;
+                        active_live_wp_.title = chosen.name;
+                        active_live_wp_.thumbnail = chosen.path;
+                    }
+                    gnome_bg_key_.clear();
+                    rebuild_background_strip(true);
+                    panel_dirty_ = true;
+                    redraw();
+                    popup_dirty_ = true;
+                    redraw_popup();
+                } else {
+                    if (active_live_wp_.active) {
+                        const std::string lw_tool = resolve_lunar_tool("lunar-live-wallpaper");
+                        spawn_argv_detached({lw_tool.c_str(), "stop", nullptr});
+                        active_live_wp_ = ActiveLiveWallpaper{};
+                        gnome_bg_key_.clear();
+                    }
+                    apply_selected_wallpaper(chosen.path);
+                    popup_dirty_ = true;
+                    redraw_popup();
+                }
             }
         }
     }
@@ -1673,7 +4778,7 @@ void Panel::draw_wallpaper_picker() {
         draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.6f, xcol, 0.95f);
     }
 
-    // Group tabs ("16 Free", "Zorin OS", "Custom", "All")
+    // Group tabs ("Live (24+)", "48 Free", "Zorin OS", "Custom", "All")
     int cx = kAppPadX;
     for (const char* grp : kWpGroups) {
         const bool active = (wp_group_ == grp);
@@ -1704,8 +4809,12 @@ void Panel::draw_wallpaper_picker() {
             const int cell_y = kWpGridY + r * kWpCellH;
             const int tx = cell_x + (kWpCellW - kWpThumbW) / 2;
             const int ty = cell_y + 4;
-            const bool is_current = (wp.path == current_wp_path_) ||
-                                    (wallpaper_cycle_ && wp.path == kWallpaperCycleToken);
+            const bool is_live_stop = (wp.is_live && wp.live_id == "__STOP_LIVE__");
+            const bool is_current = wp.is_live
+                ? (!is_live_stop && active_live_wp_.active && wp.live_id == active_live_wp_.id)
+                : (!active_live_wp_.active &&
+                   ((wp.path == current_wp_path_) ||
+                    (wallpaper_cycle_ && wp.path == kWallpaperCycleToken)));
             const bool hov = (popup_hover_x_ >= cell_x && popup_hover_x_ < cell_x + kWpCellW &&
                               popup_hover_y_ >= cell_y && popup_hover_y_ < cell_y + kWpCellH);
 
@@ -1717,7 +4826,17 @@ void Panel::draw_wallpaper_picker() {
                                      10.0f, 0x232a38, 1.0f);
             }
 
-            if (wp.path == kWallpaperCycleToken) {
+            if (is_live_stop) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx), static_cast<float>(ty),
+                                     static_cast<float>(kWpThumbW), static_cast<float>(kWpThumbH),
+                                     7.0f, active_live_wp_.active ? 0x2c1622 : 0x1b2230, 1.0f);
+                const float rcx = tx + kWpThumbW * 0.5f;
+                const float rcy = ty + kWpThumbH * 0.5f - 4.0f;
+                fill_rounded_rect_aa(popup_canvas_, rcx - 9.0f, rcy - 9.0f, 18.0f, 18.0f,
+                                     3.0f, active_live_wp_.active ? 0xf87171 : 0x64748b, 0.95f);
+                f_reg.draw_text(popup_canvas_, tx + 19, ty + kWpThumbH - 10, "Use Static Wallpaper", 10,
+                                active_live_wp_.active ? 0xfca5a5 : 0x94a3b8);
+            } else if (wp.path == kWallpaperCycleToken) {
                 fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx), static_cast<float>(ty),
                                      static_cast<float>(kWpThumbW), static_cast<float>(kWpThumbH),
                                      7.0f, 0x16243b, 1.0f);
@@ -1727,23 +4846,22 @@ void Panel::draw_wallpaper_picker() {
                 draw_line_aa(popup_canvas_, rcx + 8.0f, rcy - 13.0f, rcx + 12.0f, rcy - 6.0f, 2.2f, 0x38bdf8, 0.95f);
                 draw_line_aa(popup_canvas_, rcx + 15.0f, rcy - 11.0f, rcx + 12.0f, rcy - 6.0f, 2.2f, 0x38bdf8, 0.95f);
                 f_reg.draw_text(popup_canvas_, tx + 24, ty + kWpThumbH - 10, "Auto-Rotate All", 11, 0x93c5fd);
+            } else if (wp.path.empty()) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx), static_cast<float>(ty),
+                                     static_cast<float>(kWpThumbW), static_cast<float>(kWpThumbH),
+                                     7.0f, 0x152238, 1.0f);
+                f_bold.draw_text(popup_canvas_, tx + 42, ty + 46, "LIVE MEDIA", 11, 0x38bdf8);
             } else {
                 const ImageBuffer& thumb = get_wallpaper_thumb(wp.path);
-                if (thumb.width == kWpThumbW && thumb.height == kWpThumbH &&
-                    thumb.pixels.size() == static_cast<size_t>(kWpThumbW) * kWpThumbH) {
-                    for (int py = 0; py < kWpThumbH; ++py) {
-                        for (int px = 0; px < kWpThumbW; ++px) {
-                            // Clip rounded corners on thumbnail (r=7)
-                            const float dx = std::max(0.0f, std::fabs((px + 0.5f) - kWpThumbW * 0.5f) - (kWpThumbW * 0.5f - 7.0f));
-                            const float dy = std::max(0.0f, std::fabs((py + 0.5f) - kWpThumbH * 0.5f) - (kWpThumbH * 0.5f - 7.0f));
-                            const float dist = std::hypot(dx, dy) - 7.0f;
-                            if (dist > 0.5f) continue;
-                            const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
-                            const uint32_t col = thumb.pixels[static_cast<size_t>(py) * kWpThumbW + px];
-                            blend_pixel(popup_canvas_, tx + px, ty + py, col, cov);
-                        }
-                    }
-                }
+                blit_rounded_image(popup_canvas_, thumb, tx, ty, 7.0f);
+            }
+
+            if (wp.is_live && !is_live_stop) {
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx + kWpThumbW - 40),
+                                     static_cast<float>(ty + 6), 34.0f, 16.0f, 8.0f,
+                                     is_current ? 0x10b981 : 0x0f172a, 0.90f);
+                f_bold.draw_text(popup_canvas_, tx + kWpThumbW - 34, ty + 18, "LIVE", 9,
+                                 is_current ? 0xffffff : 0x38bdf8);
             }
 
             if (is_current) {
@@ -1882,6 +5000,8 @@ void Panel::send_close_window(xcb_window_t win) {
 
 void Panel::refresh_client_list() {
     task_items_.clear();
+    ws_window_counts_.fill(0);
+    ws_urgent_.fill(false);
     if (!ewmh_initialized_) return;
 
     xcb_ewmh_get_windows_reply_t list{};
@@ -1894,9 +5014,29 @@ void Panel::refresh_client_list() {
         const xcb_window_t w = list.windows[i];
         if (w == win_ || w == popup_win_) continue;
 
+        const uint32_t prop_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        xcb_change_window_attributes(conn_, w, XCB_CW_EVENT_MASK, &prop_mask);
+
         TaskItem item;
         item.window = w;
         item.title = read_window_title(w);
+        read_window_wm_class(w, item.wm_instance, item.wm_class);
+
+        uint32_t win_desk = current_desktop_;
+        if (xcb_ewmh_get_wm_desktop_reply(
+                &ewmh_, xcb_ewmh_get_wm_desktop(&ewmh_, w), &win_desk, nullptr)) {
+            // ok
+        } else {
+            win_desk = current_desktop_;
+        }
+
+        bool is_urgent = false;
+        xcb_icccm_wm_hints_t wm_hints{};
+        if (xcb_icccm_get_wm_hints_reply(conn_, xcb_icccm_get_wm_hints(conn_, w), &wm_hints, nullptr)) {
+            if (wm_hints.flags & XCB_ICCCM_WM_HINT_X_URGENCY) {
+                is_urgent = true;
+            }
+        }
 
         xcb_ewmh_get_atoms_reply_t states{};
         auto st_cookie = xcb_ewmh_get_wm_state(&ewmh_, w);
@@ -1904,14 +5044,304 @@ void Panel::refresh_client_list() {
             for (uint32_t j = 0; j < states.atoms_len; ++j) {
                 if (states.atoms[j] == ewmh_._NET_WM_STATE_HIDDEN) {
                     item.minimized = true;
-                    break;
+                } else if (states.atoms[j] == ewmh_._NET_WM_STATE_DEMANDS_ATTENTION) {
+                    is_urgent = true;
                 }
             }
             xcb_ewmh_get_atoms_reply_wipe(&states);
         }
+
+        if (win_desk == 0xFFFFFFFFu) {
+            for (uint32_t d = 0; d < std::min<uint32_t>(num_desktops_, 4); ++d) {
+                ws_window_counts_[d] += 1;
+                if (is_urgent) ws_urgent_[d] = true;
+            }
+        } else if (win_desk < 4) {
+            ws_window_counts_[win_desk] += 1;
+            if (is_urgent) ws_urgent_[win_desk] = true;
+        }
+
         task_items_.push_back(std::move(item));
     }
     xcb_ewmh_get_windows_reply_wipe(&list);
+
+    // Sync user drag-and-drop task order: remove closed windows, append new ones
+    std::erase_if(custom_task_order_, [&](xcb_window_t w) {
+        return std::none_of(task_items_.begin(), task_items_.end(),
+                            [w](const TaskItem& t) { return t.window == w; });
+    });
+    for (const auto& t : task_items_) {
+        if (std::find(custom_task_order_.begin(), custom_task_order_.end(), t.window) ==
+            custom_task_order_.end()) {
+            custom_task_order_.push_back(t.window);
+        }
+    }
+    std::unordered_map<xcb_window_t, size_t> rank;
+    rank.reserve(custom_task_order_.size());
+    for (size_t idx = 0; idx < custom_task_order_.size(); ++idx) {
+        rank[custom_task_order_[idx]] = idx;
+    }
+    std::stable_sort(task_items_.begin(), task_items_.end(),
+                     [&](const TaskItem& a, const TaskItem& b) {
+                         return rank[a.window] < rank[b.window];
+                     });
+}
+
+void Panel::read_window_wm_class(xcb_window_t win, std::string& out_instance,
+                                 std::string& out_class) const {
+    out_instance.clear();
+    out_class.clear();
+    if (win == XCB_WINDOW_NONE) return;
+
+    auto cookie = xcb_get_property(conn_, 0, win, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 0, 128);
+    UniqueMalloc<xcb_get_property_reply_t> reply(xcb_get_property_reply(conn_, cookie, nullptr));
+    if (!reply) return;
+
+    const int len = xcb_get_property_value_length(reply.get());
+    if (len <= 0) return;
+    const char* raw = static_cast<const char*>(xcb_get_property_value(reply.get()));
+    std::string buf(raw, static_cast<size_t>(len));
+    const size_t nul1 = buf.find('\0');
+    if (nul1 == std::string::npos) {
+        out_instance = buf;
+        return;
+    }
+    out_instance = buf.substr(0, nul1);
+    const size_t rest = nul1 + 1;
+    if (rest < buf.size()) {
+        const size_t nul2 = buf.find('\0', rest);
+        out_class = (nul2 == std::string::npos) ? buf.substr(rest) : buf.substr(rest, nul2 - rest);
+    }
+}
+
+namespace {
+
+std::string normalize_id_token(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::string extract_exec_binary(const std::string& exec_cmd) {
+    std::istringstream iss(exec_cmd);
+    std::string tok;
+    bool flatpak_mode = false;
+    while (iss >> tok) {
+        if (tok.size() >= 2 && ((tok.front() == '"' && tok.back() == '"') ||
+                                (tok.front() == '\'' && tok.back() == '\''))) {
+            tok = tok.substr(1, tok.size() - 2);
+        }
+        if (tok == "env" || tok == "/usr/bin/env") continue;
+        if (tok.find('=') != std::string::npos && tok.front() != '/' && !flatpak_mode) continue;
+        if (tok.empty() || tok.front() == '%' || tok.front() == '-') continue;
+
+        const size_t sl = tok.rfind('/');
+        std::string base = (sl == std::string::npos) ? tok : tok.substr(sl + 1);
+        std::string low = to_lower_copy(base);
+        if (low == "flatpak") {
+            flatpak_mode = true;
+            continue;
+        }
+        if (flatpak_mode) {
+            if (low == "run") continue;
+            const size_t dot = low.rfind('.');
+            return (dot == std::string::npos) ? low : low.substr(dot + 1);
+        }
+        if (low == "python3" || low == "python" || low == "sh" || low == "bash") {
+            continue;
+        }
+        return low;
+    }
+    return {};
+}
+
+} // namespace
+
+int Panel::match_task_to_pin_score(const TaskItem& task, const DesktopApp& pin) {
+    const std::string inst_l = to_lower_copy(task.wm_instance);
+    const std::string cls_l = to_lower_copy(task.wm_class);
+    const std::string pin_wm_l = to_lower_copy(pin.wm_class);
+
+    if (!pin_wm_l.empty() && (pin_wm_l == cls_l || pin_wm_l == inst_l)) {
+        return 100;
+    }
+
+    std::string id_stem = to_lower_copy(pin.id);
+    if (id_stem.size() > 8 && id_stem.ends_with(".desktop")) {
+        id_stem.resize(id_stem.size() - 8);
+    }
+    const size_t id_dot = id_stem.rfind('.');
+    const std::string id_last = (id_dot == std::string::npos) ? id_stem : id_stem.substr(id_dot + 1);
+
+    if (!id_stem.empty() && (id_stem == cls_l || id_stem == inst_l)) return 92;
+    if (!id_last.empty() && (id_last == cls_l || id_last == inst_l)) return 90;
+
+    const std::string exec_bin = extract_exec_binary(pin.exec_cmd);
+    if (!exec_bin.empty() && (exec_bin == inst_l || exec_bin == cls_l)) {
+        return 85;
+    }
+
+    // Common desktop class <-> desktop entry aliases
+    auto alias_match = [&](const char* a, const char* b) {
+        const bool win_is_a = (cls_l == a || inst_l == a);
+        const bool pin_is_b = (id_stem == b || id_last == b || exec_bin == b || to_lower_copy(pin.name) == b);
+        return win_is_a && pin_is_b;
+    };
+    if (alias_match("gnome-terminal-server", "org.gnome.terminal") ||
+        alias_match("gnome-terminal-server", "gnome-terminal") ||
+        alias_match("org.gnome.nautilus", "nautilus") ||
+        alias_match("nautilus", "files") ||
+        alias_match("brave-browser", "brave") ||
+        alias_match("google-chrome", "chrome") ||
+        alias_match("code", "visual studio code")) {
+        return 82;
+    }
+
+    const std::string cls_n = normalize_id_token(cls_l);
+    const std::string inst_n = normalize_id_token(inst_l);
+    const std::string name_n = normalize_id_token(pin.name);
+    if (name_n.size() >= 3 && (name_n == cls_n || name_n == inst_n)) {
+        return 72;
+    }
+    const std::string bin_n = normalize_id_token(exec_bin);
+    if (bin_n.size() >= 3 && (bin_n == cls_n || bin_n == inst_n)) {
+        return 70;
+    }
+
+    if (inst_l.empty() && cls_l.empty()) {
+        const std::string title_l = to_lower_copy(task.title);
+        const std::string pname_l = to_lower_copy(pin.name);
+        if (pname_l.size() >= 4 && title_l.find(pname_l) != std::string::npos) {
+            return 40;
+        }
+    }
+    return 0;
+}
+
+const DesktopApp* Panel::find_app_for_task(const TaskItem& task) const {
+    const DesktopApp* best = nullptr;
+    int best_score = 0;
+    for (const auto& app : app_registry_.apps()) {
+        const int sc = match_task_to_pin_score(task, app);
+        if (sc > best_score) {
+            best_score = sc;
+            best = &app;
+        }
+    }
+    return best;
+}
+
+std::vector<size_t> Panel::collect_gnome_dock_open_tasks() const {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < task_items_.size(); ++i) {
+        if (settings_.separate_open_windows || task_items_[i].pinned_idx < 0) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::vector<xcb_window_t> Panel::collect_matching_windows_for_ctx(const TaskbarCtxTarget& target) const {
+    std::vector<xcb_window_t> out;
+    if (!target.valid) return out;
+    const std::string cls_l = to_lower_copy(target.wm_class);
+    const std::string inst_l = to_lower_copy(target.wm_instance);
+    for (const auto& t : task_items_) {
+        bool match = false;
+        if (target.has_app && match_task_to_pin_score(t, target.app) > 0) {
+            match = true;
+        } else if (!cls_l.empty() && to_lower_copy(t.wm_class) == cls_l) {
+            match = true;
+        } else if (!inst_l.empty() && to_lower_copy(t.wm_instance) == inst_l) {
+            match = true;
+        } else if (target.window != XCB_WINDOW_NONE && t.window == target.window) {
+            match = true;
+        }
+        if (match) out.push_back(t.window);
+    }
+    if (out.empty() && target.window != XCB_WINDOW_NONE) {
+        out.push_back(target.window);
+    }
+    return out;
+}
+
+void Panel::bind_tasks_to_pins() {
+    if (settings_.separate_open_windows) {
+        for (auto& t : task_items_) {
+            t.pinned_idx = -1;
+        }
+        return;
+    }
+    for (auto& t : task_items_) {
+        int best_pin = -1;
+        int best_score = 0;
+        for (size_t i = 0; i < taskbar_pins_.size(); ++i) {
+            const int sc = match_task_to_pin_score(t, taskbar_pins_[i]);
+            if (sc > best_score) {
+                best_score = sc;
+                best_pin = static_cast<int>(i);
+            }
+        }
+        t.pinned_idx = best_pin;
+    }
+}
+
+bool Panel::refresh_recording_status() {
+    bool next_active = false;
+    std::string next_elapsed;
+
+    const std::string path = lunar_cache_dir() + "/recording.json";
+    if (!recording_active_ && ::access(path.c_str(), F_OK) != 0) {
+        return false;
+    }
+    std::ifstream in(path);
+    if (in.is_open()) {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string body = ss.str();
+
+        auto read_int_field = [&](const char* key) -> long long {
+            const size_t pos = body.find(key);
+            if (pos == std::string::npos) return -1;
+            const size_t colon = body.find(':', pos + std::char_traits<char>::length(key));
+            if (colon == std::string::npos) return -1;
+            size_t p = colon + 1;
+            while (p < body.size() && !std::isdigit(static_cast<unsigned char>(body[p])) && body[p] != '-') ++p;
+            if (p >= body.size()) return -1;
+            return std::strtoll(body.c_str() + p, nullptr, 10);
+        };
+
+        const long long pid = read_int_field("\"pid\"");
+        const long long started = read_int_field("\"started_at\"");
+        if (pid > 1 && kill(static_cast<pid_t>(pid), 0) == 0) {
+            bool zombie = false;
+            std::ifstream st_in("/proc/" + std::to_string(pid) + "/stat");
+            std::string stat_line;
+            if (std::getline(st_in, stat_line)) {
+                const size_t rparen = stat_line.rfind(')');
+                if (rparen != std::string::npos && rparen + 2 < stat_line.size() &&
+                    stat_line[rparen + 2] == 'Z') {
+                    zombie = true;
+                }
+            }
+            if (!zombie) {
+                next_active = true;
+                const long long now_s = static_cast<long long>(std::time(nullptr));
+                const long long diff = std::max(0LL, started > 0 ? (now_s - started) : 0LL);
+                char buf[24]{};
+                std::snprintf(buf, sizeof(buf), "%lld:%02lld", diff / 60LL, diff % 60LL);
+                next_elapsed = buf;
+            }
+        }
+    }
+
+    const bool changed = (next_active != recording_active_) || (next_elapsed != recording_elapsed_);
+    recording_active_ = next_active;
+    recording_elapsed_ = std::move(next_elapsed);
+    return changed;
 }
 
 void Panel::refresh_active_window() {
@@ -1925,11 +5355,6 @@ void Panel::refresh_active_window() {
 
     if (next_active == win_ || next_active == popup_win_) {
         next_active = XCB_WINDOW_NONE;
-    }
-
-    if (active_window_ != XCB_WINDOW_NONE && active_window_ != next_active) {
-        const uint32_t no_mask = XCB_EVENT_MASK_NO_EVENT;
-        xcb_change_window_attributes(conn_, active_window_, XCB_CW_EVENT_MASK, &no_mask);
     }
 
     active_window_ = next_active;
@@ -1980,11 +5405,24 @@ std::string Panel::format_clock() const {
     const std::time_t now = std::time(nullptr);
     std::tm tm_now{};
     localtime_r(&now, &tm_now);
+
+    std::string fmt;
+    if (settings_.clock_show_date) {
+        fmt += "%b %e  ";
+    }
+    if (settings_.clock_24h) {
+        fmt += settings_.clock_show_seconds ? "%H:%M:%S" : "%H:%M";
+    } else {
+        fmt += settings_.clock_show_seconds ? "%I:%M:%S %p" : "%I:%M %p";
+    }
+
     char buf[64]{};
-    std::strftime(buf, sizeof(buf), "%b %e  %H:%M", &tm_now);
+    std::strftime(buf, sizeof(buf), fmt.c_str(), &tm_now);
     std::string out(buf);
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (settings_.clock_show_date) {
+        for (size_t i = 0; i < out.size() && i < 3; ++i) {
+            out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
+        }
     }
     return out;
 }
@@ -1992,14 +5430,18 @@ std::string Panel::format_clock() const {
 void Panel::draw_status_icons(int right_edge_x) {
     const float cy = static_cast<float>(height_) * 0.5f;
     const uint32_t fg = 0xebedf0;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
 
-    // Subtle highlight pill behind top-right Quick Settings cluster when open
+    // Quick Settings cluster on right
     const float cluster_w = 82.0f;
     const float cluster_x = static_cast<float>(right_edge_x) - cluster_w;
     tray_hit_min_x_ = static_cast<int16_t>(cluster_x);
     if (popup_kind_ == PopupKind::QuickSettings) {
         fill_rounded_rect_aa(canvas_, cluster_x, 3.0f, cluster_w,
-                             static_cast<float>(height_ - 6), 6.0f, 0xffffff, 0.16f);
+                             static_cast<float>(height_ - 6), 6.0f, acc_fill, 0.35f);
+        stroke_rounded_rect_aa(canvas_, cluster_x + 0.5f, 3.5f, cluster_w - 1.0f,
+                               static_cast<float>(height_ - 7), 6.0f, 1.0f, acc, 0.72f);
     }
 
     // 1. Power icon (rightmost)
@@ -2024,11 +5466,74 @@ void Panel::draw_status_icons(int right_edge_x) {
     draw_arc_aa(canvas_, wifi_cx, wifi_cy, 4.2f, -135.0f, -45.0f, 1.4f, fg, 0.90f);
     draw_arc_aa(canvas_, wifi_cx, wifi_cy, 7.6f, -135.0f, -45.0f, 1.4f, fg, 0.85f);
 
-    // 4. Terminal launcher icon (">_") just left of the Quick Settings cluster
-    const float term_cx = cluster_x - 16.0f;
+    // 4. Notification Bell icon + unread badge just left of Quick Settings cluster
+    {
+        const int notif_right = static_cast<int>(cluster_x) - 6;
+        const bool notif_open = (popup_kind_ == PopupKind::NotificationCenter);
+        const FontRenderer& nf = has_bold_font_ ? font_bold_ : font_regular_;
+        const std::string badge_str =
+            notify_state_.unread_count > 99
+                ? "99+"
+                : (notify_state_.unread_count > 0 ? std::to_string(notify_state_.unread_count) : std::string{});
+        const int badge_w = badge_str.empty() ? 0 : nf.measure_text(badge_str, 9);
+        const int notif_w = badge_str.empty() ? 24 : std::clamp(badge_w + 26, 38, 54);
+        const int notif_left = std::max(8, notif_right - notif_w);
+        notif_hit_min_x_ = static_cast<int16_t>(notif_left);
+        notif_hit_max_x_ = static_cast<int16_t>(notif_right);
+
+        const float pill_h = std::min<float>(20.0f, static_cast<float>(height_) - 6.0f);
+        const float pill_y = (static_cast<float>(height_) - pill_h) * 0.5f;
+        const float rad = badge_str.empty() ? 5.0f : pill_h * 0.5f;
+        const uint32_t pill_col = notif_open
+                                      ? acc_fill
+                                      : (notify_state_.dnd
+                                             ? 0x6366f1
+                                             : (notify_state_.unread_count > 0 ? acc : 0xffffff));
+        const float pill_a = notif_open
+                                 ? 0.55f
+                                 : (notify_state_.dnd
+                                        ? 0.24f
+                                        : (notify_state_.unread_count > 0 ? 0.22f : 0.10f));
+        fill_rounded_rect_aa(canvas_, static_cast<float>(notif_left), pill_y,
+                             static_cast<float>(notif_right - notif_left), pill_h,
+                             rad, pill_col, pill_a);
+        if (notif_open || notify_state_.unread_count > 0 || notify_state_.dnd) {
+            stroke_rounded_rect_aa(canvas_, static_cast<float>(notif_left) + 0.5f, pill_y + 0.5f,
+                                   static_cast<float>(notif_right - notif_left - 1), pill_h - 1.0f,
+                                   std::max(1.0f, rad - 0.5f), 1.0f,
+                                   notify_state_.dnd ? 0x818cf8 : acc, notif_open ? 0.88f : 0.65f);
+        }
+
+        // Vector bell icon
+        const float bx = static_cast<float>(notif_left) + (badge_str.empty() ? 12.0f : 11.5f);
+        const uint32_t bell_col = notif_open ? 0xffffff : (notify_state_.dnd ? 0xa5b4fc : fg);
+        const float bell_a = notify_state_.dnd ? 0.72f : 0.94f;
+        draw_arc_aa(canvas_, bx, cy - 0.5f, 4.3f, -180.0f, 0.0f, 1.4f, bell_col, bell_a);
+        draw_line_aa(canvas_, bx - 4.3f, cy - 0.5f, bx - 5.2f, cy + 3.2f, 1.4f, bell_col, bell_a);
+        draw_line_aa(canvas_, bx + 4.3f, cy - 0.5f, bx + 5.2f, cy + 3.2f, 1.4f, bell_col, bell_a);
+        draw_line_aa(canvas_, bx - 5.5f, cy + 3.3f, bx + 5.5f, cy + 3.3f, 1.4f, bell_col, bell_a);
+        fill_circle_aa(canvas_, bx, cy + 5.2f, 1.4f, bell_col, bell_a);
+        fill_circle_aa(canvas_, bx, cy - 5.4f, 1.1f, bell_col, bell_a);
+
+        if (notify_state_.dnd) {
+            // Diagonal DND slash
+            draw_line_aa(canvas_, bx - 5.5f, cy - 5.0f, bx + 5.5f, cy + 5.5f, 1.6f, 0xf87171, 0.96f);
+        }
+        if (!badge_str.empty()) {
+            const int b_x = notif_left + 19;
+            fill_rounded_rect_aa(canvas_, static_cast<float>(b_x - 2), cy - 6.5f,
+                                 static_cast<float>(badge_w + 8), 13.0f, 6.5f,
+                                 notify_state_.dnd ? 0x6366f1 : 0xef4444, 0.94f);
+            nf.draw_text(canvas_, b_x + 2, static_cast<int>(cy) + 3, badge_str, 9, 0xffffff);
+        }
+    }
+
+    // 5. Terminal launcher icon (">_") just left of the Notification Bell
+    const float term_cx = static_cast<float>(notif_hit_min_x_) - 16.0f;
     term_hit_min_x_ = static_cast<int16_t>(term_cx - 12);
     term_hit_max_x_ = static_cast<int16_t>(term_cx + 11);
     fill_rounded_rect_aa(canvas_, term_cx - 8.5f, cy - 6.0f, 17.0f, 12.0f, 2.5f, 0xffffff, 0.14f);
+    stroke_rounded_rect_aa(canvas_, term_cx - 8.0f, cy - 5.5f, 16.0f, 11.0f, 2.5f, 0.8f, acc, 0.30f);
     draw_line_aa(canvas_, term_cx - 5.0f, cy - 2.5f, term_cx - 2.0f, cy, 1.4f, fg, 0.92f);
     draw_line_aa(canvas_, term_cx - 5.0f, cy + 2.5f, term_cx - 2.0f, cy, 1.4f, fg, 0.92f);
     draw_line_aa(canvas_, term_cx + 0.5f, cy + 2.5f, term_cx + 4.5f, cy + 2.5f, 1.4f, fg, 0.92f);
@@ -2037,8 +5542,8 @@ void Panel::draw_status_icons(int right_edge_x) {
     const float live_cx = term_cx - 26.0f;
     live_hit_min_x_ = static_cast<int16_t>(live_cx - 12);
     live_hit_max_x_ = static_cast<int16_t>(live_cx + 11);
-    uint32_t orb_col = 0x64748b;
-    float orb_alpha = 0.72f;
+    uint32_t orb_col = acc;
+    float orb_alpha = 0.78f;
     if (live_status_.status == "live" || live_status_.status == "connecting" ||
         live_status_.status == "speaking") {
         orb_col = 0x34d399;
@@ -2050,6 +5555,115 @@ void Panel::draw_status_icons(int right_edge_x) {
     fill_circle_aa(canvas_, live_cx, cy, 7.5f, orb_col, 0.22f);
     stroke_circle_aa(canvas_, live_cx, cy, 6.2f, 1.4f, orb_col, orb_alpha);
     fill_circle_aa(canvas_, live_cx, cy, 2.6f, orb_col, orb_alpha);
+
+    // 6. Background & Running Apps status icon / badge pill just left of Gemini Live orb
+    {
+        const int bg_right = live_hit_min_x_ - 6;
+        const bool bg_open = (popup_kind_ == PopupKind::BackgroundApps);
+        const FontRenderer& bg_font = has_bold_font_ ? font_bold_ : font_regular_;
+        const std::string cnt_str = bg_only_count_ > 0 ? std::to_string(bg_only_count_) : std::string{};
+        const int cnt_w = cnt_str.empty() ? 0 : bg_font.measure_text(cnt_str, 10);
+        const int bg_w = cnt_str.empty() ? 22 : std::clamp(cnt_w + 24, 36, 48);
+        const int bg_left = std::max(8, bg_right - bg_w);
+        bg_hit_min_x_ = static_cast<int16_t>(bg_left);
+        bg_hit_max_x_ = static_cast<int16_t>(bg_right);
+
+        const float pill_h = std::min<float>(20.0f, static_cast<float>(height_) - 6.0f);
+        const float pill_y = (static_cast<float>(height_) - pill_h) * 0.5f;
+        const float rad = bg_only_count_ > 0 ? pill_h * 0.5f : 5.0f;
+        const uint32_t bg_fill_col = bg_open ? acc_fill : (bg_only_count_ > 0 ? 0xf59e0b : 0xffffff);
+        const float bg_fill_a = bg_open ? 0.55f : (bg_only_count_ > 0 ? 0.22f : 0.10f);
+        fill_rounded_rect_aa(canvas_, static_cast<float>(bg_left), pill_y,
+                             static_cast<float>(bg_right - bg_left), pill_h,
+                             rad, bg_fill_col, bg_fill_a);
+        if (bg_open || bg_only_count_ > 0) {
+            stroke_rounded_rect_aa(canvas_, static_cast<float>(bg_left) + 0.5f, pill_y + 0.5f,
+                                   static_cast<float>(bg_right - bg_left - 1), pill_h - 1.0f,
+                                   std::max(1.0f, rad - 0.5f), 1.0f,
+                                   bg_open ? acc : 0xfbbf24, bg_open ? 0.85f : 0.65f);
+        }
+
+        // Stacked-layers glyph
+        const float gx = static_cast<float>(bg_left) + (cnt_str.empty() ? 11.0f : 11.5f);
+        const uint32_t ico_col = bg_open ? 0xffffff : (bg_only_count_ > 0 ? 0xfcd34d : fg);
+        draw_line_aa(canvas_, gx - 5.0f, cy - 3.0f, gx, cy - 5.5f, 1.4f, ico_col, 0.95f);
+        draw_line_aa(canvas_, gx, cy - 5.5f, gx + 5.0f, cy - 3.0f, 1.4f, ico_col, 0.95f);
+        draw_line_aa(canvas_, gx - 5.0f, cy - 3.0f, gx, cy - 0.5f, 1.4f, ico_col, 0.95f);
+        draw_line_aa(canvas_, gx + 5.0f, cy - 3.0f, gx, cy - 0.5f, 1.4f, ico_col, 0.95f);
+        draw_line_aa(canvas_, gx - 5.0f, cy + 1.0f, gx, cy + 3.5f, 1.3f, ico_col, 0.85f);
+        draw_line_aa(canvas_, gx + 5.0f, cy + 1.0f, gx, cy + 3.5f, 1.3f, ico_col, 0.85f);
+        draw_line_aa(canvas_, gx - 5.0f, cy + 4.2f, gx, cy + 6.5f, 1.2f, ico_col, 0.72f);
+        draw_line_aa(canvas_, gx + 5.0f, cy + 4.2f, gx, cy + 6.5f, 1.2f, ico_col, 0.72f);
+
+        if (!cnt_str.empty()) {
+            bg_font.draw_text(canvas_, bg_left + 19, static_cast<int>(cy) + 4, cnt_str, 10,
+                              bg_open ? 0xffffff : 0xfef3c7);
+        }
+    }
+
+    // 7. Active Screen Recording pill ("● REC M:SS") just left of Background Apps pill
+    rec_hit_min_x_ = 0;
+    rec_hit_max_x_ = -1;
+    if (recording_active_) {
+        const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+        const std::string rec_lbl = "REC " + (recording_elapsed_.empty() ? "0:00" : recording_elapsed_);
+        const int lbl_w = f_bold.measure_text(rec_lbl, 10);
+        const int rec_w = lbl_w + 22;
+        const int rec_h = std::min<int>(22, static_cast<int>(height_) - 6);
+        const int rec_y = (static_cast<int>(height_) - rec_h) / 2;
+        const int rec_right = bg_hit_min_x_ - 6;
+        const int rec_x = std::max(8, rec_right - rec_w);
+        rec_hit_min_x_ = static_cast<int16_t>(rec_x);
+        rec_hit_max_x_ = static_cast<int16_t>(rec_right);
+
+        const float rad = static_cast<float>(rec_h) * 0.5f;
+        fill_rounded_rect_aa(canvas_, static_cast<float>(rec_x), static_cast<float>(rec_y),
+                             static_cast<float>(rec_right - rec_x), static_cast<float>(rec_h),
+                             rad, 0x991b1b, 0.96f);
+        stroke_rounded_rect_aa(canvas_, static_cast<float>(rec_x) + 0.5f, static_cast<float>(rec_y) + 0.5f,
+                               static_cast<float>(rec_right - rec_x - 1), static_cast<float>(rec_h - 1),
+                               rad - 0.5f, 1.0f, 0xef4444, 0.95f);
+        fill_circle_aa(canvas_, static_cast<float>(rec_x) + 10.0f, cy, 3.2f, 0xfca5a5, 0.98f);
+        f_bold.draw_text(canvas_, rec_x + 17, rec_y + rec_h / 2 + 4, rec_lbl, 10, 0xffffff);
+    }
+
+    // 8. System Tray (StatusNotifierItem) compact pills just left of REC / Background Apps
+    if (!tray_items_.empty()) {
+        const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+        int right_x = (recording_active_ && rec_hit_min_x_ > 8) ? (rec_hit_min_x_ - 6) : (bg_hit_min_x_ - 6);
+        const int pill_sz = std::min<int>(20, static_cast<int>(height_) - 6);
+        const float pill_y = (static_cast<float>(height_) - static_cast<float>(pill_sz)) * 0.5f;
+        size_t drawn = 0;
+        for (auto& ti : tray_items_) {
+            ti.x1 = 0;
+            ti.x2 = -1;
+            if (drawn >= 5 || right_x - pill_sz < 160) continue;
+            const int x1 = right_x - pill_sz;
+            const int x2 = right_x;
+            ti.x1 = static_cast<int16_t>(x1);
+            ti.x2 = static_cast<int16_t>(x2);
+            right_x = x1 - 4;
+            ++drawn;
+
+            fill_rounded_rect_aa(canvas_, static_cast<float>(x1), pill_y,
+                                 static_cast<float>(pill_sz), static_cast<float>(pill_sz),
+                                 6.0f, 0xffffff, 0.12f);
+            stroke_rounded_rect_aa(canvas_, static_cast<float>(x1) + 0.5f, pill_y + 0.5f,
+                                   static_cast<float>(pill_sz - 1), static_cast<float>(pill_sz - 1),
+                                   5.5f, 1.0f, acc, 0.45f);
+            const std::string& src = !ti.title.empty() ? ti.title : (!ti.id.empty() ? ti.id : ti.service);
+            char letter = 'T';
+            for (unsigned char c : src) {
+                if (std::isalnum(c)) {
+                    letter = static_cast<char>(std::toupper(c));
+                    break;
+                }
+            }
+            const std::string lbl(1, letter);
+            const int lw = f_bold.measure_text(lbl, 10);
+            f_bold.draw_text(canvas_, x1 + (pill_sz - lw) / 2, static_cast<int>(cy) + 4, lbl, 10, 0xf1f5f9);
+        }
+    }
 }
 
 void Panel::redraw() {
@@ -2059,92 +5673,168 @@ void Panel::redraw() {
                 std::min(bg_strip_.pixels.size(), canvas_.pixels.size()),
                 canvas_.pixels.begin());
 
+    bind_tasks_to_pins();
+
+    int unpinned_count = 0;
+    for (const auto& t : task_items_) {
+        if (t.pinned_idx < 0) ++unpinned_count;
+    }
+
     const float cy = static_cast<float>(height_) * 0.5f;
     const int baseline_y = static_cast<int>(height_ / 2 + 4);
     const FontRenderer& clock_font = has_bold_font_ ? font_bold_ : font_regular_;
     const FontRenderer& title_font = has_regular_font_ ? font_regular_ : font_bold_;
     const FontRenderer& icon_font = has_bold_font_ ? font_bold_ : font_regular_;
     const std::string clock_str = last_clock_.empty() ? format_clock() : last_clock_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
     pinned_hit_items_.clear();
+    ws_pill_hits_.clear();
 
-    if (is_taskbar_style()) {
-        // Centered taskbar (bottom or top):
-        // Left: Workspace pill, Center: Start + Pinned Apps + Running Apps, Right: Tray + Clock
-        fill_rect_alpha(canvas_, 0, is_bottom_bar() ? 0 : static_cast<int>(height_) - 1,
-                        width_, 1, 0xffffff, 0.14f);
+    auto draw_workspace_dots = [&](float start_x) -> float {
+        float wx = start_x;
+        const float pill_w = 22.0f;
+        const float pill_h = std::min<float>(20.0f, static_cast<float>(height_) - 6.0f);
+        const float pill_y = (static_cast<float>(height_) - pill_h) * 0.5f;
+        const float gap = 4.0f;
+        const FontRenderer& wf = has_bold_font_ ? font_bold_ : font_regular_;
 
-        // 1. Left Workspace indicator pill
-        float ws_x = 14.0f;
-        ws_hit_min_x_ = 8;
         for (uint32_t i = 0; i < num_desktops_; ++i) {
-            if (i == current_desktop_) {
-                fill_rounded_rect_aa(canvas_, ws_x, cy - 3.5f, 22.0f, 7.0f, 3.5f, 0xf8fafc, 0.95f);
-                ws_x += 28.0f;
-            } else {
-                fill_circle_aa(canvas_, ws_x + 3.5f, cy, 3.2f, 0xd1d5db, 0.55f);
-                ws_x += 13.0f;
+            const bool active = (i == current_desktop_);
+            const bool occupied = (i < 4 && ws_window_counts_[i] > 0);
+            const bool urgent = (i < 4 && ws_urgent_[i] && !active);
+
+            const uint32_t fill_col = active
+                                          ? acc_fill
+                                          : (urgent ? 0xef4444 : 0xffffff);
+            const float fill_a = active
+                                     ? 0.68f
+                                     : (urgent ? 0.38f : (occupied ? 0.13f : 0.055f));
+            fill_rounded_rect_aa(canvas_, wx, pill_y, pill_w, pill_h, 6.0f, fill_col, fill_a);
+
+            if (active || urgent || occupied) {
+                const uint32_t border_col = active ? acc : (urgent ? 0xf87171 : 0x64748b);
+                const float border_a = active ? 0.94f : (urgent ? 0.90f : 0.45f);
+                stroke_rounded_rect_aa(canvas_, wx + 0.5f, pill_y + 0.5f,
+                                       pill_w - 1.0f, pill_h - 1.0f, 5.5f, 1.0f,
+                                       border_col, border_a);
             }
+
+            const std::string num_s = std::to_string(i + 1);
+            const int tw = wf.measure_text(num_s, 10);
+            const uint32_t txt_col = active ? 0xffffff : (urgent ? 0xfecaca : (occupied ? 0xe2e8f0 : 0x94a3b8));
+            wf.draw_text(canvas_, static_cast<int>(wx) + std::max(3, (static_cast<int>(pill_w) - tw) / 2),
+                         static_cast<int>(cy) + 3, num_s, 10, txt_col);
+
+            // Occupied indicator dot or urgent dot at bottom center of pill
+            if (urgent) {
+                fill_circle_aa(canvas_, wx + pill_w * 0.5f, pill_y + pill_h - 2.3f, 1.7f, 0xfca5a5, 0.98f);
+            } else if (occupied && !active) {
+                fill_circle_aa(canvas_, wx + pill_w * 0.5f, pill_y + pill_h - 2.2f, 1.5f, acc, 0.92f);
+            }
+
+            ws_pill_hits_.push_back(WsPillHit{
+                i,
+                static_cast<int16_t>(wx),
+                static_cast<int16_t>(wx + pill_w)
+            });
+            wx += pill_w + gap;
         }
-        ws_hit_max_x_ = static_cast<int16_t>(ws_x + 6.0f);
+        return wx;
+    };
 
-        // 2. Right Clock + System Tray
-        const int clock_w = clock_font.measure_text(clock_str, 12);
-        const int clock_x = static_cast<int>(width_) - clock_w - 14;
-        clock_font.draw_text(canvas_, clock_x, baseline_y, clock_str, 12, 0xf3f4f6);
-        draw_status_icons(clock_x - 10);
-
-        // 3. Centered Windows 11 cluster: Start Grid + Pinned Apps + Running window pills
-        const int start_w = 36;
-        const int pin_btn_w = 34;
-        const int pin_gap = 6;
-        const int n_pins = static_cast<int>(taskbar_pins_.size());
-        const int pins_w = n_pins > 0 ? (n_pins * pin_btn_w + (n_pins - 1) * pin_gap + 10) : 0;
-        const int n_items = static_cast<int>(task_items_.size());
-        const int avail_for_tasks = std::max(0, live_hit_min_x_ - ws_hit_max_x_ - start_w - pins_w - 60);
-        const int pill_w = n_items > 0 ? std::clamp(136, 64, std::max(64, avail_for_tasks / std::max(1, n_items))) : 0;
-        const int gap = 6;
-        const int tasks_w = n_items > 0 ? (n_items * pill_w + (n_items - 1) * gap + 12) : 0;
-        const int total_center_w = start_w + pins_w + tasks_w;
-        int cx = std::max(ws_hit_max_x_ + 16, (static_cast<int>(width_) - total_center_w) / 2);
-        if (cx + total_center_w > live_hit_min_x_ - 12) {
-            cx = std::max(ws_hit_max_x_ + 12, live_hit_min_x_ - 12 - total_center_w);
-        }
-
-        // Start / App Menu button
-        apps_hit_min_x_ = static_cast<int16_t>(cx);
-        apps_hit_max_x_ = static_cast<int16_t>(cx + start_w);
-        fill_rounded_rect_aa(canvas_, static_cast<float>(cx), 6.0f,
-                             static_cast<float>(start_w), static_cast<float>(height_ - 12),
-                             8.0f, popup_kind_ == PopupKind::AppMenu ? 0x2563eb : 0xffffff,
-                             popup_kind_ == PopupKind::AppMenu ? 0.90f : 0.10f);
-        const float gx = static_cast<float>(cx) + 11.0f;
+    auto draw_apps_3x3 = [&](float x0, float step, float dot_r, uint32_t col) {
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
-                fill_circle_aa(canvas_, gx + c * 6.0f, cy - 6.0f + r * 6.0f,
-                               1.6f, 0x38bdf8, 0.96f);
+                fill_circle_aa(canvas_, x0 + c * step, cy - step + r * step, dot_r, col, 0.95f);
             }
         }
+    };
 
-        // Pinned Apps
-        int tx = cx + start_w + 10;
-        for (const auto& pin_app : taskbar_pins_) {
-            if (tx + pin_btn_w > live_hit_min_x_ - 10) break;
-            fill_rounded_rect_aa(canvas_, static_cast<float>(tx), 5.0f,
-                                 static_cast<float>(pin_btn_w), static_cast<float>(height_ - 10),
-                                 8.0f, 0xffffff, 0.08f);
-            app_registry_.draw_app_icon(canvas_, pin_app, tx + 5, (height_ - 24) / 2, 24, icon_font);
-            pinned_hit_items_.push_back(PinnedItem{pin_app, static_cast<int16_t>(tx),
-                                                   static_cast<int16_t>(tx + pin_btn_w)});
-            tx += pin_btn_w + pin_gap;
+    auto draw_pinned_strip = [&](int& tx, int max_x, int btn_w, int gap, int icon_sz,
+                                 float pad_y, float radius, float idle_bg_alpha) -> int {
+        int drawn_pins = 0;
+        for (size_t pin_idx = 0; pin_idx < taskbar_pins_.size(); ++pin_idx) {
+            if (tx + btn_w > max_x) break;
+            const DesktopApp& pin_app = taskbar_pins_[pin_idx];
+
+            PinnedItem pitem;
+            pitem.app = pin_app;
+            pitem.x1 = static_cast<int16_t>(tx);
+            pitem.x2 = static_cast<int16_t>(tx + btn_w);
+            bool any_visible = false;
+            for (const auto& t : task_items_) {
+                const bool belongs = settings_.separate_open_windows
+                    ? (match_task_to_pin_score(t, pin_app) > 0)
+                    : (t.pinned_idx == static_cast<int>(pin_idx));
+                if (belongs) {
+                    pitem.running_windows.push_back(t.window);
+                    if (!t.minimized) any_visible = true;
+                    if (t.window == active_window_ && !t.minimized) {
+                        pitem.has_active = true;
+                    }
+                }
+            }
+            pitem.all_minimized = (!pitem.running_windows.empty() && !any_visible);
+
+            const float bg_alpha = pitem.has_active
+                ? 0.22f
+                : (!pitem.running_windows.empty() ? (pitem.all_minimized ? 0.09f : 0.14f) : idle_bg_alpha);
+            fill_rounded_rect_aa(canvas_, static_cast<float>(tx), pad_y,
+                                 static_cast<float>(btn_w), static_cast<float>(height_) - 2.0f * pad_y,
+                                 radius, 0xffffff, bg_alpha);
+            if (task_drag_active_ && task_drag_kind_ == TaskDragKind::Pinned &&
+                pin_app.id == task_drag_pin_id_) {
+                stroke_rounded_rect_aa(canvas_, static_cast<float>(tx) + 0.5f, pad_y + 0.5f,
+                                       static_cast<float>(btn_w) - 1.0f,
+                                       static_cast<float>(height_) - 2.0f * pad_y - 1.0f,
+                                       radius, 1.8f, acc, 0.96f);
+            }
+            app_registry_.draw_app_icon(canvas_, pin_app,
+                                        tx + (btn_w - icon_sz) / 2,
+                                        (static_cast<int>(height_) - icon_sz) / 2,
+                                        icon_sz, icon_font);
+
+            if (!pitem.running_windows.empty()) {
+                const bool compact_bar = (height_ < 40);
+                const float line_w = pitem.has_active
+                    ? (compact_bar ? 14.0f : std::clamp(static_cast<float>(btn_w) - 12.0f, 14.0f, 22.0f))
+                    : (compact_bar ? 8.0f : 10.0f);
+                const float line_h = compact_bar ? 2.0f : (pitem.has_active ? 2.8f : 2.2f);
+                const float line_y = static_cast<float>(height_) - (compact_bar ? 3.0f : 4.0f);
+                const float line_x = static_cast<float>(tx) + (static_cast<float>(btn_w) - line_w) * 0.5f;
+                const uint32_t line_col = pitem.all_minimized ? 0x94a3b8 : acc;
+                fill_rounded_rect_aa(canvas_, line_x, line_y, line_w, line_h, line_h * 0.5f,
+                                     line_col, pitem.has_active ? 0.98f : 0.85f);
+                if (!compact_bar && pitem.running_windows.size() > 1) {
+                    fill_circle_aa(canvas_, line_x + line_w + 3.0f, line_y + line_h * 0.5f,
+                                   1.4f, line_col, 0.90f);
+                }
+            }
+
+            pinned_hit_items_.push_back(std::move(pitem));
+            ++drawn_pins;
+            tx += btn_w + gap;
         }
-
-        if (n_pins > 0 && !task_items_.empty() && tx + 10 < live_hit_min_x_) {
-            fill_rect_alpha(canvas_, tx + 1, 10, 1, height_ - 20, 0xffffff, 0.16f);
-            tx += 8;
+        if (drawn_pins < static_cast<int>(taskbar_pins_.size())) {
+            unpinned_count = 0;
+            for (auto& t : task_items_) {
+                if (t.pinned_idx >= drawn_pins) t.pinned_idx = -1;
+                if (t.pinned_idx < 0) ++unpinned_count;
+            }
         }
+        return drawn_pins;
+    };
 
+    auto draw_task_pills = [&](int& tx, int max_x, int pill_w, int gap, float pad_y,
+                               float radius, int font_px, bool centered_indicator) {
         for (auto& item : task_items_) {
-            if (tx + pill_w > live_hit_min_x_ - 10) {
+            if (item.pinned_idx >= 0) {
+                item.x1 = 0;
+                item.x2 = -1;
+                continue;
+            }
+            if (tx + pill_w > max_x) {
                 item.x1 = 0;
                 item.x2 = -1;
                 continue;
@@ -2153,121 +5843,219 @@ void Panel::redraw() {
             item.x2 = static_cast<int16_t>(tx + pill_w);
 
             const bool is_active = (item.window == active_window_ && !item.minimized);
-            const float bg_alpha = is_active ? 0.20f : (item.minimized ? 0.05f : 0.11f);
-            fill_rounded_rect_aa(canvas_, static_cast<float>(tx), 6.0f,
-                                 static_cast<float>(pill_w), static_cast<float>(height_ - 12),
-                                 8.0f, 0xffffff, bg_alpha);
+            const float bg_alpha = is_active ? 0.22f : (item.minimized ? 0.04f : 0.10f);
+            fill_rounded_rect_aa(canvas_, static_cast<float>(tx), pad_y,
+                                 static_cast<float>(pill_w), static_cast<float>(height_) - 2.0f * pad_y,
+                                 radius, 0xffffff, bg_alpha);
+            if (task_drag_active_ && task_drag_kind_ == TaskDragKind::Task &&
+                item.window == task_drag_win_) {
+                stroke_rounded_rect_aa(canvas_, static_cast<float>(tx) + 0.5f, pad_y + 0.5f,
+                                       static_cast<float>(pill_w) - 1.0f,
+                                       static_cast<float>(height_) - 2.0f * pad_y - 1.0f,
+                                       radius, 1.8f, acc, 0.96f);
+            }
             if (is_active) {
-                fill_rounded_rect_aa(canvas_, static_cast<float>(tx + pill_w / 2 - 12),
-                                     static_cast<float>(height_ - 4),
-                                     24.0f, 2.5f, 1.2f, 0x38bdf8, 0.98f);
-            } else {
+                if (centered_indicator) {
+                    fill_rounded_rect_aa(canvas_, static_cast<float>(tx + pill_w / 2 - 12),
+                                         static_cast<float>(height_ - 4),
+                                         24.0f, 2.5f, 1.2f, acc, 0.98f);
+                } else {
+                    fill_rounded_rect_aa(canvas_, static_cast<float>(tx + 8),
+                                         static_cast<float>(height_ - 3),
+                                         static_cast<float>(pill_w - 16), 2.0f, 1.0f, acc, 0.96f);
+                }
+            } else if (centered_indicator) {
                 fill_circle_aa(canvas_, static_cast<float>(tx + pill_w / 2),
                                static_cast<float>(height_ - 3), 1.8f, 0x94a3b8, 0.85f);
             }
-            const std::string label = ellipsize(title_font, item.title, 12, pill_w - 16);
-            title_font.draw_text(canvas_, tx + 8, baseline_y, label, 12,
+            const std::string label = ellipsize(title_font, item.title, font_px, pill_w - 16);
+            title_font.draw_text(canvas_, tx + 8, baseline_y, label, font_px,
                                  item.minimized ? 0x94a3b8 : 0xf1f5f9);
             tx += pill_w + gap;
         }
+    };
+
+    if (is_taskbar_style()) {
+        const bool is_dock = is_floating_dock();
+        if (is_dock) {
+            fill_rect_alpha(canvas_, 18, 1, std::max(0, static_cast<int>(width_) - 36), 1, 0xffffff, 0.20f);
+            stroke_rounded_rect_aa(canvas_, 0.5f, 0.5f,
+                                   static_cast<float>(width_) - 1.0f,
+                                   static_cast<float>(height_) - 1.0f,
+                                   15.5f, 1.0f, 0xffffff, 0.22f);
+        } else {
+            fill_rect_alpha(canvas_, 0, is_bottom_bar() ? 0 : static_cast<int>(height_) - 1,
+                            width_, 1, 0xffffff, 0.14f);
+        }
+
+        // 1. Left Workspace indicator pill
+        ws_hit_min_x_ = is_dock ? 12 : 8;
+        const float ws_end_x = draw_workspace_dots(is_dock ? 18.0f : 14.0f);
+        ws_hit_max_x_ = static_cast<int16_t>(ws_end_x + 4.0f);
+
+        // 2. Right Clock + System Tray
+        const int clock_w = clock_font.measure_text(clock_str, 12);
+        const int right_pad = is_dock ? 18 : 14;
+        const int clock_x = static_cast<int>(width_) - clock_w - right_pad;
+        clock_font.draw_text(canvas_, clock_x, baseline_y, clock_str, 12, 0xf3f4f6);
+        draw_status_icons(clock_x - 10);
+
+        // 3. Centered cluster: Start Grid + Pinned Apps + unpinned Running window pills
+        const int right_bound = status_left_edge();
+        const int start_w = is_dock ? 40 : 36;
+        const int pin_btn_w = is_dock ? 40 : 34;
+        const int pin_icon_sz = is_dock ? 30 : 24;
+        const int pin_gap = is_dock ? 8 : 6;
+        const int n_pins = static_cast<int>(taskbar_pins_.size());
+        const int pins_w = n_pins > 0 ? (n_pins * pin_btn_w + (n_pins - 1) * pin_gap + 10) : 0;
+        const int n_items = unpinned_count;
+        const int avail_for_tasks = std::max(0, right_bound - ws_hit_max_x_ - start_w - pins_w - 60);
+        const int pill_w = n_items > 0 ? std::clamp(136, 64, std::max(64, avail_for_tasks / std::max(1, n_items))) : 0;
+        const int gap = 6;
+        const int tasks_w = n_items > 0 ? (n_items * pill_w + (n_items - 1) * gap + 12) : 0;
+        const int total_center_w = start_w + pins_w + tasks_w;
+        int cx = std::max(ws_hit_max_x_ + 16, (static_cast<int>(width_) - total_center_w) / 2);
+        if (cx + total_center_w > right_bound - 12) {
+            cx = std::max(ws_hit_max_x_ + 12, right_bound - 12 - total_center_w);
+        }
+
+        // Start / App Menu button
+        apps_hit_min_x_ = static_cast<int16_t>(cx);
+        apps_hit_max_x_ = static_cast<int16_t>(cx + start_w);
+        const float start_r = is_dock ? 10.0f : 8.0f;
+        fill_rounded_rect_aa(canvas_, static_cast<float>(cx), 6.0f,
+                             static_cast<float>(start_w), static_cast<float>(height_ - 12),
+                             start_r, popup_kind_ == PopupKind::AppMenu ? acc_fill : 0xffffff,
+                             popup_kind_ == PopupKind::AppMenu ? 0.90f : 0.11f);
+        draw_apps_3x3(static_cast<float>(cx) + (start_w - 12.0f) * 0.5f, 6.0f, 1.6f,
+                       popup_kind_ == PopupKind::AppMenu ? 0xffffff : acc);
+
+        // Pinned Apps + Unpinned Running Window Pills
+        int tx = cx + start_w + 10;
+        const int drawn_pins = draw_pinned_strip(
+            tx, right_bound - 10, pin_btn_w, pin_gap, pin_icon_sz,
+            is_dock ? 6.0f : 5.0f, is_dock ? 10.0f : 8.0f, is_dock ? 0.10f : 0.08f);
+
+        if (drawn_pins > 0 && unpinned_count > 0 && tx + 10 < right_bound) {
+            fill_rect_alpha(canvas_, tx + 1, 10, 1, height_ - 20, 0xffffff, 0.16f);
+            tx += 8;
+        }
+        const int final_pill_w = (unpinned_count > 0)
+            ? std::clamp(136, 64, std::max(64, (right_bound - 10 - tx) / std::max(1, unpinned_count)))
+            : pill_w;
+        draw_task_pills(tx, right_bound - 10, final_pill_w, gap, 6.0f, is_dock ? 10.0f : 8.0f, 12, true);
+    } else if (bar_layout_ == BarLayout::ClassicBottom) {
+        fill_rect_alpha(canvas_, 0, 0, width_, 1, 0xffffff, 0.14f);
+
+        // 1. Left Start + "Apps" button
+        const int start_w = 82;
+        apps_hit_min_x_ = 0;
+        apps_hit_max_x_ = static_cast<int16_t>(8 + start_w + 2);
+        fill_rounded_rect_aa(canvas_, 8.0f, 6.0f, static_cast<float>(start_w),
+                             static_cast<float>(height_ - 12), 8.0f,
+                             popup_kind_ == PopupKind::AppMenu ? acc_fill : 0xffffff,
+                             popup_kind_ == PopupKind::AppMenu ? 0.92f : 0.12f);
+        draw_apps_3x3(18.0f, 5.5f, 1.5f, popup_kind_ == PopupKind::AppMenu ? 0xffffff : acc);
+        icon_font.draw_text(canvas_, 40, baseline_y, "Apps", 12, 0xf8fafc);
+
+        // 2. Right Clock + Status Icons + Workspace pills on right side
+        const int clock_w = clock_font.measure_text(clock_str, 12);
+        const int clock_x = static_cast<int>(width_) - clock_w - 14;
+        clock_font.draw_text(canvas_, clock_x, baseline_y, clock_str, 12, 0xf3f4f6);
+        draw_status_icons(clock_x - 10);
+
+        const int right_bound = status_left_edge();
+        const int ws_span = static_cast<int>(num_desktops_) * 26;
+        const int ws_x0 = std::max<int>(apps_hit_max_x_ + 20, right_bound - ws_span - 18);
+        ws_hit_min_x_ = static_cast<int16_t>(ws_x0 - 6);
+        const float ws_end = draw_workspace_dots(static_cast<float>(ws_x0));
+        ws_hit_max_x_ = static_cast<int16_t>(std::min<int>(right_bound - 6, static_cast<int>(ws_end) + 4));
+
+        // 3. Left-aligned Pinned Icons + Unpinned Wide Labeled Task Buttons
+        int tx = apps_hit_max_x_ + 8;
+        draw_pinned_strip(tx, ws_hit_min_x_ - 16, 30, 4, 22, 5.0f, 7.0f, 0.08f);
+
+        const int avail_task_w = ws_hit_min_x_ - tx - 14;
+        if (unpinned_count > 0 && avail_task_w > 60) {
+            fill_rect_alpha(canvas_, tx + 2, 8, 1, height_ - 16, 0xffffff, 0.16f);
+            tx += 9;
+            const int gap = 6;
+            const int pill_w = std::clamp((avail_task_w - 8 - gap * (unpinned_count - 1)) / unpinned_count, 72, 180);
+            draw_task_pills(tx, ws_hit_min_x_ - 8, pill_w, gap, 6.0f, 7.0f, 12, false);
+        } else {
+            for (auto& item : task_items_) {
+                item.x1 = 0;
+                item.x2 = -1;
+            }
+        }
     } else {
+        // TopBar or CompactBottom
+        fill_rect_alpha(canvas_, 0, is_bottom_bar() ? 0 : static_cast<int>(height_) - 1,
+                        width_, 1, 0xffffff, 0.12f);
+
         // 1. Left App Menu 3x3 grid icon
         const float grid_x = 12.0f;
         apps_hit_min_x_ = 0;
         if (popup_kind_ == PopupKind::AppMenu) {
             fill_rounded_rect_aa(canvas_, grid_x - 4.0f, 3.0f, 22.0f,
-                                 static_cast<float>(height_ - 6), 5.0f, 0xffffff, 0.18f);
+                                 static_cast<float>(height_ - 6), 5.0f, acc_fill, 0.45f);
         }
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                fill_circle_aa(canvas_, grid_x + 2.0f + c * 5.0f, cy - 5.0f + r * 5.0f,
-                               1.3f, 0xf1f5f9, 0.92f);
-            }
-        }
+        draw_apps_3x3(grid_x + 2.0f, 5.0f, 1.3f, 0xf1f5f9);
         apps_hit_max_x_ = 36;
 
-        // 2. Workspace indicator pill ([===  o])
+        // 2. Workspace indicator pill
         ws_hit_min_x_ = 37;
-        float ws_x = 44.0f;
-        for (uint32_t i = 0; i < num_desktops_; ++i) {
-            if (i == current_desktop_) {
-                fill_rounded_rect_aa(canvas_, ws_x, cy - 3.5f, 22.0f, 7.0f, 3.5f, 0xf8fafc, 0.95f);
-                ws_x += 28.0f;
-            } else {
-                fill_circle_aa(canvas_, ws_x + 3.5f, cy, 3.2f, 0xd1d5db, 0.55f);
-                ws_x += 13.0f;
-            }
-        }
-        ws_hit_max_x_ = static_cast<int16_t>(ws_x + 6.0f);
+        const float ws_end_x = draw_workspace_dots(44.0f);
+        ws_hit_max_x_ = static_cast<int16_t>(ws_end_x + 4.0f);
 
-        // 3. Center module: Clock ("nov 16  16:52")
+        // 3. Right module: Recording Pill + Gemini Live + Terminal + Quick Settings system tray
+        draw_status_icons(static_cast<int>(width_) - 6);
+        const int right_bound = status_left_edge();
+
+        // 4. Center module: Clock
         const int clock_w = clock_font.measure_text(clock_str, 13);
-        const int clock_x = std::max(ws_hit_max_x_ + 12, (static_cast<int>(width_) - clock_w) / 2);
+        int clock_x = std::max(ws_hit_max_x_ + 12, (static_cast<int>(width_) - clock_w) / 2);
+        clock_x = std::min(clock_x, std::max<int>(ws_hit_max_x_ + 8, right_bound - clock_w - 14));
         clock_font.draw_text(canvas_, clock_x, baseline_y, clock_str, 13, 0xf3f4f6);
 
-        // 4. Right module: Terminal + Quick Settings system tray
-        draw_status_icons(static_cast<int>(width_) - 6);
-
-        // 5. Pinned apps + Taskbar window pills between workspace pill and centered clock
+        // 5. Pinned apps + Unpinned Taskbar window pills between workspace pill and centered clock
         int tx = ws_hit_max_x_ + 6;
         if (!taskbar_pins_.empty() && tx + 28 < clock_x) {
             fill_rect_alpha(canvas_, ws_hit_max_x_, 7, 1, height_ - 14, 0xffffff, 0.16f);
-            for (const auto& pin_app : taskbar_pins_) {
-                if (tx + 24 > clock_x - 10) break;
-                fill_rounded_rect_aa(canvas_, static_cast<float>(tx), 4.0f,
-                                     22.0f, static_cast<float>(height_ - 8),
-                                     5.0f, 0xffffff, 0.08f);
-                app_registry_.draw_app_icon(canvas_, pin_app, tx + 2, (height_ - 18) / 2, 18, icon_font);
-                pinned_hit_items_.push_back(PinnedItem{pin_app, static_cast<int16_t>(tx),
-                                                       static_cast<int16_t>(tx + 22)});
-                tx += 26;
-            }
+            draw_pinned_strip(tx, clock_x - 10, 22, 4, 18, 4.0f, 5.0f, 0.08f);
         }
 
         const int avail_task_w = clock_x - tx - 14;
-        if (!task_items_.empty() && avail_task_w > 48) {
+        if (unpinned_count > 0 && avail_task_w > 48) {
             fill_rect_alpha(canvas_, tx + 2, 7, 1, height_ - 14, 0xffffff, 0.16f);
-            const int n_items = static_cast<int>(task_items_.size());
             const int gap = 6;
-            const int pill_w = std::clamp((avail_task_w - gap * (n_items - 1)) / n_items, 48, 150);
+            const int pill_w = std::clamp((avail_task_w - gap * (unpinned_count - 1)) / unpinned_count, 48, 150);
             tx += 8;
-
+            draw_task_pills(tx, clock_x - 10, pill_w, gap, 4.0f, 6.0f, 11, false);
+        } else {
             for (auto& item : task_items_) {
-                if (tx + pill_w > clock_x - 10) {
-                    item.x1 = 0;
-                    item.x2 = -1;
-                    continue;
-                }
-                item.x1 = static_cast<int16_t>(tx);
-                item.x2 = static_cast<int16_t>(tx + pill_w);
-
-                const bool is_active = (item.window == active_window_ && !item.minimized);
-                const float bg_alpha = is_active ? 0.18f : (item.minimized ? 0.04f : 0.09f);
-                fill_rounded_rect_aa(canvas_, static_cast<float>(tx), 4.0f,
-                                     static_cast<float>(pill_w), static_cast<float>(height_ - 8),
-                                     6.0f, 0xffffff, bg_alpha);
-                if (is_active) {
-                    fill_rounded_rect_aa(canvas_, static_cast<float>(tx + 8),
-                                         static_cast<float>(height_ - 3),
-                                         static_cast<float>(pill_w - 16), 2.0f,
-                                         1.0f, 0x38bdf8, 0.95f);
-                }
-
-                const std::string label = ellipsize(title_font, item.title, 11, pill_w - 16);
-                title_font.draw_text(canvas_, tx + 8, baseline_y, label, 11,
-                                     item.minimized ? 0x94a3b8 : 0xf1f5f9);
-                tx += pill_w + gap;
+                item.x1 = 0;
+                item.x2 = -1;
             }
         }
     }
 
-    upload_pixels_to_pixmap(conn_, screen_, backbuf_, width_, height_, canvas_.pixels);
+    if (panel_depth_ == 32) {
+        fill_argb32_premul_buffer(canvas_.pixels, panel_argb_buf_, panel_live_glass_active_,
+                                  0x0b101bu, 178);
+        panel_shm_.upload_subrect(conn_, screen_, backbuf_, gc_,
+                                  width_, height_, 0, 0, 0, 0, width_, height_,
+                                  panel_argb_buf_, panel_depth_);
+    } else {
+        panel_shm_.upload(conn_, screen_, backbuf_, gc_, width_, height_, canvas_.pixels);
+    }
     xcb_copy_area(conn_, backbuf_, win_, gc_, 0, 0, 0, 0, width_, height_);
 }
 
 void Panel::spawn_command(const char* cmd) {
     const pid_t pid = fork();
     if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
         setsid();
         prepare_x11_app_env();
         if (cmd && std::string(cmd).find("gnome-control-center") != std::string::npos) {
@@ -2280,10 +6068,18 @@ void Panel::spawn_command(const char* cmd) {
 }
 
 void Panel::spawn_terminal() {
+    const std::string term = resolve_lunar_tool("lunar-terminal");
     const pid_t pid = fork();
     if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
         setsid();
         prepare_x11_app_env();
+        if (access(term.c_str(), X_OK) == 0) {
+            const char* const argv_lunar[] = {term.c_str(), nullptr};
+            execvp(argv_lunar[0], const_cast<char* const*>(argv_lunar));
+        }
+        const char* const argv_path[] = {"lunar-terminal", nullptr};
+        execvp(argv_path[0], const_cast<char* const*>(argv_path));
         const char* const argv_primary[] = {"x-terminal-emulator", nullptr};
         execvp(argv_primary[0], const_cast<char* const*>(argv_primary));
         const char* const argv_fallback[] = {"gnome-terminal", nullptr};
@@ -2296,26 +6092,32 @@ namespace {
 
 std::string extract_json_string(const std::string& json, const char* key) {
     const std::string needle = std::string("\"") + key + "\"";
-    const size_t kpos = json.find(needle);
-    if (kpos == std::string::npos) return "";
-    const size_t colon = json.find(':', kpos + needle.size());
-    if (colon == std::string::npos) return "";
-    const size_t q1 = json.find('"', colon + 1);
-    if (q1 == std::string::npos) return "";
-    std::string out;
-    for (size_t i = q1 + 1; i < json.size(); ++i) {
-        if (json[i] == '\\' && i + 1 < json.size()) {
-            const char nxt = json[i + 1];
-            if (nxt == 'n') out.push_back(' ');
-            else out.push_back(nxt);
-            ++i;
-        } else if (json[i] == '"') {
-            break;
-        } else {
-            out.push_back(json[i]);
+    size_t search_pos = 0;
+    while (true) {
+        const size_t kpos = json.find(needle, search_pos);
+        if (kpos == std::string::npos) return "";
+        search_pos = kpos + needle.size();
+        // Skip escaped matches inside string values (e.g. \"error\")
+        if (kpos > 0 && json[kpos - 1] == '\\') continue;
+        const size_t after_key = json.find_first_not_of(" \t\r\n", search_pos);
+        if (after_key == std::string::npos || json[after_key] != ':') continue;
+        const size_t val_pos = json.find_first_not_of(" \t\r\n", after_key + 1);
+        if (val_pos == std::string::npos || json[val_pos] != '"') return "";
+        std::string out;
+        for (size_t i = val_pos + 1; i < json.size(); ++i) {
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                const char nxt = json[i + 1];
+                if (nxt == 'n') out.push_back(' ');
+                else out.push_back(nxt);
+                ++i;
+            } else if (json[i] == '"') {
+                break;
+            } else {
+                out.push_back(json[i]);
+            }
         }
+        return out;
     }
-    return out;
 }
 
 bool extract_json_bool(const std::string& json, const char* key, bool fallback) {
@@ -2337,10 +6139,51 @@ std::string clip_text(const std::string& s, size_t max_len) {
     return s.substr(0, max_len - 3) + "...";
 }
 
+std::string live_tmp_path(const char* fname) {
+    const char* env_dir = std::getenv("LUNAR_LIVE_TMP_DIR");
+    if (env_dir && *env_dir) {
+        return (std::filesystem::path(env_dir) / fname).string();
+    }
+    const char* xdg_rt = std::getenv("XDG_RUNTIME_DIR");
+    if (xdg_rt && *xdg_rt) {
+        std::error_code ec;
+        const std::filesystem::path rt_dir(xdg_rt);
+        if (std::filesystem::is_directory(rt_dir, ec)) {
+            if (std::filesystem::exists(rt_dir / "lunar-live-state.json", ec) ||
+                !std::filesystem::exists("/tmp/lunar-live-state.json", ec)) {
+                return (rt_dir / fname).string();
+            }
+        }
+    }
+    return (std::filesystem::path("/tmp") / fname).string();
+}
+
 } // namespace
 
-bool Panel::refresh_live_status() {
-    std::ifstream in("/tmp/lunar-live-state.json");
+bool Panel::refresh_live_status(bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_live_stat_check_).count() < 250) {
+        return false;
+    }
+    last_live_stat_check_ = now;
+
+    const std::string state_path = live_tmp_path("lunar-live-state.json");
+    struct stat st{};
+    if (stat(state_path.c_str(), &st) != 0) {
+        return false;
+    }
+    if (!force &&
+        st.st_mtim.tv_sec == last_live_mtime_sec_ &&
+        st.st_mtim.tv_nsec == last_live_mtime_nsec_ &&
+        st.st_size == last_live_size_) {
+        return false;
+    }
+    last_live_mtime_sec_ = st.st_mtim.tv_sec;
+    last_live_mtime_nsec_ = st.st_mtim.tv_nsec;
+    last_live_size_ = st.st_size;
+
+    std::ifstream in(state_path);
     if (!in.is_open()) return false;
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (json.empty()) return false;
@@ -2368,8 +6211,46 @@ bool Panel::refresh_live_status() {
     return changed;
 }
 
+void Panel::ensure_gemini_live_daemon_running() {
+    if (const char* ns = std::getenv("LUNAR_LIVE_NO_SPAWN"); ns && *ns == '1') {
+        return;
+    }
+    const uid_t my_uid = getuid();
+    std::error_code ec;
+    for (const auto& ent : std::filesystem::directory_iterator("/proc", ec)) {
+        const std::string fname = ent.path().filename().string();
+        if (fname.empty() || !std::isdigit(static_cast<unsigned char>(fname[0]))) continue;
+        struct stat st{};
+        if (stat(ent.path().c_str(), &st) != 0 || st.st_uid != my_uid) continue;
+        std::ifstream cin(ent.path() / "cmdline", std::ios::binary);
+        if (!cin.is_open()) continue;
+        std::string cmdline((std::istreambuf_iterator<char>(cin)), std::istreambuf_iterator<char>());
+        if (cmdline.find("lunar_live.py") != std::string::npos) {
+            return;
+        }
+    }
+
+    static constexpr const char* kCandidates[] = {
+        "/home/lunar/Lunar_DE/scripts/lunar_live.py",
+        "/usr/share/lunar-de/scripts/lunar_live.py",
+        "/usr/local/share/lunar-de/scripts/lunar_live.py",
+    };
+    for (const char* p : kCandidates) {
+        if (access(p, R_OK) == 0) {
+            const std::string log_p = live_tmp_path("lunar-live.log");
+            const std::string cmd = "python3 " + shell_single_quote(p) +
+                                    " </dev/null >" + shell_single_quote(log_p) + " 2>&1";
+            spawn_command(cmd.c_str());
+            return;
+        }
+    }
+}
+
 void Panel::send_live_command(const char* cmd) {
-    std::ofstream out("/tmp/lunar-live-cmd", std::ios::app);
+    const std::string path = live_tmp_path("lunar-live-cmd");
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    std::ofstream out(path, std::ios::app);
     if (out.is_open()) {
         out << cmd << '\n';
         out.flush();
@@ -2506,7 +6387,7 @@ void Panel::draw_gemini_live() {
         ? "Click Start Live to talk with Gemini."
         : "You: " + clip_text(live_status_.user_text, 46);
     const std::string lunar_line = live_status_.model_text.empty()
-        ? "Shortcut: Super + G"
+        ? ("Shortcut: " + settings_.shortcut_gemini_live)
         : "Lunar: " + clip_text(live_status_.model_text, 44);
 
     f_reg.draw_text(popup_canvas_, 26, 130, you_line, 11, 0xcbd5e1);
@@ -2550,82 +6431,675 @@ void Panel::draw_gemini_live() {
     f_bold.draw_text(popup_canvas_, 292 + std::max(6, (72 - save_tw) / 2), 295, "Save", 11, 0xf8fafc);
 }
 
+void Panel::refresh_background_apps() {
+    std::vector<WindowPidInfo> winfo;
+    winfo.reserve(task_items_.size());
+    for (const auto& t : task_items_) {
+        WindowPidInfo wp;
+        wp.window = t.window;
+        wp.minimized = t.minimized;
+        wp.title = t.title;
+        wp.desktop = current_desktop_;
+        if (ewmh_initialized_) {
+            uint32_t pid_val = 0;
+            if (xcb_ewmh_get_wm_pid_reply(
+                    &ewmh_, xcb_ewmh_get_wm_pid(&ewmh_, t.window), &pid_val, nullptr)) {
+                wp.pid = static_cast<pid_t>(pid_val);
+            }
+            uint32_t desk_val = current_desktop_;
+            if (xcb_ewmh_get_wm_desktop_reply(
+                    &ewmh_, xcb_ewmh_get_wm_desktop(&ewmh_, t.window), &desk_val, nullptr)) {
+                wp.desktop = desk_val;
+            }
+        }
+        winfo.push_back(std::move(wp));
+    }
+    const char* disp_env = std::getenv("DISPLAY");
+    bg_apps_ = scan_background_apps(
+        app_registry_, winfo, current_desktop_, (disp_env && *disp_env) ? disp_env : ":0");
+    int bg_cnt = 0;
+    for (const auto& e : bg_apps_) {
+        if (e.state == BgAppState::Background) ++bg_cnt;
+    }
+    bg_only_count_ = bg_cnt;
+    last_bg_scan_sec_ = std::time(nullptr);
+}
+
+void Panel::handle_background_apps_click(int16_t x, int16_t y, uint8_t button, uint16_t state) {
+    const int max_vis = std::max(1, (static_cast<int>(popup_h_) - 68) / 48);
+    const int max_scroll = std::max(0, static_cast<int>(bg_apps_.size()) - max_vis);
+    if (button == 4) {
+        bg_scroll_offset_ = std::max(0, bg_scroll_offset_ - 1);
+        return;
+    }
+    if (button == 5) {
+        bg_scroll_offset_ = std::min(max_scroll, bg_scroll_offset_ + 1);
+        return;
+    }
+
+    if (button == XCB_BUTTON_INDEX_1 && y >= 10 && y <= 34 &&
+        x >= popup_w_ - 34 && x <= popup_w_ - 10) {
+        close_popup();
+        return;
+    }
+
+    const bool force_kill = (button == XCB_BUTTON_INDEX_3) || ((state & XCB_MOD_MASK_SHIFT) != 0);
+    if (bg_only_count_ > 0 && y >= 11 && y <= 33 &&
+        x >= popup_w_ - 126 && x <= popup_w_ - 42) {
+        for (const auto& entry : bg_apps_) {
+            if (entry.state == BgAppState::Background) {
+                terminate_background_app(entry, force_kill);
+            }
+        }
+        bg_pending_refresh_ = true;
+        bg_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
+        return;
+    }
+
+    if (y >= 52) {
+        const int vis = (y - 52) / 48;
+        const int local_y = (y - 52) % 48;
+        const int idx = bg_scroll_offset_ + vis;
+        if (local_y <= 42 && idx >= 0 && static_cast<size_t>(idx) < bg_apps_.size()) {
+            const auto& entry = bg_apps_[idx];
+            if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
+                if (!force_kill && entry.state != BgAppState::Background &&
+                    entry.window != XCB_WINDOW_NONE) {
+                    send_close_window(entry.window);
+                } else if (force_kill && entry.pids.empty() && entry.leader_pid <= 0 &&
+                           entry.window != XCB_WINDOW_NONE) {
+                    xcb_kill_client(conn_, entry.window);
+                    xcb_flush(conn_);
+                } else {
+                    terminate_background_app(entry, force_kill);
+                }
+                bg_pending_refresh_ = true;
+                bg_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
+                return;
+            }
+            if (button == XCB_BUTTON_INDEX_1 && entry.window != XCB_WINDOW_NONE) {
+                send_activate_window(entry.window);
+                close_popup();
+            }
+        }
+    }
+}
+
+void Panel::draw_background_apps() {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+
+    fill_rect_alpha(popup_canvas_, 0, 0, popup_w_, 46, 0xffffff, 0.03f);
+    fill_rect_alpha(popup_canvas_, 12, 46, static_cast<int>(popup_w_) - 24, 1, 0xffffff, 0.09f);
+
+    const int open_cnt = std::max(0, static_cast<int>(bg_apps_.size()) - bg_only_count_);
+    f_bold.draw_text(popup_canvas_, 16, 22, "Background & Running Apps", 13, 0xf8fafc);
+    f_reg.draw_text(popup_canvas_, 16, 38,
+                    std::to_string(bg_only_count_) + " background  ·  " +
+                        std::to_string(open_cnt) + " open",
+                    10, 0x94a3b8);
+
+    if (bg_only_count_ > 0) {
+        const bool hov_all = (last_popup_hover_id_ == 11);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 126), 11.0f,
+                             84.0f, 22.0f, 6.0f, hov_all ? 0xdc2626 : 0x991b1b, 0.92f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 125.5f), 11.5f,
+                               83.0f, 21.0f, 6.0f, 1.0f, 0xef4444, 0.85f);
+        const int bw = f_bold.measure_text("Close All Bg", 10);
+        f_bold.draw_text(popup_canvas_, popup_w_ - 126 + std::max(4, (84 - bw) / 2), 26,
+                         "Close All Bg", 10, 0xffffff);
+    }
+
+    const bool hov_x = (last_popup_hover_id_ == 10);
+    fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 34), 10.0f, 24.0f, 24.0f,
+                         6.0f, 0xffffff, hov_x ? 0.16f : 0.08f);
+    draw_line_aa(popup_canvas_, static_cast<float>(popup_w_ - 26), 18.0f,
+                 static_cast<float>(popup_w_ - 18), 26.0f, 1.5f, 0xe2e8f0, 0.92f);
+    draw_line_aa(popup_canvas_, static_cast<float>(popup_w_ - 18), 18.0f,
+                 static_cast<float>(popup_w_ - 26), 26.0f, 1.5f, 0xe2e8f0, 0.92f);
+
+    if (bg_apps_.empty()) {
+        f_reg.draw_text(popup_canvas_, 46, 110, "No background or running user apps detected", 11, 0x94a3b8);
+        return;
+    }
+
+    const int max_vis = std::max(1, (static_cast<int>(popup_h_) - 68) / 48);
+    const int max_scroll = std::max(0, static_cast<int>(bg_apps_.size()) - max_vis);
+    bg_scroll_offset_ = std::clamp(bg_scroll_offset_, 0, max_scroll);
+
+    for (int vis = 0; vis < max_vis; ++vis) {
+        const size_t idx = static_cast<size_t>(bg_scroll_offset_ + vis);
+        if (idx >= bg_apps_.size()) break;
+        const auto& entry = bg_apps_[idx];
+        const int ry = 52 + vis * 48;
+        const bool hov_row = (last_popup_hover_id_ == 100 + vis || last_popup_hover_id_ == 200 + vis);
+        const bool hov_close = (last_popup_hover_id_ == 200 + vis);
+
+        fill_rounded_rect_aa(popup_canvas_, 12.0f, static_cast<float>(ry),
+                             static_cast<float>(popup_w_ - 24), 42.0f, 8.0f,
+                             0xffffff, hov_row ? 0.10f : 0.055f);
+        if (hov_row) {
+            stroke_rounded_rect_aa(popup_canvas_, 12.5f, static_cast<float>(ry) + 0.5f,
+                                   static_cast<float>(popup_w_ - 25), 41.0f, 8.0f,
+                                   1.0f, acc, 0.45f);
+        }
+
+        if (entry.app_index >= 0 && static_cast<size_t>(entry.app_index) < app_registry_.apps().size()) {
+            app_registry_.draw_app_icon(popup_canvas_, app_registry_.apps()[entry.app_index],
+                                        20, ry + 8, 26, f_bold);
+        } else {
+            const uint32_t badge_col = (entry.state == BgAppState::Background) ? 0x92400e : 0x1e3a8a;
+            fill_rounded_rect_aa(popup_canvas_, 20.0f, static_cast<float>(ry + 8),
+                                 26.0f, 26.0f, 6.0f, badge_col, 0.92f);
+            std::string init = entry.name.empty() ? "?" : entry.name.substr(0, 1);
+            init[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(init[0])));
+            const int iw = f_bold.measure_text(init, 12);
+            f_bold.draw_text(popup_canvas_, 20 + std::max(4, (26 - iw) / 2), ry + 25, init, 12, 0xf8fafc);
+        }
+
+        const std::string title = ellipsize(f_bold, entry.name, 12, static_cast<int>(popup_w_) - 140);
+        f_bold.draw_text(popup_canvas_, 56, ry + 18, title, 12, 0xf1f5f9);
+
+        std::string st_txt = "Active";
+        uint32_t st_col = 0x34d399;
+        if (entry.state == BgAppState::Background) {
+            st_txt = "Background";
+            st_col = 0xfbbf24;
+        } else if (entry.state == BgAppState::Minimized) {
+            st_txt = "Minimized";
+            st_col = 0x38bdf8;
+        } else if (entry.state == BgAppState::OtherWorkspace) {
+            st_txt = "Desk " + std::to_string(entry.desktop + 1);
+            st_col = 0xa5b4fc;
+        }
+        f_bold.draw_text(popup_canvas_, 56, ry + 34, st_txt, 10, st_col);
+        const int st_w = f_bold.measure_text(st_txt, 10);
+        std::string meta = " · " + std::to_string(entry.rss_mb) + " MB";
+        if (entry.proc_count > 1) {
+            meta += " · " + std::to_string(entry.proc_count) + " procs";
+        }
+        f_reg.draw_text(popup_canvas_, 58 + st_w, ry + 34, meta, 10, 0x94a3b8);
+
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 72),
+                             static_cast<float>(ry + 9), 54.0f, 24.0f, 6.0f,
+                             hov_close ? 0xef4444 : 0x991b1b, hov_close ? 0.96f : 0.78f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 71.5f),
+                               static_cast<float>(ry + 9.5f), 53.0f, 23.0f, 6.0f,
+                               1.0f, 0xf87171, hov_close ? 0.95f : 0.55f);
+        const int cw = f_bold.measure_text("Close", 10);
+        f_bold.draw_text(popup_canvas_, popup_w_ - 72 + std::max(4, (54 - cw) / 2), ry + 25,
+                         "Close", 10, 0xffffff);
+    }
+
+    if (static_cast<int>(bg_apps_.size()) > max_vis) {
+        f_reg.draw_text(popup_canvas_, 16, static_cast<int>(popup_h_) - 8,
+                        "Scroll for more · Shift+Click / Right-click Close to force kill",
+                        9, 0x64748b);
+    }
+}
+
+void Panel::connect_notify_daemon() {
+    if (notify_fd_ >= 0) {
+        close(notify_fd_);
+        notify_fd_ = -1;
+    }
+    const std::string sock_path = lunar_notify_socket_path();
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sock_path.size() >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return;
+    }
+    notify_fd_ = fd;
+    notify_rx_buf_.clear();
+    send_notify_command("{\"cmd\":\"subscribe\"}");
+}
+
+void Panel::send_notify_command(const std::string& json_line) {
+    if (notify_fd_ < 0) {
+        connect_notify_daemon();
+    }
+    if (notify_fd_ < 0) return;
+    std::string payload = json_line;
+    if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
+    const ssize_t n = send(notify_fd_, payload.data(), payload.size(), MSG_NOSIGNAL);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        close(notify_fd_);
+        notify_fd_ = -1;
+    }
+}
+
+bool Panel::poll_notify_ipc() {
+    if (notify_fd_ < 0) return false;
+    bool updated = false;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = recv(notify_fd_, buf, sizeof(buf), 0);
+        if (n > 0) {
+            notify_rx_buf_.append(buf, static_cast<size_t>(n));
+            if (notify_rx_buf_.size() > 262144) {
+                notify_rx_buf_.clear();
+                break;
+            }
+            size_t nl = 0;
+            while ((nl = notify_rx_buf_.find('\n')) != std::string::npos) {
+                std::string line = notify_rx_buf_.substr(0, nl);
+                notify_rx_buf_.erase(0, nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                NotifyState parsed;
+                if (parse_notify_state_json(line, parsed)) {
+                    notify_state_ = std::move(parsed);
+                    updated = true;
+                }
+            }
+        } else if (n == 0) {
+            close(notify_fd_);
+            notify_fd_ = -1;
+            break;
+        } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                close(notify_fd_);
+                notify_fd_ = -1;
+            }
+            break;
+        }
+    }
+    return updated;
+}
+
+namespace {
+std::string format_notify_timestamp(int64_t ts_sec) {
+    if (ts_sec <= 0) return "";
+    const std::time_t now_t = std::time(nullptr);
+    const int64_t diff = static_cast<int64_t>(now_t) - ts_sec;
+    if (diff < 45) return "Just now";
+    if (diff < 3600) return std::to_string(diff / 60) + "m ago";
+    if (diff < 86400) return std::to_string(diff / 3600) + "h ago";
+    std::time_t t = static_cast<std::time_t>(ts_sec);
+    std::tm lt{};
+    localtime_r(&t, &lt);
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    return std::string(buf);
+}
+} // namespace
+
+void Panel::draw_notification_center() {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+
+    // Header backdrop + divider
+    fill_rect_alpha(popup_canvas_, 0, 0, popup_w_, 84, 0xffffff, 0.032f);
+    fill_rect_alpha(popup_canvas_, 12, 84, static_cast<int>(popup_w_) - 24, 1, 0xffffff, 0.09f);
+
+    f_bold.draw_text(popup_canvas_, 16, 26, "Notification Center", 14, 0xf8fafc);
+    const std::string sub = notify_state_.dnd
+                                ? "Do Not Disturb active · toasts muted"
+                                : (notify_state_.notifications.empty()
+                                       ? "No recent notifications"
+                                       : std::to_string(notify_state_.notifications.size()) + " recent");
+    f_reg.draw_text(popup_canvas_, 16, 41, sub, 10,
+                    notify_state_.dnd ? 0xa5b4fc : 0x94a3b8);
+
+    // Close X
+    const bool hov_x = (last_popup_hover_id_ == 10);
+    fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 36), 12.0f, 24.0f, 24.0f,
+                         6.0f, 0xffffff, hov_x ? 0.16f : 0.08f);
+    draw_line_aa(popup_canvas_, static_cast<float>(popup_w_ - 28), 20.0f,
+                 static_cast<float>(popup_w_ - 20), 28.0f, 1.5f, 0xe2e8f0, 0.92f);
+    draw_line_aa(popup_canvas_, static_cast<float>(popup_w_ - 20), 20.0f,
+                 static_cast<float>(popup_w_ - 28), 28.0f, 1.5f, 0xe2e8f0, 0.92f);
+
+    // Do Not Disturb toggle pill (left)
+    const bool hov_dnd = (last_popup_hover_id_ == 11);
+    const uint32_t dnd_bg = notify_state_.dnd ? 0x4f46e5 : (hov_dnd ? 0x334155 : 0x1e293b);
+    fill_rounded_rect_aa(popup_canvas_, 14.0f, 48.0f, 172.0f, 26.0f, 13.0f, dnd_bg,
+                         notify_state_.dnd ? 0.92f : 0.86f);
+    stroke_rounded_rect_aa(popup_canvas_, 14.5f, 48.5f, 171.0f, 25.0f, 12.5f, 1.0f,
+                           notify_state_.dnd ? 0x818cf8 : 0x475569, 0.82f);
+    fill_circle_aa(popup_canvas_, notify_state_.dnd ? 31.0f : 27.0f, 61.0f, 5.0f,
+                   notify_state_.dnd ? 0xf87171 : 0x64748b, 0.96f);
+    f_bold.draw_text(popup_canvas_, 44, 65,
+                     notify_state_.dnd ? "Do Not Disturb: ON" : "Do Not Disturb: OFF",
+                     10, 0xf8fafc);
+
+    // Clear All button (right)
+    if (!notify_state_.notifications.empty()) {
+        const bool hov_clr = (last_popup_hover_id_ == 12);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 96), 48.0f,
+                             82.0f, 26.0f, 8.0f, hov_clr ? 0xdc2626 : 0x991b1b, 0.88f);
+        stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 95.5f), 48.5f,
+                               81.0f, 25.0f, 7.5f, 1.0f, 0xef4444, 0.78f);
+        const int cw = f_bold.measure_text("Clear All", 10);
+        f_bold.draw_text(popup_canvas_, popup_w_ - 96 + std::max(4, (82 - cw) / 2), 65,
+                         "Clear All", 10, 0xffffff);
+    }
+
+    notif_card_hits_.clear();
+    if (notify_state_.notifications.empty()) {
+        const float cx = static_cast<float>(popup_w_) * 0.5f;
+        const float cy = static_cast<float>(popup_h_) * 0.5f - 10.0f;
+        fill_circle_aa(popup_canvas_, cx, cy, 26.0f, acc_fill, 0.25f);
+        stroke_circle_aa(popup_canvas_, cx, cy, 25.5f, 1.0f, acc, 0.45f);
+        draw_arc_aa(popup_canvas_, cx, cy - 1.0f, 9.0f, -180.0f, 0.0f, 2.0f, 0x94a3b8, 0.90f);
+        draw_line_aa(popup_canvas_, cx - 9.0f, cy - 1.0f, cx - 11.0f, cy + 7.0f, 2.0f, 0x94a3b8, 0.90f);
+        draw_line_aa(popup_canvas_, cx + 9.0f, cy - 1.0f, cx + 11.0f, cy + 7.0f, 2.0f, 0x94a3b8, 0.90f);
+        draw_line_aa(popup_canvas_, cx - 12.0f, cy + 7.2f, cx + 12.0f, cy + 7.2f, 2.0f, 0x94a3b8, 0.90f);
+        fill_circle_aa(popup_canvas_, cx, cy + 11.0f, 2.4f, 0x94a3b8, 0.90f);
+        const std::string empty_lbl = "You're all caught up";
+        const int ew = f_bold.measure_text(empty_lbl, 12);
+        f_bold.draw_text(popup_canvas_, static_cast<int>(cx) - ew / 2, static_cast<int>(cy) + 46,
+                         empty_lbl, 12, 0xcbd5e1);
+        const std::string sub_lbl = "Desktop & app notifications will appear here";
+        const int sw = f_reg.measure_text(sub_lbl, 10);
+        f_reg.draw_text(popup_canvas_, static_cast<int>(cx) - sw / 2, static_cast<int>(cy) + 64,
+                        sub_lbl, 10, 0x64748b);
+        return;
+    }
+
+    const int max_scroll = std::max(0, static_cast<int>(notify_state_.notifications.size()) - 1);
+    notify_scroll_offset_ = std::clamp(notify_scroll_offset_, 0, max_scroll);
+
+    int cur_y = 94;
+    const int bottom_limit = static_cast<int>(popup_h_) - 22;
+    const int card_w = static_cast<int>(popup_w_) - 24;
+    const int text_max_w = card_w - 46;
+
+    for (size_t idx = static_cast<size_t>(notify_scroll_offset_);
+         idx < notify_state_.notifications.size(); ++idx) {
+        const auto& n = notify_state_.notifications[idx];
+        const auto sum_lines = f_bold.wrap_text_lines(n.summary, 12, text_max_w, 1);
+        const auto body_lines = n.body.empty()
+                                    ? std::vector<std::string>{}
+                                    : f_reg.wrap_text_lines(n.body, 11, text_max_w, 2);
+        std::vector<NotifyAction> vis_acts;
+        for (const auto& a : n.actions) {
+            if (a.key != "default") vis_acts.push_back(a);
+        }
+
+        int card_h = 30 + static_cast<int>(sum_lines.size()) * 16 +
+                     static_cast<int>(body_lines.size()) * 14 + 12;
+        if (!vis_acts.empty()) card_h += 28;
+        card_h = std::max(card_h, 62);
+
+        if (cur_y + card_h > bottom_limit && !notif_card_hits_.empty()) {
+            break;
+        }
+
+        const int vis_i = static_cast<int>(notif_card_hits_.size());
+        const bool hov_card = (last_popup_hover_id_ == 100 + vis_i ||
+                               last_popup_hover_id_ == 200 + vis_i ||
+                               (last_popup_hover_id_ >= 400 + vis_i * 8 &&
+                                last_popup_hover_id_ < 400 + (vis_i + 1) * 8));
+        const bool hov_dismiss = (last_popup_hover_id_ == 200 + vis_i);
+
+        uint32_t urg_col = acc;
+        if (n.urgency == 2) urg_col = 0xef4444;
+        else if (n.urgency == 0) urg_col = 0x64748b;
+
+        fill_rounded_rect_aa(popup_canvas_, 12.0f, static_cast<float>(cur_y),
+                             static_cast<float>(card_w), static_cast<float>(card_h),
+                             9.0f, 0xffffff, hov_card ? 0.095f : 0.055f);
+        stroke_rounded_rect_aa(popup_canvas_, 12.5f, static_cast<float>(cur_y) + 0.5f,
+                               static_cast<float>(card_w - 1), static_cast<float>(card_h - 1),
+                               8.5f, 1.0f,
+                               n.urgency == 2 ? 0xef4444 : (hov_card ? acc : 0x334155),
+                               n.urgency == 2 ? 0.62f : (hov_card ? 0.55f : 0.45f));
+
+        // Left urgency accent bar
+        fill_rounded_rect_aa(popup_canvas_, 17.0f, static_cast<float>(cur_y + 9),
+                             3.0f, static_cast<float>(card_h - 18), 1.5f, urg_col, 0.92f);
+
+        // App name + timestamp
+        const std::string ts_str = format_notify_timestamp(n.timestamp);
+        const std::string hdr_app = f_bold.ellipsize_text(n.app_name, 10, text_max_w - 64);
+        f_bold.draw_text(popup_canvas_, 28, cur_y + 19, hdr_app, 10,
+                         n.urgency == 2 ? 0xfca5a5 : 0x94a3b8);
+        if (!ts_str.empty()) {
+            const int tw = f_reg.measure_text(ts_str, 9);
+            f_reg.draw_text(popup_canvas_, static_cast<int>(popup_w_) - 46 - tw, cur_y + 19,
+                            ts_str, 9, 0x64748b);
+        }
+
+        // Individual dismiss X
+        NotifCardHit hit;
+        hit.id = n.id;
+        hit.y = cur_y;
+        hit.h = card_h;
+        hit.dismiss_w = 20;
+        hit.dismiss_h = 20;
+        hit.dismiss_x = static_cast<int>(popup_w_) - 38;
+        hit.dismiss_y = cur_y + 7;
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(hit.dismiss_x),
+                             static_cast<float>(hit.dismiss_y),
+                             static_cast<float>(hit.dismiss_w), static_cast<float>(hit.dismiss_h),
+                             5.0f, hov_dismiss ? 0xef4444 : 0xffffff, hov_dismiss ? 0.85f : 0.08f);
+        draw_line_aa(popup_canvas_, static_cast<float>(hit.dismiss_x + 6),
+                     static_cast<float>(hit.dismiss_y + 6),
+                     static_cast<float>(hit.dismiss_x + 14),
+                     static_cast<float>(hit.dismiss_y + 14), 1.3f, 0xe2e8f0, 0.92f);
+        draw_line_aa(popup_canvas_, static_cast<float>(hit.dismiss_x + 14),
+                     static_cast<float>(hit.dismiss_y + 6),
+                     static_cast<float>(hit.dismiss_x + 6),
+                     static_cast<float>(hit.dismiss_y + 14), 1.3f, 0xe2e8f0, 0.92f);
+
+        // Summary + body
+        int ty = cur_y + 36;
+        for (const auto& sl : sum_lines) {
+            f_bold.draw_text(popup_canvas_, 28, ty, sl, 12, 0xf8fafc);
+            ty += 16;
+        }
+        for (const auto& bl : body_lines) {
+            f_reg.draw_text(popup_canvas_, 28, ty, bl, 11, 0xcbd5e1);
+            ty += 14;
+        }
+
+        // Action pills
+        if (!vis_acts.empty()) {
+            const int ay = cur_y + card_h - 28;
+            int ax = 28;
+            const int max_ax = static_cast<int>(popup_w_) - 18;
+            for (size_t a = 0; a < vis_acts.size() && a < 3; ++a) {
+                const std::string lbl = f_bold.ellipsize_text(vis_acts[a].label, 10, 94);
+                const int bw = std::clamp(f_bold.measure_text(lbl, 10) + 16, 46, 108);
+                if (ax + bw > max_ax) break;
+                const bool hov_a = (last_popup_hover_id_ == 400 + vis_i * 8 + static_cast<int>(a));
+                fill_rounded_rect_aa(popup_canvas_, static_cast<float>(ax), static_cast<float>(ay),
+                                     static_cast<float>(bw), 20.0f, 5.0f,
+                                     hov_a ? acc : 0xffffff, hov_a ? 0.34f : 0.10f);
+                stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(ax) + 0.5f,
+                                       static_cast<float>(ay) + 0.5f,
+                                       static_cast<float>(bw - 1), 19.0f, 4.5f, 1.0f,
+                                       hov_a ? acc : 0x475569, 0.65f);
+                const int lw = f_bold.measure_text(lbl, 10);
+                f_bold.draw_text(popup_canvas_, ax + std::max(4, (bw - lw) / 2), ay + 14,
+                                 lbl, 10, 0xf8fafc);
+                hit.actions.push_back(NotifActionHit{ax, ay, bw, 20, vis_acts[a].key});
+                ax += bw + 6;
+            }
+        }
+
+        notif_card_hits_.push_back(std::move(hit));
+        cur_y += card_h + 8;
+    }
+
+    if (notify_state_.notifications.size() > notif_card_hits_.size()) {
+        f_reg.draw_text(popup_canvas_, 16, static_cast<int>(popup_h_) - 8,
+                        "Scroll to see older notifications (" +
+                            std::to_string(notify_scroll_offset_ + 1) + "/" +
+                            std::to_string(notify_state_.notifications.size()) + ")",
+                        9, 0x64748b);
+    }
+}
+
+void Panel::handle_notification_center_click(int16_t x, int16_t y, uint8_t button) {
+    if (button == XCB_BUTTON_INDEX_4) {
+        if (notify_scroll_offset_ > 0) {
+            --notify_scroll_offset_;
+            popup_dirty_ = true;
+        }
+        return;
+    }
+    if (button == XCB_BUTTON_INDEX_5) {
+        if (notify_scroll_offset_ + 1 < static_cast<int>(notify_state_.notifications.size())) {
+            ++notify_scroll_offset_;
+            popup_dirty_ = true;
+        }
+        return;
+    }
+    if (button != XCB_BUTTON_INDEX_1) return;
+
+    // Close X
+    if (y >= 12 && y <= 36 && x >= popup_w_ - 36 && x <= popup_w_ - 12) {
+        close_popup();
+        return;
+    }
+    // DND toggle pill
+    if (y >= 48 && y <= 74 && x >= 14 && x <= 186) {
+        const bool next_dnd = !notify_state_.dnd;
+        notify_state_.dnd = next_dnd;
+        send_notify_command(std::string("{\"cmd\":\"set_dnd\",\"dnd\":") +
+                            (next_dnd ? "true}" : "false}"));
+        panel_dirty_ = true;
+        popup_dirty_ = true;
+        return;
+    }
+    // Clear All
+    if (!notify_state_.notifications.empty() &&
+        y >= 48 && y <= 74 && x >= popup_w_ - 96 && x <= popup_w_ - 14) {
+        send_notify_command("{\"cmd\":\"clear_all\"}");
+        notify_state_.notifications.clear();
+        notify_state_.unread_count = 0;
+        notify_scroll_offset_ = 0;
+        panel_dirty_ = true;
+        popup_dirty_ = true;
+        return;
+    }
+    // Cards: individual dismiss X or action pills
+    for (const auto& c : notif_card_hits_) {
+        if (y >= c.y && y <= c.y + c.h) {
+            if (x >= c.dismiss_x && x <= c.dismiss_x + c.dismiss_w &&
+                y >= c.dismiss_y && y <= c.dismiss_y + c.dismiss_h) {
+                send_notify_command("{\"cmd\":\"dismiss\",\"id\":" + std::to_string(c.id) + "}");
+                return;
+            }
+            for (const auto& ar : c.actions) {
+                if (x >= ar.x && x <= ar.x + ar.w && y >= ar.y && y <= ar.y + ar.h) {
+                    send_notify_command("{\"cmd\":\"invoke_action\",\"id\":" + std::to_string(c.id) +
+                                        ",\"action\":\"" + notify_json_escape(ar.key) + "\"}");
+                    return;
+                }
+            }
+            return;
+        }
+    }
+}
+
 namespace {
 
-std::filesystem::path lunar_de_config_dir() {
-    const char* xdg = std::getenv("XDG_CONFIG_HOME");
-    if (xdg && *xdg) {
-        return std::filesystem::path(xdg) / "lunar-de";
-    }
-    const char* home = std::getenv("HOME");
-    if (home && *home) {
-        return std::filesystem::path(home) / ".config" / "lunar-de";
-    }
-    return {};
-}
+struct RunActionDef {
+    const char* key;
+    const char* aliases;
+    const char* badge;
+    const char* title;
+    const char* subtitle;
+};
+
+constexpr std::array<RunActionDef, 28> kRunActions = {{
+    {"help", "help commands guide cheatsheet list manual ?", "?", "Command Palette Help", "Show all Alt+F2 commands & what they do (shortcut: help)"},
+    {"c", "term terminal console shell luna bash", "sh", "Open Terminal", "Launch Lunar Terminal with Luna shell (shortcut: c)"},
+    {"term", "terminal lunar-terminal skin zsh bash", "sh", "Lunar Terminal (Skinned)", "Launch translucent themed Lunar Terminal"},
+    {"s", "settings lunar preferences config theme", "set", "Lunar Settings", "Open Lunar Settings app (shortcut: s)"},
+    {"test", "testing sandbox vm showcase demo test features", "test", "DE Testing Sandbox VM", "Test DE features safely in isolated sandbox VM"},
+    {"whatsnew", "new update changelog latest features", "new", "What's New (Latest)", "Preview & test only the latest Lunar DE features"},
+    {"connect", "phone android mobile qr connect remote", "app", "Lunar DE Connect (Phone)", "Pair your Android phone via QR code or PIN"},
+    {"bg", "background apps processes tasks kill close monitor", "bg", "Background Apps & Quick Close", "Inspect & close background/running apps (shortcut: bg)"},
+    {"coverbar", "taskbar cover panel overlap over bar apps", "ui", "Toggle Apps Over Taskbar", "Allow non-fullscreen apps to cover the taskbar (shortcut: coverbar)"},
+    {"shot", "screenshot snip area picture capture image", "shot", "Screenshot Selected Area", "Drag to capture area & copy PNG (shortcut: shot)"},
+    {"shotfull", "fullscreen full screen snapshot", "shot", "Screenshot Full Screen", "Capture active display & copy PNG (shortcut: shotfull)"},
+    {"rec", "record video screenrecord screen capture mp4", "rec", "Record Selected Screen (Video)", "Choose screen or area to record video (shortcut: rec)"},
+    {"recarea", "record area region video", "rec", "Record Selected Area (Video)", "Drag area to record MP4 video (shortcut: recarea)"},
+    {"borders", "border outline frame bar windows toggle", "ui", "Toggle Window Borders", "Show or hide border outline around windows (shortcut: borders)"},
+    {"titlebars", "titlebar titlebars headers decorations window", "ui", "Toggle Window Titlebars", "Show or hide window titlebar decorations (shortcut: titlebars)"},
+    {"livewp", "live wallpaper lw video html mp4 background", "wp", "Toggle Live Wallpaper", "Start or stop built-in live wallpaper service (shortcut: livewp)"},
+    {"livewpgrid", "live wallpapers gallery 40 animated background", "wp", "Live Wallpapers (40+)", "Browse & pick from 40+ animated live wallpapers"},
+    {"livewpnext", "next live wallpaper cycle", "wp", "Next Live Wallpaper", "Advance to the next shipped or custom live wallpaper"},
+    {"d", "display displays monitor screen resolution", "disp", "Display Settings", "Configure monitors & scaling (shortcut: d)"},
+    {"w", "wp wallpaper wallpapers background picture", "wp", "Wallpaper Picker", "Choose from 40+ Live & 48+ Static wallpapers (shortcut: w)"},
+    {"a", "appearance layout layouts bar dock theme", "ui", "Appearance & 6 Layouts", "Switch panel layout & theme (shortcut: a)"},
+    {"g", "apps grid overview launcher menu", "apps", "Full-Screen Apps Grid", "Open full-screen GNOME overview (shortcut: g)"},
+    {"live", "gemini ai voice assistant", "ai", "Gemini Live Assistant", "Toggle voice & screen vision (shortcut: live)"},
+    {"lock", "lock screen lockscreen sleep", "lock", "Lock Screen", "Lock current session (shortcut: lock)"},
+    {"r", "restart update reload rebuild", "sys", "Restart & Update Lunar DE", "Reload Lunar DE components (shortcut: r)"},
+    {"l", "logout exit quit session", "exit", "Log Out of Lunar DE", "End X11 desktop session (shortcut: l)"},
+    {"reboot", "reboot restart-pc", "pwr", "Reboot Computer", "Restart system now"},
+    {"p", "poweroff shutdown halt", "pwr", "Power Off Computer", "Shut down system (shortcut: p)"},
+}};
 
 } // namespace
 
 void Panel::load_bar_layout() {
-    bar_layout_ = BarLayout::TopBar;
-    const std::filesystem::path dir = lunar_de_config_dir();
-    if (!dir.empty()) {
-        std::ifstream in(dir / "panel_layout");
-        std::string val;
-        if (std::getline(in, val)) {
-            while (!val.empty() && (val.back() == '\n' || val.back() == '\r' || val.back() == ' ')) {
-                val.pop_back();
-            }
-            if (val == "taskbar") {
-                bar_layout_ = BarLayout::Taskbar;
-            } else if (val == "taskbar-top") {
-                bar_layout_ = BarLayout::TaskbarTop;
-            }
-        }
-    }
-    height_ = is_taskbar_style() ? 44 : theme::kPanelHeight;
-    panel_y_ = is_bottom_bar()
-                   ? static_cast<int16_t>(primary_mon_rect_.y + primary_mon_rect_.height - height_)
-                   : primary_mon_rect_.y;
+    settings_ = load_lunar_settings();
+    const std::string n = normalize_panel_layout(settings_.panel_layout);
+    if (n == "taskbar") bar_layout_ = BarLayout::Taskbar;
+    else if (n == "taskbar-top") bar_layout_ = BarLayout::TaskbarTop;
+    else if (n == "floating-dock") bar_layout_ = BarLayout::FloatingDock;
+    else if (n == "classic-bottom") bar_layout_ = BarLayout::ClassicBottom;
+    else if (n == "compact-bottom") bar_layout_ = BarLayout::CompactBottom;
+    else bar_layout_ = BarLayout::TopBar;
+
+    num_desktops_ = static_cast<uint32_t>(std::clamp(settings_.workspaces, 2, 4));
+    compute_bar_geometry(primary_mon_rect_, bar_layout_, panel_x_, panel_y_, width_, height_);
 }
 
 void Panel::set_bar_layout(BarLayout layout) {
     if (bar_layout_ == layout) return;
+    settings_ = load_lunar_settings();
     bar_layout_ = layout;
-
-    const std::filesystem::path dir = lunar_de_config_dir();
-    if (!dir.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        std::ofstream out(dir / "panel_layout", std::ios::trunc);
-        if (out.is_open()) {
-            const char* name = (layout == BarLayout::Taskbar)
-                                   ? "taskbar"
-                                   : (layout == BarLayout::TaskbarTop ? "taskbar-top" : "top");
-            out << name << '\n';
-        }
+    switch (layout) {
+    case BarLayout::Taskbar: settings_.panel_layout = "taskbar"; break;
+    case BarLayout::TaskbarTop: settings_.panel_layout = "taskbar-top"; break;
+    case BarLayout::FloatingDock: settings_.panel_layout = "floating-dock"; break;
+    case BarLayout::ClassicBottom: settings_.panel_layout = "classic-bottom"; break;
+    case BarLayout::CompactBottom: settings_.panel_layout = "compact-bottom"; break;
+    default: settings_.panel_layout = "top"; break;
     }
+    save_lunar_settings(settings_);
 
-    height_ = is_taskbar_style() ? 44 : theme::kPanelHeight;
-    panel_y_ = is_bottom_bar()
-                   ? static_cast<int16_t>(primary_mon_rect_.y + primary_mon_rect_.height - height_)
-                   : primary_mon_rect_.y;
-
-    const uint32_t cfg[] = {
-        static_cast<uint32_t>(static_cast<int32_t>(panel_x_)),
-        static_cast<uint32_t>(static_cast<int32_t>(panel_y_)),
-        static_cast<uint32_t>(width_),
-        static_cast<uint32_t>(height_)
-    };
-    xcb_configure_window(conn_, win_,
-                         XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
-                             XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
-                         cfg);
+    compute_bar_geometry(primary_mon_rect_, bar_layout_, panel_x_, panel_y_, width_, height_);
+    apply_panel_window_geometry();
     recreate_backbuffer();
     rebuild_background_strip();
     publish_dock_properties();
     redraw();
     close_popup();
+    xcb_flush(conn_);
+}
+
+void Panel::reload_settings() {
+    load_bar_layout();
+    apply_panel_window_geometry();
+    recreate_backbuffer();
+    rebuild_background_strip(false);
+    publish_dock_properties();
+    last_clock_ = format_clock();
+    redraw();
+    if (popup_kind_ != PopupKind::None) {
+        popup_dirty_ = true;
+        redraw_popup();
+    }
     xcb_flush(conn_);
 }
 
@@ -2640,36 +7114,51 @@ void Panel::handle_appearance_click(int16_t x, int16_t y, uint8_t button) {
 
     const int card_w = std::max(96, (static_cast<int>(popup_w_) - 60) / 3);
     const int gap = 12;
-    const std::array<BarLayout, 3> layouts = {
+    constexpr std::array<BarLayout, 6> kLayouts = {
         BarLayout::TopBar,
         BarLayout::Taskbar,
         BarLayout::TaskbarTop,
+        BarLayout::FloatingDock,
+        BarLayout::ClassicBottom,
+        BarLayout::CompactBottom,
     };
 
-    // Three layout option cards (y=[58..198])
-    if (y >= 58 && y <= 198) {
-        for (size_t i = 0; i < layouts.size(); ++i) {
-            const int cx = 18 + static_cast<int>(i) * (card_w + gap);
+    // 2x3 Layout Option Cards (row 0: y=56..192, row 1: y=204..340)
+    int clicked_row = -1;
+    if (y >= 56 && y <= 192) {
+        clicked_row = 0;
+    } else if (y >= 204 && y <= 340) {
+        clicked_row = 1;
+    }
+    if (clicked_row >= 0) {
+        for (int col = 0; col < 3; ++col) {
+            const int cx = 18 + col * (card_w + gap);
             if (x >= cx && x <= cx + card_w) {
-                set_bar_layout(layouts[i]);
+                set_bar_layout(kLayouts[static_cast<size_t>(clicked_row * 3 + col)]);
                 return;
             }
         }
     }
 
-    // Bottom action buttons (y=[214..248])
-    if (y >= 214 && y <= 248) {
+    // Bottom 4 Action Buttons (y=358..394)
+    if (y >= 358 && y <= 394) {
+        const int btn_w = std::max(80, (static_cast<int>(popup_w_) - 72) / 4);
         const int bx0 = 18;
-        const int bx1 = bx0 + card_w + gap;
-        const int bx2 = bx1 + card_w + gap;
-        if (x >= bx0 && x <= bx0 + card_w) {
+        const int bx1 = bx0 + btn_w + gap;
+        const int bx2 = bx1 + btn_w + gap;
+        const int bx3 = bx2 + btn_w + gap;
+        if (x >= bx0 && x <= bx0 + btn_w) {
+            wp_group_ = "Live (40+)";
             open_popup(PopupKind::WallpaperPicker);
-        } else if (x >= bx1 && x <= bx1 + card_w) {
+        } else if (x >= bx1 && x <= bx1 + btn_w) {
+            wp_group_ = "48 Free";
+            open_popup(PopupKind::WallpaperPicker);
+        } else if (x >= bx2 && x <= bx2 + btn_w) {
             close_popup();
             spawn_display_settings();
-        } else if (x >= bx2 && x <= bx2 + card_w) {
+        } else if (x >= bx3 && x <= bx3 + btn_w) {
             close_popup();
-            spawn_command("gnome-control-center");
+            spawn_lunar_settings();
         }
     }
 }
@@ -2677,16 +7166,20 @@ void Panel::handle_appearance_click(int16_t x, int16_t y, uint8_t button) {
 void Panel::draw_appearance() {
     const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
     const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+    const uint32_t acc_tint = accent_tint_rgb(settings_.accent_color);
 
-    f_bold.draw_text(popup_canvas_, 18, 34, "Appearance - Bar Layout", 15, 0xf8fafc);
+    f_bold.draw_text(popup_canvas_, 18, 34, "Appearance - 6 Panel Layouts", 15, 0xf8fafc);
 
     // Close X
     {
         const float cx = static_cast<float>(popup_w_ - 24);
         const float cy = 26.0f;
-        fill_circle_aa(popup_canvas_, cx, cy, 12.0f, 0x262d3b, 1.0f);
-        draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.5f, 0xcbd5e1, 0.95f);
-        draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.5f, 0xcbd5e1, 0.95f);
+        const bool hov = (last_popup_hover_id_ == 10);
+        fill_circle_aa(popup_canvas_, cx, cy, 12.0f, hov ? 0xef4444 : 0x262d3b, 1.0f);
+        draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
+        draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
     }
 
     const int card_w = std::max(96, (static_cast<int>(popup_w_) - 60) / 3);
@@ -2697,57 +7190,102 @@ void Panel::draw_appearance() {
         const char* title;
         const char* desc;
     };
-    constexpr std::array<LayoutCardSpec, 3> kCards = {{
+    constexpr std::array<LayoutCardSpec, 6> kCards = {{
         {BarLayout::TopBar, "Top Bar", "Compact 28px top bar"},
-        {BarLayout::Taskbar, "Taskbar (Bottom)", "Centered 44px bottom bar"},
-        {BarLayout::TaskbarTop, "Taskbar (Top)", "Centered 44px top bar"},
+        {BarLayout::Taskbar, "Taskbar (Bottom)", "Centered 46px bottom bar"},
+        {BarLayout::TaskbarTop, "Taskbar (Top)", "Centered 46px top bar"},
+        {BarLayout::FloatingDock, "Floating Dock", "Rounded 52px bottom dock"},
+        {BarLayout::ClassicBottom, "Classic Bottom", "Left Apps + wide tasks"},
+        {BarLayout::CompactBottom, "Compact Bottom", "Minimal 30px bottom bar"},
     }};
 
     for (size_t i = 0; i < kCards.size(); ++i) {
         const auto& spec = kCards[i];
-        const int x = 18 + static_cast<int>(i) * (card_w + gap);
-        const int y = 58;
-        const int h = 140;
+        const int row = static_cast<int>(i / 3);
+        const int col = static_cast<int>(i % 3);
+        const int x = 18 + col * (card_w + gap);
+        const int y = (row == 0) ? 56 : 204;
+        const int h = 136;
         const bool active = (bar_layout_ == spec.layout);
+        const bool hov = (last_popup_hover_id_ == static_cast<int>(100 + i));
 
         fill_rounded_rect_aa(popup_canvas_, static_cast<float>(x), static_cast<float>(y),
                              static_cast<float>(card_w), static_cast<float>(h),
-                             10.0f, active ? 0x1e3a5f : 0x1e2430, 1.0f);
+                             10.0f, active ? acc_tint : (hov ? 0x252d3e : 0x1e2430), 1.0f);
         stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(x + 0.5f), static_cast<float>(y + 0.5f),
                                static_cast<float>(card_w - 1), static_cast<float>(h - 1),
-                               10.0f, active ? 2.0f : 1.0f, active ? 0x38bdf8 : 0x334155, 0.95f);
+                               10.0f, active ? 2.0f : 1.0f,
+                               active ? acc : (hov ? 0x64748b : 0x334155), 0.95f);
 
         // Mini desktop preview box
         const int px = x + 12;
-        const int py = y + 14;
+        const int py = y + 12;
         const int pw = card_w - 24;
-        const int ph = 78;
+        const int ph = 72;
         fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py),
                              static_cast<float>(pw), static_cast<float>(ph),
                              6.0f, 0x0f172a, 1.0f);
+        // Decorative window inside preview
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 18), static_cast<float>(py + 16),
+                             static_cast<float>(std::max(32, pw / 2)), static_cast<float>(ph - 34),
+                             4.0f, 0x1e293b, 0.72f);
+
         if (spec.layout == BarLayout::Taskbar) {
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py + ph - 14),
                                  static_cast<float>(pw), 14.0f, 4.0f, 0x1e293b, 1.0f);
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + pw / 2 - 24),
-                                 static_cast<float>(py + ph - 11), 48.0f, 8.0f, 3.0f, 0x38bdf8, 0.9f);
+                                 static_cast<float>(py + ph - 11), 48.0f, 8.0f, 3.0f, acc, 0.92f);
         } else if (spec.layout == BarLayout::TaskbarTop) {
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py),
                                  static_cast<float>(pw), 14.0f, 4.0f, 0x1e293b, 1.0f);
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + pw / 2 - 24),
-                                 static_cast<float>(py + 3), 48.0f, 8.0f, 3.0f, 0x38bdf8, 0.9f);
+                                 static_cast<float>(py + 3), 48.0f, 8.0f, 3.0f, acc, 0.92f);
+        } else if (spec.layout == BarLayout::FloatingDock) {
+            const float dw = static_cast<float>(std::max(80, pw - 26));
+            const float dx = static_cast<float>(px) + (pw - dw) * 0.5f;
+            fill_rounded_rect_aa(popup_canvas_, dx, static_cast<float>(py + ph - 18),
+                                 dw, 14.0f, 7.0f, 0x263348, 0.96f);
+            stroke_rounded_rect_aa(popup_canvas_, dx + 0.5f, static_cast<float>(py + ph - 17.5f),
+                                   dw - 1.0f, 13.0f, 6.5f, 1.0f, acc, 0.85f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + pw / 2 - 22),
+                                 static_cast<float>(py + ph - 14), 44.0f, 6.0f, 3.0f, acc, 0.92f);
+        } else if (spec.layout == BarLayout::ClassicBottom) {
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py + ph - 14),
+                                 static_cast<float>(pw), 14.0f, 4.0f, 0x1e293b, 1.0f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 4), static_cast<float>(py + ph - 11),
+                                 22.0f, 8.0f, 2.5f, acc, 0.95f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 30), static_cast<float>(py + ph - 11),
+                                 38.0f, 8.0f, 2.5f, 0x64748b, 0.85f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 72), static_cast<float>(py + ph - 11),
+                                 32.0f, 8.0f, 2.5f, 0x475569, 0.75f);
+        } else if (spec.layout == BarLayout::CompactBottom) {
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py + ph - 10),
+                                 static_cast<float>(pw), 10.0f, 4.0f, 0x1e293b, 1.0f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 6), static_cast<float>(py + ph - 7),
+                                 12.0f, 4.0f, 2.0f, acc, 0.92f);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + pw / 2 - 12), static_cast<float>(py + ph - 7),
+                                 24.0f, 4.0f, 2.0f, 0xe2e8f0, 0.8f);
         } else {
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py),
-                                 static_cast<float>(pw), 11.0f, 4.0f, 0x1e293b, 1.0f);
+                                 static_cast<float>(pw), 10.0f, 4.0f, 0x1e293b, 1.0f);
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + 6), static_cast<float>(py + 3),
-                                 14.0f, 5.0f, 2.0f, 0x38bdf8, 0.9f);
+                                 12.0f, 4.0f, 2.0f, acc, 0.92f);
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px + pw / 2 - 12), static_cast<float>(py + 3),
-                                 24.0f, 5.0f, 2.0f, 0xe2e8f0, 0.8f);
+                                 24.0f, 4.0f, 2.0f, 0xe2e8f0, 0.8f);
         }
 
-        f_bold.draw_text(popup_canvas_, x + 12, y + 112, spec.title, 13, 0xf8fafc);
-        f_reg.draw_text(popup_canvas_, x + 12, y + 130,
+        if (active) {
+            const int aw = 46;
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(x + card_w - aw - 12),
+                                 static_cast<float>(y + 88), static_cast<float>(aw), 18.0f,
+                                 9.0f, acc_fill, 0.96f);
+            f_bold.draw_text(popup_canvas_, x + card_w - aw - 5, y + 100, "Active", 10, 0xffffff);
+        }
+
+        f_bold.draw_text(popup_canvas_, x + 12, y + 104, spec.title, 13, 0xf8fafc);
+        f_reg.draw_text(popup_canvas_, x + 12, y + 123,
                         ellipsize(f_reg, spec.desc, 11, card_w - 24), 11,
-                        active ? 0x93c5fd : 0x94a3b8);
+                        active ? 0xe2e8f0 : 0x94a3b8);
     }
 
     struct ActionBtnSpec {
@@ -2755,45 +7293,52 @@ void Panel::draw_appearance() {
         uint32_t bg;
         uint32_t fg;
     };
-    constexpr std::array<ActionBtnSpec, 3> kBtns = {{
-        {"Wallpapers (32+)", 0x262d3b, 0xf1f5f9},
-        {"Display Settings", 0x1e3a5f, 0x93c5fd},
-        {"System Settings", 0x262d3b, 0xf1f5f9},
+    const std::array<ActionBtnSpec, 4> kBtns = {{
+        {"Live Wallpapers", 0x1e3a5f, 0x93c5fd},
+        {"Static Wallpapers", 0x262d3b, 0xf1f5f9},
+        {"Display Settings", 0x262d3b, 0xf1f5f9},
+        {"Lunar Settings", acc_fill, 0xffffff},
     }};
+    const int btn_w = std::max(80, (static_cast<int>(popup_w_) - 72) / 4);
     for (size_t i = 0; i < kBtns.size(); ++i) {
-        const int bx = 18 + static_cast<int>(i) * (card_w + gap);
-        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(bx), 214.0f,
-                             static_cast<float>(card_w), 34.0f, 8.0f, kBtns[i].bg, 1.0f);
+        const int bx = 18 + static_cast<int>(i) * (btn_w + gap);
+        const bool bhov = (last_popup_hover_id_ == static_cast<int>(200 + i));
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(bx), 358.0f,
+                             static_cast<float>(btn_w), 36.0f, 8.0f,
+                             bhov && i < 3 ? 0x334155 : kBtns[i].bg, 1.0f);
+        if (bhov) {
+            stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(bx) + 0.5f, 358.5f,
+                                   static_cast<float>(btn_w - 1), 35.0f, 8.0f, 1.0f, acc, 0.85f);
+        }
         const int tw = f_bold.measure_text(kBtns[i].label, 11);
-        f_bold.draw_text(popup_canvas_, bx + std::max(8, (card_w - tw) / 2), 236,
+        f_bold.draw_text(popup_canvas_, bx + std::max(6, (btn_w - tw) / 2), 380,
                          kBtns[i].label, 11, kBtns[i].fg);
     }
 }
 
-namespace {
-
-std::string resolve_lunar_tool(const char* tool_name) {
-    std::error_code ec;
-    const std::filesystem::path self_exe(resolve_self_exe_path("/usr/bin/lunar-panel"));
-    const std::filesystem::path exe_dir = self_exe.parent_path();
-    const std::array<std::filesystem::path, 3> candidates = {
-        exe_dir / tool_name,
-        exe_dir / ".." / "scripts" / tool_name,
-        std::filesystem::path("/usr/bin") / tool_name,
-    };
-    for (const auto& cand : candidates) {
-        if (std::filesystem::exists(cand, ec)) {
-            return cand.lexically_normal().string();
-        }
-    }
-    return tool_name;
-}
-
-} // namespace
-
 void Panel::spawn_display_settings() {
     const std::string tool = resolve_lunar_tool("lunar-displays");
-    const std::string cmd = "'" + tool + "'";
+    const std::string cmd = shell_single_quote(tool);
+    spawn_command(cmd.c_str());
+}
+
+void Panel::spawn_lunar_settings(const char* extra_arg) {
+    const std::string tool = resolve_lunar_tool("lunar-settings");
+    std::string cmd = shell_single_quote(tool);
+    if (extra_arg && *extra_arg) {
+        cmd += " ";
+        cmd += extra_arg;
+    }
+    spawn_command(cmd.c_str());
+}
+
+void Panel::spawn_lunar_capture(const char* mode) {
+    const std::string tool = resolve_lunar_tool("lunar-capture");
+    std::string cmd = shell_single_quote(tool);
+    if (mode && *mode) {
+        cmd += " ";
+        cmd += shell_single_quote(mode);
+    }
     spawn_command(cmd.c_str());
 }
 
@@ -2803,8 +7348,343 @@ void Panel::power_off_system() {
 
 void Panel::restart_and_update_lunar() {
     const std::string script_path = resolve_lunar_tool("lunar-restart-update");
-    const std::string cmd = "'" + script_path + "' --panel-pid " + std::to_string(getpid());
+    const std::string cmd = shell_single_quote(script_path) + " --panel-pid " + std::to_string(getpid());
     spawn_command(cmd.c_str());
+}
+
+void Panel::load_run_history() {
+    run_history_.clear();
+    const std::string path = lunar_cache_dir() + "/run_history";
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string t = trim_copy(line);
+        if (!t.empty()) {
+            run_history_.push_back(t);
+            if (run_history_.size() >= 24) break;
+        }
+    }
+}
+
+void Panel::append_run_history(const std::string& cmd) {
+    const std::string t = trim_copy(cmd);
+    if (t.empty() || t.size() > 240) return;
+
+    run_history_.erase(
+        std::remove(run_history_.begin(), run_history_.end(), t),
+        run_history_.end());
+    run_history_.insert(run_history_.begin(), t);
+    if (run_history_.size() > 24) {
+        run_history_.resize(24);
+    }
+
+    std::error_code ec;
+    const std::filesystem::path dir(lunar_cache_dir());
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream out(dir / "run_history", std::ios::trunc);
+    if (out.is_open()) {
+        for (const auto& item : run_history_) {
+            out << item << '\n';
+        }
+    }
+}
+
+void Panel::update_run_suggestions() {
+    run_suggestions_.clear();
+    run_selected_idx_ = 0;
+
+    const std::string q = trim_copy(run_query_);
+    const std::string ql = to_lower_copy(q);
+
+    auto add_sug = [&](const RunSuggestion& s) {
+        if (static_cast<int>(run_suggestions_.size()) >= kMaxRunRows) return;
+        for (const auto& existing : run_suggestions_) {
+            if (existing.kind == s.kind && existing.payload == s.payload &&
+                existing.app_index == s.app_index) {
+                return;
+            }
+        }
+        run_suggestions_.push_back(s);
+    };
+
+    if (q.empty()) {
+        if (recording_active_) {
+            add_sug(RunSuggestion{
+                "action", "stop", "Stop Video Recording",
+                "Finalize & save active screen recording (" + recording_elapsed_ + ")",
+                "stop", -1
+            });
+        }
+        for (size_t i = 0; i < run_history_.size() && i < 1; ++i) {
+            add_sug(RunSuggestion{
+                "shell", "rec", run_history_[i], "Recent command", run_history_[i], -1
+            });
+        }
+        constexpr std::array<const char*, 7> kDefaultOrder = {"c", "s", "shot", "rec", "w", "a", "p"};
+        for (const char* k : kDefaultOrder) {
+            for (const auto& act : kRunActions) {
+                if (std::string(act.key) == k) {
+                    add_sug(RunSuggestion{"action", act.badge, act.title, act.subtitle, act.key, -1});
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    if (recording_active_ &&
+        (ql == "stop" || std::string("stop video recording").find(ql) != std::string::npos)) {
+        add_sug(RunSuggestion{
+            "action", "stop", "Stop Video Recording",
+            "Finalize & save active screen recording (" + recording_elapsed_ + ")",
+            "stop", -1
+        });
+    }
+
+    // Web search explicit trigger (? query or web query)
+    if (q.front() == '?' || ql.rfind("web ", 0) == 0) {
+        const std::string term = trim_copy(q.front() == '?' ? q.substr(1) : q.substr(4));
+        if (!term.empty()) {
+            add_sug(RunSuggestion{
+                "web", "web", "Search Web: " + term, "Open default browser", term, -1
+            });
+        }
+    }
+
+    // Path trigger (/... or ~...)
+    if (q.front() == '/' || q.front() == '~') {
+        add_sug(RunSuggestion{
+            "path", "path", "Open Path: " + q, "Open file or folder with xdg-open", q, -1
+        });
+        add_sug(RunSuggestion{
+            "shell", "sh", "Execute: " + q, "Run directly in /bin/sh", q, -1
+        });
+        return;
+    }
+
+    // Explicit shell prefix or shell metacharacters (keeps `sh -c '...' > ...` deterministic)
+    const bool explicit_shell =
+        (!q.empty() && q.front() == '>') ||
+        (q.find_first_of("'\"|;&$`") != std::string::npos) ||
+        (q.find(" >") != std::string::npos) ||
+        (q.find(">>") != std::string::npos);
+    if (explicit_shell) {
+        const std::string shell_cmd = (q.front() == '>') ? trim_copy(q.substr(1)) : q;
+        if (!shell_cmd.empty()) {
+            add_sug(RunSuggestion{
+                "shell", "sh", "Run Shell: " + shell_cmd, "Execute in /bin/sh -c", shell_cmd, -1
+            });
+        }
+    } else {
+        std::string math_res;
+        if (try_eval_math_expr(q, math_res)) {
+            add_sug(RunSuggestion{
+                "calc", "=", math_res, "Result copied to clipboard on Enter", math_res, -1
+            });
+        }
+    }
+
+    // 1. Built-in quick actions (exact key match prioritized first!)
+    for (const auto& act : kRunActions) {
+        if (ql == act.key) {
+            add_sug(RunSuggestion{"action", act.badge, act.title, act.subtitle, act.key, -1});
+        }
+    }
+    for (const auto& act : kRunActions) {
+        const std::string key_l = act.key;
+        const std::string alias_l = act.aliases;
+        const std::string title_l = to_lower_copy(act.title);
+        if (key_l != ql &&
+            (key_l.rfind(ql, 0) == 0 || alias_l.find(ql) != std::string::npos ||
+             title_l.find(ql) != std::string::npos)) {
+            add_sug(RunSuggestion{"action", act.badge, act.title, act.subtitle, act.key, -1});
+        }
+    }
+
+    // 2. Installed desktop applications (prefix matches first, then substring)
+    const auto& apps = app_registry_.apps();
+    std::vector<std::pair<int, int>> app_matches;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        const std::string nlow = to_lower_copy(apps[i].name);
+        const std::string clow = to_lower_copy(apps[i].exec_cmd);
+        const std::string mlow = to_lower_copy(apps[i].comment);
+        int score = 999;
+        if (nlow == ql) score = 0;
+        else if (nlow.rfind(ql, 0) == 0) score = 1;
+        else if (nlow.find(ql) != std::string::npos) score = 2;
+        else if (clow.find(ql) != std::string::npos || mlow.find(ql) != std::string::npos) score = 3;
+        if (score < 999) {
+            app_matches.emplace_back(score, static_cast<int>(i));
+        }
+    }
+    std::sort(app_matches.begin(), app_matches.end());
+    for (const auto& [score, idx] : app_matches) {
+        (void)score;
+        const auto& app = apps[idx];
+        add_sug(RunSuggestion{
+            "app", "app", app.name,
+            app.comment.empty() ? app.exec_cmd : app.comment,
+            app.name, idx
+        });
+        if (static_cast<int>(run_suggestions_.size()) >= kMaxRunRows) break;
+    }
+
+    // 3. Matching recent commands
+    for (const auto& h : run_history_) {
+        if (to_lower_copy(h).find(ql) != std::string::npos) {
+            add_sug(RunSuggestion{"shell", "rec", h, "Recent command", h, -1});
+        }
+    }
+
+    // 4. Shell & Web fallbacks
+    if (q.front() != '=' && q.front() != '?') {
+        const std::string sh_cmd = (q.front() == '>') ? trim_copy(q.substr(1)) : q;
+        if (!sh_cmd.empty()) {
+            add_sug(RunSuggestion{"shell", "sh", "Run Command: " + sh_cmd, "Execute in /bin/sh", sh_cmd, -1});
+        }
+        add_sug(RunSuggestion{"web", "web", "Search Web for \"" + q + "\"", "Open default browser", q, -1});
+    }
+}
+
+void Panel::execute_run_suggestion(const RunSuggestion& s) {
+    if (s.kind == "calc") {
+        close_popup();
+        const std::string cmd =
+            "printf '%s' " + shell_single_quote(s.payload) +
+            " | (xclip -in -selection clipboard >/dev/null 2>&1 || "
+            "xsel --clipboard --input >/dev/null 2>&1)";
+        spawn_command(cmd.c_str());
+        return;
+    }
+
+    if (s.kind == "app" && s.app_index >= 0 &&
+        static_cast<size_t>(s.app_index) < app_registry_.apps().size()) {
+        const DesktopApp app = app_registry_.apps()[s.app_index];
+        append_run_history(app.name);
+        if (app.id == "zorin-appearance.desktop") {
+            open_popup(PopupKind::Appearance);
+            return;
+        }
+        close_popup();
+        AppRegistry::launch_app(app);
+        return;
+    }
+
+    if (s.kind == "action") {
+        const std::string key = to_lower_copy(trim_copy(s.payload));
+        if (key == "help" || key == "?") {
+            open_popup(PopupKind::RunHelp);
+        } else if (key == "w") {
+            open_popup(PopupKind::WallpaperPicker);
+        } else if (key == "a") {
+            open_popup(PopupKind::Appearance);
+        } else if (key == "g") {
+            open_popup(PopupKind::GnomeAppGrid);
+        } else if (key == "live") {
+            open_popup(PopupKind::GeminiLive);
+        } else if (key == "bg") {
+            open_popup(PopupKind::BackgroundApps);
+        } else if (key == "coverbar") {
+            settings_ = load_lunar_settings();
+            settings_.windows_cover_taskbar = !settings_.windows_cover_taskbar;
+            save_lunar_settings(settings_);
+            send_wm_action(ipc::kWmReloadSettings);
+            close_popup();
+        } else if (key == "s") {
+            close_popup();
+            spawn_lunar_settings();
+        } else if (key == "test") {
+            close_popup();
+            spawn_lunar_settings("--page testing");
+        } else if (key == "whatsnew") {
+            close_popup();
+            spawn_lunar_settings("--page testing --latest-only");
+        } else if (key == "connect") {
+            close_popup();
+            spawn_lunar_settings("--page connect");
+        } else if (key == "term") {
+            close_popup();
+            spawn_terminal();
+        } else if (key == "d") {
+            close_popup();
+            spawn_display_settings();
+        } else if (key == "shot") {
+            close_popup();
+            spawn_lunar_capture("area");
+        } else if (key == "shotfull") {
+            close_popup();
+            spawn_lunar_capture("screen");
+        } else if (key == "rec") {
+            close_popup();
+            spawn_lunar_capture("record");
+        } else if (key == "recarea") {
+            close_popup();
+            spawn_lunar_capture("record-area");
+        } else if (key == "stop") {
+            close_popup();
+            spawn_lunar_capture("stop");
+        } else if (key == "borders") {
+            settings_ = load_lunar_settings();
+            settings_.show_window_borders = !settings_.show_window_borders;
+            save_lunar_settings(settings_);
+            send_wm_action(ipc::kWmReloadSettings);
+            close_popup();
+        } else if (key == "titlebars") {
+            settings_ = load_lunar_settings();
+            settings_.show_window_titlebars = !settings_.show_window_titlebars;
+            save_lunar_settings(settings_);
+            send_wm_action(ipc::kWmReloadSettings);
+            close_popup();
+        } else if (key == "livewp" || key == "lw") {
+            close_popup();
+            const std::string cmd = shell_single_quote(resolve_lunar_tool("lunar-live-wallpaper")) + " toggle";
+            spawn_command(cmd.c_str());
+        } else if (key == "livewpgrid") {
+            wp_group_ = "Live (40+)";
+            open_popup(PopupKind::WallpaperPicker);
+        } else if (key == "livewpnext") {
+            close_popup();
+            const std::string cmd = shell_single_quote(resolve_lunar_tool("lunar-live-wallpaper")) + " next";
+            spawn_command(cmd.c_str());
+        } else if (key == "lock") {
+            close_popup();
+            spawn_command("loginctl lock-session || xdg-screensaver lock");
+        } else if (key == "reboot") {
+            close_popup();
+            spawn_command("systemctl reboot || loginctl reboot");
+        } else {
+            execute_run_command(key);
+        }
+        return;
+    }
+
+    if (s.kind == "web") {
+        append_run_history("? " + s.payload);
+        close_popup();
+        const std::string url = "https://www.google.com/search?q=" + url_encode_query(s.payload);
+        const std::string cmd = "xdg-open " + shell_single_quote(url);
+        spawn_command(cmd.c_str());
+        return;
+    }
+
+    if (s.kind == "path") {
+        std::string target = s.payload;
+        if (!target.empty() && target.front() == '~') {
+            if (const char* home = std::getenv("HOME"); home && *home) {
+                target = std::string(home) + target.substr(1);
+            }
+        }
+        append_run_history(s.payload);
+        close_popup();
+        const std::string cmd = "xdg-open " + shell_single_quote(target);
+        spawn_command(cmd.c_str());
+        return;
+    }
+
+    if (!s.payload.empty()) {
+        append_run_history(s.payload);
+    }
+    execute_run_command(s.payload);
 }
 
 void Panel::execute_run_command(const std::string& raw) {
@@ -2813,8 +7693,14 @@ void Panel::execute_run_command(const std::string& raw) {
     if (trimmed.empty()) return;
 
     const std::string lower = to_lower_copy(trimmed);
-    if (lower == "c") {
+    if (lower == "help" || lower == "?") {
+        open_popup(PopupKind::RunHelp);
+    } else if (lower == "c") {
         spawn_terminal();
+    } else if (lower == "s") {
+        spawn_lunar_settings();
+    } else if (lower == "d") {
+        spawn_display_settings();
     } else if (lower == "r") {
         restart_and_update_lunar();
     } else if (lower == "l") {
@@ -2829,16 +7715,31 @@ void Panel::execute_run_command(const std::string& raw) {
 void Panel::handle_run_dialog_click(int16_t x, int16_t y, uint8_t button) {
     if (button != XCB_BUTTON_INDEX_1) return;
 
+    // Close X
     if (x >= popup_w_ - 38 && y <= 38) {
         close_popup();
         return;
     }
 
-    const int list_end_y = kRunListY + static_cast<int>(kRunShortcuts.size()) * kRunRowH;
+    // "? Help" pill button next to Alt+F2 badge
+    if (x >= 210 && x <= 274 && y >= 13 && y <= 35) {
+        open_popup(PopupKind::RunHelp);
+        return;
+    }
+
+    // Clear input 'x' pill
+    if (!run_query_.empty() && y >= 46 && y <= 86 &&
+        x >= popup_w_ - 52 && x <= popup_w_ - 18) {
+        run_query_.clear();
+        update_run_suggestions();
+        return;
+    }
+
+    const int list_end_y = kRunListY + static_cast<int>(run_suggestions_.size()) * kRunRowH;
     if (y >= kRunListY && y < list_end_y && x >= 16 && x <= popup_w_ - 16) {
         const size_t idx = static_cast<size_t>((y - kRunListY) / kRunRowH);
-        if (idx < kRunShortcuts.size()) {
-            execute_run_command(kRunShortcuts[idx].key);
+        if (idx < run_suggestions_.size()) {
+            execute_run_suggestion(run_suggestions_[idx]);
         }
     }
 }
@@ -2846,18 +7747,30 @@ void Panel::handle_run_dialog_click(int16_t x, int16_t y, uint8_t button) {
 void Panel::draw_run_dialog() {
     const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
     const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+    const uint32_t acc_tint = accent_tint_rgb(settings_.accent_color);
 
-    f_bold.draw_text(popup_canvas_, 18, 30, "Run a Command", 14, 0xf8fafc);
+    f_bold.draw_text(popup_canvas_, 18, 30, "Command Palette", 14, 0xf8fafc);
 
-    // Subtle Alt+F2 badge next to title
-    fill_rounded_rect_aa(popup_canvas_, 136.0f, 15.0f, 52.0f, 18.0f, 5.0f, 0x262d3b, 1.0f);
-    f_reg.draw_text(popup_canvas_, 144, 28, "Alt+F2", 11, 0x94a3b8);
+    // Subtle Alt+F2 badge next to title + clickable "? Help" pill
+    fill_rounded_rect_aa(popup_canvas_, 152.0f, 15.0f, 52.0f, 18.0f, 5.0f, 0x262d3b, 1.0f);
+    f_reg.draw_text(popup_canvas_, 160, 28, "Alt+F2", 11, 0x94a3b8);
+
+    {
+        const bool help_hov = (last_popup_hover_id_ == 12);
+        fill_rounded_rect_aa(popup_canvas_, 212.0f, 14.0f, 60.0f, 20.0f, 6.0f,
+                             help_hov ? acc_fill : 0x262d3b, 1.0f);
+        stroke_rounded_rect_aa(popup_canvas_, 212.5f, 14.5f, 59.0f, 19.0f, 6.0f, 1.0f,
+                               acc, help_hov ? 0.95f : 0.45f);
+        f_bold.draw_text(popup_canvas_, 222, 28, "? Help", 11, help_hov ? 0xffffff : acc);
+    }
 
     // Close X button
     {
         const float cx = static_cast<float>(popup_w_ - 24);
         const float cy = 24.0f;
-        const bool close_hov = (popup_hover_x_ >= popup_w_ - 38 && popup_hover_y_ <= 38);
+        const bool close_hov = (last_popup_hover_id_ == 10);
         fill_circle_aa(popup_canvas_, cx, cy, 11.0f, close_hov ? 0xdc2626 : 0x262d3b, 1.0f);
         draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
         draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
@@ -2870,45 +7783,248 @@ void Panel::draw_run_dialog() {
     const int box_h = 40;
     fill_rounded_rect_aa(popup_canvas_, static_cast<float>(box_x), static_cast<float>(box_y),
                          static_cast<float>(box_w), static_cast<float>(box_h),
-                         8.0f, 0x222834, 1.0f);
+                         9.0f, 0x202736, 1.0f);
     stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(box_x) + 0.5f,
                            static_cast<float>(box_y) + 0.5f,
                            static_cast<float>(box_w - 1), static_cast<float>(box_h - 1),
-                           8.0f, 1.5f, 0x38bdf8, 0.95f);
+                           9.0f, 1.4f, acc, 0.92f);
 
-    f_bold.draw_text(popup_canvas_, box_x + 12, box_y + 25, ">", 13, 0x38bdf8);
+    f_bold.draw_text(popup_canvas_, box_x + 12, box_y + 25, ">", 13, acc);
     if (run_query_.empty()) {
         f_reg.draw_text(popup_canvas_, box_x + 28, box_y + 25,
-                        "Type c, r, l, p or any command...", 13, 0x64748b);
+                        "Type app, =math, ?web, /path, or command...", 13, 0x64748b);
     } else {
-        const std::string shown = ellipsize(f_reg, run_query_ + "|", 13, box_w - 40);
+        const std::string shown = ellipsize(f_reg, run_query_ + "|", 13, box_w - 68);
         f_reg.draw_text(popup_canvas_, box_x + 28, box_y + 25, shown, 13, 0xf8fafc);
+
+        const float clx = static_cast<float>(popup_w_ - 34);
+        const float cly = static_cast<float>(box_y) + static_cast<float>(box_h) * 0.5f;
+        fill_circle_aa(popup_canvas_, clx, cly, 9.5f, last_popup_hover_id_ == 11 ? 0x475569 : 0x2d3748, 1.0f);
+        draw_line_aa(popup_canvas_, clx - 3.0f, cly - 3.0f, clx + 3.0f, cly + 3.0f, 1.4f, 0xe2e8f0, 0.95f);
+        draw_line_aa(popup_canvas_, clx + 3.0f, cly - 3.0f, clx - 3.0f, cly + 3.0f, 1.4f, 0xe2e8f0, 0.95f);
     }
 
-    // Shortcut rows
-    const std::string lower_q = to_lower_copy(trim_copy(run_query_));
-    for (size_t i = 0; i < kRunShortcuts.size(); ++i) {
-        const int ry = kRunListY + static_cast<int>(i) * kRunRowH;
-        const bool hov = (popup_hover_x_ >= 16 && popup_hover_x_ <= popup_w_ - 16 &&
-                          popup_hover_y_ >= ry && popup_hover_y_ < ry + kRunRowH);
-        const bool match = (lower_q == kRunShortcuts[i].key);
-        if (hov || match) {
+    // Dynamic Suggestion Rows (up to 7 rows)
+    const int n_rows = std::min<int>(kMaxRunRows, static_cast<int>(run_suggestions_.size()));
+    for (int i = 0; i < n_rows; ++i) {
+        const RunSuggestion& s = run_suggestions_[i];
+        const int ry = kRunListY + i * kRunRowH;
+        const bool selected = (i == run_selected_idx_);
+        const bool hov = (last_popup_hover_id_ == 20 + i);
+        if (selected || hov) {
             fill_rounded_rect_aa(popup_canvas_, 16.0f, static_cast<float>(ry + 1),
                                  static_cast<float>(popup_w_ - 32),
                                  static_cast<float>(kRunRowH - 2),
-                                 6.0f, match ? 0x1e3a5f : 0x252d3d, 1.0f);
+                                 7.0f, selected ? acc_tint : 0x252d3d, 1.0f);
         }
-        fill_rounded_rect_aa(popup_canvas_, 22.0f, static_cast<float>(ry + 4),
-                             24.0f, 20.0f, 5.0f,
-                             match ? 0x38bdf8 : 0x262d3b, 1.0f);
-        f_bold.draw_text(popup_canvas_, 30, ry + 18, kRunShortcuts[i].key, 12,
-                         match ? 0x0f172a : 0x38bdf8);
-        f_reg.draw_text(popup_canvas_, 58, ry + 18, kRunShortcuts[i].label, 12,
-                        (hov || match) ? 0xf8fafc : 0xcbd5e1);
+        if (selected) {
+            fill_rounded_rect_aa(popup_canvas_, 16.0f, static_cast<float>(ry + 6),
+                                 3.0f, static_cast<float>(kRunRowH - 12), 1.5f, acc, 0.98f);
+        }
+
+        if (s.kind == "app" && s.app_index >= 0 &&
+            static_cast<size_t>(s.app_index) < app_registry_.apps().size()) {
+            app_registry_.draw_app_icon(popup_canvas_, app_registry_.apps()[s.app_index],
+                                        24, ry + (kRunRowH - 22) / 2, 22, f_bold);
+        } else {
+            uint32_t badge_bg = 0x262d3b;
+            uint32_t badge_fg = acc;
+            if (s.kind == "calc") {
+                badge_bg = 0x064e3b;
+                badge_fg = 0x34d399;
+            } else if (s.kind == "web") {
+                badge_bg = 0x312e81;
+                badge_fg = 0xa5b4fc;
+            } else if (s.kind == "path") {
+                badge_bg = 0x451a03;
+                badge_fg = 0xfbbf24;
+            } else if (s.badge == "stop") {
+                badge_bg = 0x7f1d1d;
+                badge_fg = 0xfca5a5;
+            } else if (s.badge == "rec") {
+                badge_bg = 0x4c0519;
+                badge_fg = 0xfda4af;
+            } else if (s.kind == "action") {
+                badge_bg = selected ? acc_fill : 0x262d3b;
+                badge_fg = selected ? 0xffffff : acc;
+            }
+            fill_rounded_rect_aa(popup_canvas_, 24.0f, static_cast<float>(ry + 6),
+                                 34.0f, 22.0f, 6.0f, badge_bg, 1.0f);
+            const std::string blbl = ellipsize(f_bold, s.badge.empty() ? s.kind : s.badge, 10, 30);
+            const int btw = f_bold.measure_text(blbl, 10);
+            f_bold.draw_text(popup_canvas_, 24 + (34 - btw) / 2, ry + 20, blbl, 10, badge_fg);
+        }
+
+        const int text_x = 68;
+        const int max_title_w = std::max(120, static_cast<int>(popup_w_) - text_x - 165);
+        const std::string title_el = ellipsize(f_bold, s.title, 12, max_title_w);
+        f_bold.draw_text(popup_canvas_, text_x, ry + 21, title_el, 12,
+                         (selected || hov) ? 0xffffff : 0xf1f5f9);
+
+        if (!s.subtitle.empty()) {
+            const int title_w = f_bold.measure_text(title_el, 12);
+            const int sub_avail = std::max(60, static_cast<int>(popup_w_) - (text_x + title_w + 28));
+            const std::string sub_el = ellipsize(f_reg, s.subtitle, 11, sub_avail);
+            const int sub_w = f_reg.measure_text(sub_el, 11);
+            f_reg.draw_text(popup_canvas_, popup_w_ - sub_w - 24, ry + 21, sub_el, 11,
+                            selected ? 0xcbd5e1 : 0x64748b);
+        }
     }
 
     f_reg.draw_text(popup_canvas_, 18, popup_h_ - 12,
-                    "Enter to run  |  Click a shortcut  |  Esc to close", 11, 0x64748b);
+                    "Enter: Run  |  Up/Down: Select  |  Type 'help' for all commands  |  Esc: Close", 11, 0x64748b);
+}
+
+void Panel::handle_run_help_click(int16_t x, int16_t y, uint8_t button) {
+    struct PrefixHelp { const char* cmd; const char* desc; };
+    static constexpr std::array<PrefixHelp, 4> kPrefixHelps = {{
+        {"=<expr>", "Instant math calculator (e.g. =2+2*10)"},
+        {"?<query>", "Search the web in your default browser"},
+        {"/path", "Open folder or file path (supports ~/...)"},
+        {"<app>", "Fuzzy-search & launch any installed application"},
+    }};
+    const int total_rows = static_cast<int>(kPrefixHelps.size() + kRunActions.size());
+    const int vis_rows = std::max(1, (static_cast<int>(popup_h_) - kRunHelpListY - 30) / kRunHelpRowH);
+    const int max_scroll = std::max(0, total_rows - vis_rows);
+
+    if (button == XCB_BUTTON_INDEX_4) {
+        run_help_scroll_ = std::max(0, run_help_scroll_ - 2);
+        return;
+    }
+    if (button == XCB_BUTTON_INDEX_5) {
+        run_help_scroll_ = std::min(max_scroll, run_help_scroll_ + 2);
+        return;
+    }
+    if (button != XCB_BUTTON_INDEX_1) return;
+
+    // Close X button
+    if (x >= popup_w_ - 38 && y <= 38) {
+        close_popup();
+        return;
+    }
+    // Back button -> return to Command Palette
+    if (x >= popup_w_ - 116 && x <= popup_w_ - 46 && y >= 12 && y <= 36) {
+        open_popup(PopupKind::RunDialog);
+        return;
+    }
+
+    // Click any built-in command row to execute it directly
+    if (y >= kRunHelpListY && y < popup_h_ - 26 && x >= 14 && x <= popup_w_ - 18) {
+        const int row_idx = run_help_scroll_ + (y - kRunHelpListY) / kRunHelpRowH;
+        const int act_idx = row_idx - static_cast<int>(kPrefixHelps.size());
+        if (act_idx >= 0 && static_cast<size_t>(act_idx) < kRunActions.size()) {
+            const auto& act = kRunActions[act_idx];
+            if (std::string_view(act.key) == "help") {
+                open_popup(PopupKind::RunDialog);
+                return;
+            }
+            RunSuggestion s;
+            s.kind = "action";
+            s.badge = act.badge;
+            s.title = act.title;
+            s.subtitle = act.subtitle;
+            s.payload = act.key;
+            execute_run_suggestion(s);
+        }
+    }
+}
+
+void Panel::draw_run_help() {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    const uint32_t acc_fill = accent_fill_rgb(settings_.accent_color);
+    const uint32_t acc_tint = accent_tint_rgb(settings_.accent_color);
+
+    struct HelpRow {
+        std::string cmd;
+        std::string desc;
+        bool is_prefix = false;
+    };
+    std::vector<HelpRow> rows;
+    rows.reserve(4 + kRunActions.size());
+    rows.push_back({"=<expr>", "Instant math calculator (e.g. =2+2*10)", true});
+    rows.push_back({"?<query>", "Search the web in your default browser", true});
+    rows.push_back({"/path", "Open folder or file path (supports ~/...)", true});
+    rows.push_back({"<app>", "Fuzzy-search & launch any installed application", true});
+    for (const auto& act : kRunActions) {
+        rows.push_back({act.key, std::string(act.title) + " — " + act.subtitle, false});
+    }
+
+    const int vis_rows = std::max(1, (static_cast<int>(popup_h_) - kRunHelpListY - 30) / kRunHelpRowH);
+    const int max_scroll = std::max(0, static_cast<int>(rows.size()) - vis_rows);
+    run_help_scroll_ = std::clamp(run_help_scroll_, 0, max_scroll);
+
+    // Header
+    f_bold.draw_text(popup_canvas_, 18, 30, "Alt+F2 Command Palette Help", 14, 0xf8fafc);
+    fill_rect_alpha(popup_canvas_, 16, 44, popup_w_ - 32, 1, 0xffffff, 0.10f);
+
+    // Back button
+    {
+        const bool back_hov = (last_popup_hover_id_ == 11);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 114), 13.0f,
+                             64.0f, 22.0f, 7.0f, back_hov ? acc_fill : 0x262d3b, 1.0f);
+        f_bold.draw_text(popup_canvas_, popup_w_ - 102, 28, "< Back", 11,
+                         back_hov ? 0xffffff : 0xcbd5e1);
+    }
+
+    // Close X button
+    {
+        const float cx = static_cast<float>(popup_w_ - 24);
+        const float cy = 24.0f;
+        const bool close_hov = (last_popup_hover_id_ == 10);
+        fill_circle_aa(popup_canvas_, cx, cy, 11.0f, close_hov ? 0xdc2626 : 0x262d3b, 1.0f);
+        draw_line_aa(popup_canvas_, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
+        draw_line_aa(popup_canvas_, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, 1.5f, 0xe2e8f0, 0.95f);
+    }
+
+    // Scrollable command rows
+    for (int i = 0; i < vis_rows; ++i) {
+        const int idx = run_help_scroll_ + i;
+        if (idx < 0 || static_cast<size_t>(idx) >= rows.size()) break;
+        const HelpRow& row = rows[idx];
+        const int ry = kRunHelpListY + i * kRunHelpRowH;
+        const bool hov = (last_popup_hover_id_ == 20 + i);
+        if (hov) {
+            fill_rounded_rect_aa(popup_canvas_, 14.0f, static_cast<float>(ry + 1),
+                                 static_cast<float>(popup_w_ - 34),
+                                 static_cast<float>(kRunHelpRowH - 2),
+                                 7.0f, row.is_prefix ? 0x252d3d : acc_tint, 1.0f);
+        }
+
+        const uint32_t pill_bg = row.is_prefix ? 0x1e293b : (hov ? acc_fill : 0x262d3b);
+        const uint32_t pill_fg = row.is_prefix ? 0x34d399 : (hov ? 0xffffff : acc);
+        fill_rounded_rect_aa(popup_canvas_, 18.0f, static_cast<float>(ry + 5),
+                             96.0f, 20.0f, 5.0f, pill_bg, 1.0f);
+        const std::string cmd_el = ellipsize(f_bold, row.cmd, 11, 86);
+        const int cw = f_bold.measure_text(cmd_el, 11);
+        f_bold.draw_text(popup_canvas_, 18 + (96 - cw) / 2, ry + 19, cmd_el, 11, pill_fg);
+
+        const int desc_x = 124;
+        const int desc_w = std::max(100, static_cast<int>(popup_w_) - desc_x - 24);
+        const std::string desc_el = ellipsize(f_reg, row.desc, 12, desc_w);
+        f_reg.draw_text(popup_canvas_, desc_x, ry + 19, desc_el, 12,
+                        hov ? 0xffffff : 0xdbeafe);
+    }
+
+    // Subtle scrollbar track + thumb
+    if (max_scroll > 0) {
+        const int track_x = popup_w_ - 12;
+        const int track_y = kRunHelpListY + 2;
+        const int track_h = vis_rows * kRunHelpRowH - 4;
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(track_x), static_cast<float>(track_y),
+                             4.0f, static_cast<float>(track_h), 2.0f, 0xffffff, 0.08f);
+        const float ratio = static_cast<float>(vis_rows) / static_cast<float>(rows.size());
+        const float thumb_h = std::max(24.0f, static_cast<float>(track_h) * ratio);
+        const float frac = static_cast<float>(run_help_scroll_) / static_cast<float>(max_scroll);
+        const float thumb_y = static_cast<float>(track_y) + frac * (static_cast<float>(track_h) - thumb_h);
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(track_x), thumb_y,
+                             4.0f, thumb_h, 2.0f, acc, 0.72f);
+    }
+
+    f_reg.draw_text(popup_canvas_, 18, popup_h_ - 11,
+                    "Click any command to run  |  Scroll / Up-Down: Browse  |  Backspace: Back  |  Esc: Close",
+                    11, 0x64748b);
 }
 
 } // namespace lunar

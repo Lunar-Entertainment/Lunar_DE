@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/image_utils.hpp"
@@ -16,8 +17,26 @@ struct DesktopApp {
     std::string exec_cmd;
     std::string working_dir;
     std::string icon_name;
+    std::string wm_class;
     std::string category; // Internet, Office, Graphics, Dev, Media, System, Utilities
     bool terminal = false;
+};
+
+enum class DesktopItemKind {
+    PinnedApp,
+    Folder,
+    File,
+    DesktopEntry,
+};
+
+struct DesktopItem {
+    std::string key;                 // "app:<id>" or "fs:<filename>"
+    DesktopItemKind kind = DesktopItemKind::PinnedApp;
+    std::string name;
+    std::string path;                // full path on disk for Folder / File / DesktopEntry
+    DesktopApp app;                  // populated for PinnedApp and DesktopEntry
+    int grid_col = -1;
+    int grid_row = -1;
 };
 
 struct RgbaIcon {
@@ -38,12 +57,21 @@ public:
     static void launch_app(const DesktopApp& app);
 
 private:
-    void index_icon_directory(const std::string& dir);
-    std::string find_png_icon(const std::string& icon_name) const;
-    const RgbaIcon& get_or_load_icon(const std::string& icon_name, int target_size);
+    struct IndexedIcon {
+        std::string path;
+        int score = -1;
+    };
+
+    void index_icon_directory(const std::string& dir, int theme_priority);
+    std::string lookup_indexed_icon(const std::string& raw_name) const;
+    std::string resolve_app_icon_source(const DesktopApp& app) const;
+    std::string find_png_icon(const DesktopApp& app) const;
+    const RgbaIcon& get_or_load_icon(const DesktopApp& app, int target_size);
 
     std::vector<DesktopApp> apps_;
-    std::unordered_map<std::string, std::string> icon_paths_;
+    std::unordered_map<std::string, IndexedIcon> icon_paths_;
+    std::unordered_map<std::string, IndexedIcon> icon_paths_lower_;
+    std::unordered_map<std::string, std::string> resolved_app_icons_;
     std::unordered_map<std::string, RgbaIcon> icon_cache_;
 };
 
@@ -52,6 +80,13 @@ std::vector<DesktopApp> load_desktop_icons(const AppRegistry& registry);
 void save_desktop_icons(const std::vector<DesktopApp>& icons);
 bool is_on_desktop(const std::vector<DesktopApp>& icons, const std::string& app_id);
 bool toggle_desktop_icon(const AppRegistry& registry, const DesktopApp& app);
+
+std::string resolve_desktop_dir();
+std::string desktop_positions_config_path();
+std::unordered_map<std::string, std::pair<int, int>> load_desktop_positions();
+void save_desktop_positions(const std::vector<DesktopItem>& items);
+std::vector<DesktopItem> load_desktop_items(const AppRegistry& registry);
+void open_desktop_item(const DesktopItem& item);
 
 std::string taskbar_pins_config_path();
 std::vector<DesktopApp> load_taskbar_pins(const AppRegistry& registry);

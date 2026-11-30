@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LOG_FILE="/tmp/lunar-restart-update.log"
+UID_TAG="$(id -u)"
+PID_FILE="/tmp/lunar-de-pids-${UID_TAG}.txt"
+LOG_FILE="/tmp/lunar-restart-update-${UID_TAG}.log"
 exec >>"${LOG_FILE}" 2>&1
 echo "[$(date '+%F %T')] Starting Lunar DE restart/update"
 
 OLD_PANEL_PID=""
+SKIP_APT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --panel-pid)
             OLD_PANEL_PID="${2:-}"
             shift 2
+            ;;
+        --no-apt)
+            SKIP_APT=1
+            shift
             ;;
         *)
             shift
@@ -34,7 +41,7 @@ fi
 cd "${HOME:-/}"
 
 # Run APT update + upgrade in real sessions when configured and polkit-enabled
-if [[ "${LUNAR_XEPHYR:-0}" != "1" ]] && [[ -f /etc/apt/sources.list.d/lunar-de.list ]] && \
+if [[ "${SKIP_APT}" != "1" ]] && [[ "${LUNAR_XEPHYR:-0}" != "1" ]] && [[ -f /etc/apt/sources.list.d/lunar-de.list ]] && \
    command -v systemctl >/dev/null 2>&1 && systemctl cat lunar-de-autoupdate.service >/dev/null 2>&1; then
     echo "Running lunar-de-autoupdate.service..."
     systemctl start lunar-de-autoupdate.service || true
@@ -54,6 +61,15 @@ export ELECTRON_OZONE_PLATFORM_HINT=x11
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && -w "${XDG_RUNTIME_DIR}" ]]; then
+    export LUNAR_LIVE_TMP_DIR="${XDG_RUNTIME_DIR}"
+else
+    export LUNAR_LIVE_TMP_DIR="/tmp/lunar-de-${UID_TAG}"
+    mkdir -p -m 700 "${LUNAR_LIVE_TMP_DIR}"
+fi
+if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
+    export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+fi
 
 if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
@@ -86,6 +102,7 @@ EOF
             XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
             SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
             GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
+            ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
             2>/dev/null || true
     fi
 
@@ -103,7 +120,7 @@ DISP_NUM="${DISP_NUM%%.*}"
 DISP_NUM="${DISP_NUM:-0}"
 WM_PID_FILE="/tmp/lunar-wm-${DISP_NUM}.pid"
 LOCK_FILE="/tmp/lunar-restarting-${DISP_NUM}.lock"
-PANEL_LOG="/tmp/lunar-panel.log"
+PANEL_LOG="/tmp/lunar-panel-${UID_TAG}.log"
 if [[ "${LUNAR_XEPHYR:-0}" == "1" ]]; then
     PANEL_LOG="/tmp/lunar-x2-panel.log"
 fi
@@ -127,13 +144,84 @@ fi
 if [[ -n "${OLD_PANEL_PID}" ]] && kill -0 "${OLD_PANEL_PID}" 2>/dev/null; then
     echo "Stopping old lunar-panel PID ${OLD_PANEL_PID}"
     kill -TERM "${OLD_PANEL_PID}" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         kill -0 "${OLD_PANEL_PID}" 2>/dev/null || break
         sleep 0.1
     done
+    if kill -0 "${OLD_PANEL_PID}" 2>/dev/null; then
+        kill -KILL "${OLD_PANEL_PID}" 2>/dev/null || true
+    fi
+fi
+if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
+    if pgrep -u "${UID_TAG}" -x lunar-panel >/dev/null 2>&1; then
+        echo "Stopping any remaining lunar-panel instance(s)..."
+        pkill -u "${UID_TAG}" -TERM -x lunar-panel 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -u "${UID_TAG}" -x lunar-panel >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        pkill -u "${UID_TAG}" -KILL -x lunar-panel 2>/dev/null || true
+    fi
 fi
 
 sleep 0.35
+
+if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
+    # Reset session PID list cleanly so stale/recycled PIDs never accumulate across reloads
+    : > "${PID_FILE}"
+
+    # Restart picom BEFORE lunar-notify and lunar-panel so both initialize with live compositing
+    PICOM_CONF=""
+    for cand in \
+        "${BIN_DIR}/../share/lunar-de/config/picom.conf" \
+        "/usr/share/lunar-de/config/picom.conf" \
+        "/usr/local/share/lunar-de/config/picom.conf" \
+        "${SCRIPT_DIR}/../config/picom.conf"
+    do
+        if [[ -f "${cand}" ]]; then
+            PICOM_CONF="${cand}"
+            break
+        fi
+    done
+
+    if [[ -n "${PICOM_CONF}" ]] && command -v picom >/dev/null 2>&1; then
+        echo "Restarting picom compositor: ${PICOM_CONF}"
+        pkill -u "${UID_TAG}" -TERM -x picom 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -u "${UID_TAG}" -x picom >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        pkill -u "${UID_TAG}" -KILL -x picom 2>/dev/null || true
+        setsid picom --config "${PICOM_CONF}" </dev/null >"/tmp/lunar-picom-${UID_TAG}.log" 2>&1 &
+        PICOM_PID=$!
+        sleep 0.25
+        if ! kill -0 "${PICOM_PID}" 2>/dev/null; then
+            setsid picom --config "${PICOM_CONF}" --backend xrender --no-vsync </dev/null >"/tmp/lunar-picom-${UID_TAG}.log" 2>&1 &
+            PICOM_PID=$!
+            sleep 0.15
+        fi
+        if kill -0 "${PICOM_PID}" 2>/dev/null; then
+            echo "${PICOM_PID}" >> "${PID_FILE}"
+        fi
+    fi
+
+    NEW_NOTIFY="${BIN_DIR}/lunar-notify"
+    if [[ ! -x "${NEW_NOTIFY}" ]]; then
+        NEW_NOTIFY="$(command -v lunar-notify || echo /usr/bin/lunar-notify)"
+    fi
+    if [[ -x "${NEW_NOTIFY}" ]]; then
+        echo "Restarting lunar-notify daemon: ${NEW_NOTIFY}"
+        pkill -u "${UID_TAG}" -TERM -x lunar-notify 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -u "${UID_TAG}" -x lunar-notify >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        pkill -u "${UID_TAG}" -KILL -x lunar-notify 2>/dev/null || true
+        setsid "${NEW_NOTIFY}" </dev/null >"/tmp/lunar-notify-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
+        sleep 0.15
+    fi
+fi
 
 NEW_PANEL="${BIN_DIR}/lunar-panel"
 if [[ ! -x "${NEW_PANEL}" ]]; then
@@ -141,11 +229,11 @@ if [[ ! -x "${NEW_PANEL}" ]]; then
 fi
 
 echo "Launching new lunar-panel: ${NEW_PANEL}"
-"${NEW_PANEL}" </dev/null >"${PANEL_LOG}" 2>&1 &
+setsid "${NEW_PANEL}" </dev/null >"${PANEL_LOG}" 2>&1 &
 NEW_PANEL_PID=$!
 
 if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
-    echo "${NEW_PANEL_PID}" >> /tmp/lunar-de-pids.txt
+    echo "${NEW_PANEL_PID}" >> "${PID_FILE}"
 
     LIVE_SCRIPT=""
     for cand in \
@@ -162,13 +250,54 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
 
     if [[ -n "${LIVE_SCRIPT}" ]] && command -v python3 >/dev/null 2>&1; then
         echo "Restarting lunar_live daemon: ${LIVE_SCRIPT}"
-        pkill -TERM -f '[l]unar_live.py' 2>/dev/null || true
+        pkill -u "${UID_TAG}" -TERM -f '[l]unar_live.py' 2>/dev/null || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            pgrep -f '[l]unar_live.py' >/dev/null 2>&1 || break
+            pgrep -u "${UID_TAG}" -f '[l]unar_live.py' >/dev/null 2>&1 || break
             sleep 0.1
         done
-        python3 "${LIVE_SCRIPT}" </dev/null >/tmp/lunar-live.log 2>&1 &
-        echo "$!" >> /tmp/lunar-de-pids.txt
+        pkill -u "${UID_TAG}" -KILL -f '[l]unar_live.py' 2>/dev/null || true
+        setsid python3 "${LIVE_SCRIPT}" </dev/null >"/tmp/lunar-live-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
+    fi
+
+    LIVE_WP_TOOL="${BIN_DIR}/lunar-live-wallpaper"
+    if [[ ! -x "${LIVE_WP_TOOL}" ]]; then
+        LIVE_WP_TOOL="$(command -v lunar-live-wallpaper || true)"
+    fi
+    if [[ -n "${LIVE_WP_TOOL}" && -x "${LIVE_WP_TOOL}" ]]; then
+        setsid "${LIVE_WP_TOOL}" autostart </dev/null >"/tmp/lunar-live-wallpaper-autostart-${UID_TAG}.log" 2>&1 &
+    fi
+
+    CONNECT_TOOL="${BIN_DIR}/lunar-connect"
+    if [[ ! -x "${CONNECT_TOOL}" ]]; then
+        CONNECT_TOOL="$(command -v lunar-connect || true)"
+    fi
+    if [[ -n "${CONNECT_TOOL}" && -x "${CONNECT_TOOL}" ]]; then
+        "${CONNECT_TOOL}" stop 2>/dev/null || true
+        if python3 -c "import os; p=os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'lunar-de','settings.ini'); vals={k.strip().lower():v.strip().lower() for raw in (open(p,encoding='utf-8',errors='ignore').read().splitlines() if os.path.isfile(p) else []) if (s:=raw.strip()) and not s.startswith(('#',';','[')) and '=' in s for k,v in [s.split('=',1)]}; exit(0 if vals.get('connect_enabled') in ('1','true','yes','on') else 1)" 2>/dev/null; then
+            setsid "${CONNECT_TOOL}" daemon </dev/null >"/tmp/lunar-connect-${UID_TAG}.log" 2>&1 &
+            echo "$!" >> "${PID_FILE}"
+        fi
+    fi
+
+    TRAY_WATCHER="${BIN_DIR}/lunar-tray-watcher"
+    if [[ ! -x "${TRAY_WATCHER}" ]]; then
+        TRAY_WATCHER="$(command -v lunar-tray-watcher || true)"
+    fi
+    if [[ -n "${TRAY_WATCHER}" && -x "${TRAY_WATCHER}" ]]; then
+        pkill -u "${UID_TAG}" -TERM -f '[l]unar-tray-watcher' 2>/dev/null || true
+        setsid "${TRAY_WATCHER}" </dev/null >"/tmp/lunar-tray-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
+    fi
+
+    CLIP_DAEMON="${BIN_DIR}/lunar-clip"
+    if [[ ! -x "${CLIP_DAEMON}" ]]; then
+        CLIP_DAEMON="$(command -v lunar-clip || true)"
+    fi
+    if [[ -n "${CLIP_DAEMON}" && -x "${CLIP_DAEMON}" ]]; then
+        pkill -u "${UID_TAG}" -TERM -f '[l]unar-clip daemon' 2>/dev/null || true
+        setsid "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
     fi
 fi
 

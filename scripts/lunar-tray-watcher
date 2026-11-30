@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""lunar-tray-watcher — Lightweight D-Bus StatusNotifierWatcher daemon for Lunar DE's panel system tray."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def tray_state_path() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and os.path.isdir(rt):
+        return Path(rt) / "lunar-tray.json"
+    d = Path(f"/tmp/lunar-de-{os.getuid()}")
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "lunar-tray.json"
+
+
+def cmd_activate(service: str, obj_path: str, x: int, y: int) -> int:
+    try:
+        import dbus
+        bus = dbus.SessionBus()
+        proxy = bus.get_object(service, obj_path)
+        iface = dbus.Interface(proxy, "org.kde.StatusNotifierItem")
+        iface.Activate(dbus.Int32(x), dbus.Int32(y))
+        return 0
+    except Exception:
+        return 1
+
+
+def run_daemon() -> int:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    loop = GLib.MainLoop()
+
+    class StatusNotifierWatcher(dbus.service.Object):
+        def __init__(self, conn: Any) -> None:
+            bus_name = dbus.service.BusName("org.kde.StatusNotifierWatcher", conn, replace_existing=True, do_not_queue=True)
+            super().__init__(bus_name, "/StatusNotifierWatcher")
+            self.bus = conn
+            self.items: dict[str, dict[str, str]] = {}
+            self.bus.add_signal_receiver(
+                self._on_name_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface="org.freedesktop.DBus",
+            )
+            self._write_state()
+
+        def _query_item_meta(self, service: str, obj_path: str) -> dict[str, str]:
+            meta = {"service": service, "path": obj_path, "id": service, "title": "", "icon": ""}
+            try:
+                proxy = self.bus.get_object(service, obj_path)
+                props = dbus.Interface(proxy, "org.freedesktop.DBus.Properties")
+                for key, field in (("Id", "id"), ("Title", "title"), ("IconName", "icon")):
+                    try:
+                        val = props.Get("org.kde.StatusNotifierItem", key)
+                        if val:
+                            meta[field] = str(val)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            if not meta["title"]:
+                meta["title"] = meta["id"]
+            return meta
+
+        def _write_state(self) -> None:
+            p = tray_state_path()
+            tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+            payload = {"items": list(self.items.values())}
+            try:
+                tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                os.replace(tmp, p)
+            except Exception:
+                pass
+
+        def _on_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
+            if new_owner:
+                return
+            removed = [k for k, v in self.items.items() if v["service"] == str(name) or k.startswith(str(name) + "/")]
+            if removed:
+                for k in removed:
+                    self.items.pop(k, None)
+                    self.StatusNotifierItemUnregistered(k)
+                self._write_state()
+
+        @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="", sender_keyword="sender")
+        def RegisterStatusNotifierItem(self, service: str, sender: str = "") -> None:
+            svc = str(service).strip()
+            if svc.startswith("/"):
+                obj_path = svc
+                bus_svc = str(sender)
+            else:
+                obj_path = "/StatusNotifierItem"
+                bus_svc = svc
+            key = f"{bus_svc}{obj_path}"
+            self.items[key] = self._query_item_meta(bus_svc, obj_path)
+            self.StatusNotifierItemRegistered(key)
+            self._write_state()
+
+        @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="")
+        def RegisterStatusNotifierHost(self, _service: str) -> None:
+            self.StatusNotifierHostRegistered()
+
+        @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+        def Get(self, interface_name: str, property_name: str) -> Any:
+            if interface_name == "org.kde.StatusNotifierWatcher":
+                if property_name == "RegisteredStatusNotifierItems":
+                    return dbus.Array(list(self.items.keys()), signature="s")
+                if property_name == "IsStatusNotifierHostRegistered":
+                    return dbus.Boolean(True)
+                if property_name == "ProtocolVersion":
+                    return dbus.Int32(0)
+            return ""
+
+        @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+        def GetAll(self, interface_name: str) -> Any:
+            if interface_name == "org.kde.StatusNotifierWatcher":
+                return {
+                    "RegisteredStatusNotifierItems": dbus.Array(list(self.items.keys()), signature="s"),
+                    "IsStatusNotifierHostRegistered": dbus.Boolean(True),
+                    "ProtocolVersion": dbus.Int32(0),
+                }
+            return {}
+
+        @dbus.service.signal("org.kde.StatusNotifierWatcher", signature="s")
+        def StatusNotifierItemRegistered(self, service: str) -> None:
+            pass
+
+        @dbus.service.signal("org.kde.StatusNotifierWatcher", signature="s")
+        def StatusNotifierItemUnregistered(self, service: str) -> None:
+            pass
+
+        @dbus.service.signal("org.kde.StatusNotifierWatcher", signature="")
+        def StatusNotifierHostRegistered(self) -> None:
+            pass
+
+    try:
+        _watcher = StatusNotifierWatcher(bus)
+    except Exception as exc:
+        sys.stderr.write(f"lunar-tray-watcher: {exc}\n")
+        return 1
+
+    def _on_sig(_s: int, _f: Any) -> None:
+        GLib.idle_add(loop.quit)
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+    try:
+        loop.run()
+    finally:
+        try:
+            tray_state_path().write_text('{"items":[]}\n', encoding="utf-8")
+        except Exception:
+            pass
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) >= 4 and sys.argv[1] == "activate":
+        x = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+        y = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+        return cmd_activate(sys.argv[2], sys.argv[3], x, y)
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

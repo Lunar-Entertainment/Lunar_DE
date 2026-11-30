@@ -2,14 +2,24 @@
 #include "common/xcb_utils.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <csetjmp>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fontconfig/fontconfig.h>
@@ -23,6 +33,64 @@ namespace fs = std::filesystem;
 namespace lunar {
 
 namespace {
+
+void png_quiet_warning_cb(png_structp, png_const_charp) {}
+
+std::atomic<uint64_t> g_cache_tmp_seq{0};
+constexpr uint32_t kWpCacheMagic = 0x3143574Cu; // "LWC1"
+
+uint64_t fnv1a_64_str(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+fs::path wp_cache_dir() {
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+        if (*xdg) return fs::path(xdg) / "lunar-de" / "wp-cache";
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (*home) return fs::path(home) / ".cache" / "lunar-de" / "wp-cache";
+    }
+    return fs::path("/tmp") / "lunar-de-wp-cache";
+}
+
+fs::path wp_cache_path_for(const std::string& path, uint16_t target_w, uint16_t target_h) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return {};
+    const std::string sig = path + "|" + std::to_string(st.st_mtim.tv_sec) + "|" +
+                            std::to_string(st.st_mtim.tv_nsec) + "|" +
+                            std::to_string(st.st_size) + "|" +
+                            std::to_string(target_w) + "x" + std::to_string(target_h);
+    char name_buf[64]{};
+    std::snprintf(name_buf, sizeof(name_buf), "%016llx_%ux%u.raw",
+                  static_cast<unsigned long long>(fnv1a_64_str(sig)),
+                  static_cast<unsigned>(target_w), static_cast<unsigned>(target_h));
+    return wp_cache_dir() / name_buf;
+}
+
+void prune_wp_cache_if_needed(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return;
+    std::vector<std::pair<fs::file_time_type, fs::path>> entries;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (e.is_regular_file(ec) && e.path().extension() == ".raw") {
+            entries.emplace_back(e.last_write_time(ec), e.path());
+        }
+    }
+    if (entries.size() <= 96) return;
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    const size_t remove_cnt = entries.size() - 72;
+    for (size_t i = 0; i < remove_cnt; ++i) {
+        fs::remove(entries[i].second, ec);
+    }
+}
 
 uint32_t next_utf8_codepoint(const std::string& s, size_t& i) {
     const auto* b = reinterpret_cast<const uint8_t*>(s.data());
@@ -152,6 +220,23 @@ ImageBuffer cover_scale_rgb(const std::vector<uint8_t>& src_rgb, uint32_t src_w,
                             uint32_t comps, uint16_t target_w, uint16_t target_h) {
     ImageBuffer result;
     if (src_w == 0 || src_h == 0 || comps < 3 || target_w == 0 || target_h == 0) return result;
+    if (src_rgb.size() < static_cast<size_t>(src_w) * src_h * comps) return result;
+
+    result.width = target_w;
+    result.height = target_h;
+    result.pixels.resize(static_cast<size_t>(target_w) * target_h);
+
+    // Direct 1:1 copy fast path
+    if (src_w == target_w && src_h == target_h) {
+        const size_t n = static_cast<size_t>(target_w) * target_h;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t si = i * comps;
+            result.pixels[i] = (static_cast<uint32_t>(src_rgb[si]) << 16) |
+                               (static_cast<uint32_t>(src_rgb[si + 1]) << 8) |
+                               static_cast<uint32_t>(src_rgb[si + 2]);
+        }
+        return result;
+    }
 
     const double scale_x = static_cast<double>(target_w) / static_cast<double>(src_w);
     const double scale_y = static_cast<double>(target_h) / static_cast<double>(src_h);
@@ -161,42 +246,182 @@ ImageBuffer cover_scale_rgb(const std::vector<uint8_t>& src_rgb, uint32_t src_w,
     const double off_x = (static_cast<double>(src_w) - crop_w) * 0.5;
     const double off_y = (static_cast<double>(src_h) - crop_h) * 0.5;
 
-    result.width = target_w;
-    result.height = target_h;
-    result.pixels.resize(static_cast<size_t>(target_w) * target_h);
-
-    for (uint16_t y = 0; y < target_h; ++y) {
-        const double sy = std::clamp(off_y + (y + 0.5) / scale - 0.5, 0.0, static_cast<double>(src_h - 1));
-        const uint32_t y0 = static_cast<uint32_t>(sy);
-        const uint32_t y1 = std::min(y0 + 1, src_h - 1);
-        const double fy = sy - y0;
+    if (scale < 0.999) {
+        // Separable exact area/box-filter downsampling for alias-free 2K/4K -> target scaling
+        struct Span {
+            int i0 = 0;
+            int i1 = 0;
+        };
+        std::vector<Span> h_spans(target_w);
+        std::vector<float> h_left_w(target_w);
+        std::vector<float> h_right_w(target_w);
+        std::vector<float> h_inv_w(target_w);
 
         for (uint16_t x = 0; x < target_w; ++x) {
-            const double sx = std::clamp(off_x + (x + 0.5) / scale - 0.5, 0.0, static_cast<double>(src_w - 1));
-            const uint32_t x0 = static_cast<uint32_t>(sx);
-            const uint32_t x1 = std::min(x0 + 1, src_w - 1);
-            const double fx = sx - x0;
+            const double s0 = std::clamp(off_x + static_cast<double>(x) / scale,
+                                         0.0, static_cast<double>(src_w) - 1e-6);
+            const double s1 = std::clamp(off_x + static_cast<double>(x + 1) / scale,
+                                         s0 + 1e-6, static_cast<double>(src_w));
+            const int i0 = std::clamp(static_cast<int>(std::floor(s0)), 0, static_cast<int>(src_w) - 1);
+            const int i1 = std::clamp(static_cast<int>(std::ceil(s1)) - 1, i0, static_cast<int>(src_w) - 1);
+            h_spans[x] = {i0, i1};
+            h_left_w[x] = static_cast<float>((i0 == i1) ? (s1 - s0) : (static_cast<double>(i0 + 1) - s0));
+            h_right_w[x] = static_cast<float>(s1 - static_cast<double>(i1));
+            h_inv_w[x] = static_cast<float>(1.0 / (s1 - s0));
+        }
 
-            const size_t i00 = (static_cast<size_t>(y0) * src_w + x0) * comps;
-            const size_t i10 = (static_cast<size_t>(y0) * src_w + x1) * comps;
-            const size_t i01 = (static_cast<size_t>(y1) * src_w + x0) * comps;
-            const size_t i11 = (static_cast<size_t>(y1) * src_w + x1) * comps;
+        const int sy_min = std::clamp(static_cast<int>(std::floor(off_y)), 0, static_cast<int>(src_h) - 1);
+        const int sy_max = std::clamp(
+            static_cast<int>(std::ceil(off_y + static_cast<double>(target_h) / scale)) - 1,
+            sy_min, static_cast<int>(src_h) - 1);
+        const int sym_rows = sy_max - sy_min + 1;
 
-            const double w00 = (1.0 - fx) * (1.0 - fy);
-            const double w10 = fx * (1.0 - fy);
-            const double w01 = (1.0 - fx) * fy;
-            const double w11 = fx * fy;
+        // Pass 1: horizontal box integration over only the cropped vertical band [sy_min..sy_max]
+        std::vector<float> horiz(static_cast<size_t>(sym_rows) * target_w * 3);
+        for (int sy = sy_min; sy <= sy_max; ++sy) {
+            const uint8_t* src_row = src_rgb.data() + static_cast<size_t>(sy) * src_w * comps;
+            float* dst_row = horiz.data() + static_cast<size_t>(sy - sy_min) * target_w * 3;
+            for (uint16_t x = 0; x < target_w; ++x) {
+                const int i0 = h_spans[x].i0;
+                const int i1 = h_spans[x].i1;
+                const float lw = h_left_w[x];
+                float acc_r = src_row[static_cast<size_t>(i0) * comps] * lw;
+                float acc_g = src_row[static_cast<size_t>(i0) * comps + 1] * lw;
+                float acc_b = src_row[static_cast<size_t>(i0) * comps + 2] * lw;
+                for (int sx = i0 + 1; sx < i1; ++sx) {
+                    const size_t idx = static_cast<size_t>(sx) * comps;
+                    acc_r += src_row[idx];
+                    acc_g += src_row[idx + 1];
+                    acc_b += src_row[idx + 2];
+                }
+                if (i1 > i0) {
+                    const size_t idx = static_cast<size_t>(i1) * comps;
+                    const float rw = h_right_w[x];
+                    acc_r += src_row[idx] * rw;
+                    acc_g += src_row[idx + 1] * rw;
+                    acc_b += src_row[idx + 2] * rw;
+                }
+                const float inv = h_inv_w[x];
+                const size_t o = static_cast<size_t>(x) * 3;
+                dst_row[o] = acc_r * inv;
+                dst_row[o + 1] = acc_g * inv;
+                dst_row[o + 2] = acc_b * inv;
+            }
+        }
 
-            const uint32_t r = static_cast<uint32_t>(
-                src_rgb[i00] * w00 + src_rgb[i10] * w10 + src_rgb[i01] * w01 + src_rgb[i11] * w11);
-            const uint32_t g = static_cast<uint32_t>(
-                src_rgb[i00 + 1] * w00 + src_rgb[i10 + 1] * w10 +
-                src_rgb[i01 + 1] * w01 + src_rgb[i11 + 1] * w11);
-            const uint32_t b = static_cast<uint32_t>(
-                src_rgb[i00 + 2] * w00 + src_rgb[i10 + 2] * w10 +
-                src_rgb[i01 + 2] * w01 + src_rgb[i11 + 2] * w11);
+        // Pass 2: vertical box integration ([sy_min..sy_max] -> target_h)
+        std::vector<float> row_r(target_w);
+        std::vector<float> row_g(target_w);
+        std::vector<float> row_b(target_w);
+        for (uint16_t y = 0; y < target_h; ++y) {
+            const double t0 = std::clamp(off_y + static_cast<double>(y) / scale,
+                                         0.0, static_cast<double>(src_h) - 1e-6);
+            const double t1 = std::clamp(off_y + static_cast<double>(y + 1) / scale,
+                                         t0 + 1e-6, static_cast<double>(src_h));
+            const int j0 = std::clamp(static_cast<int>(std::floor(t0)), sy_min, sy_max);
+            const int j1 = std::clamp(static_cast<int>(std::ceil(t1)) - 1, j0, sy_max);
+            const float inv = static_cast<float>(1.0 / (t1 - t0));
 
-            result.pixels[static_cast<size_t>(y) * target_w + x] = (r << 16) | (g << 8) | b;
+            std::fill(row_r.begin(), row_r.end(), 0.0f);
+            std::fill(row_g.begin(), row_g.end(), 0.0f);
+            std::fill(row_b.begin(), row_b.end(), 0.0f);
+
+            for (int sy = j0; sy <= j1; ++sy) {
+                float w = 1.0f;
+                if (j0 == j1) {
+                    w = static_cast<float>(t1 - t0);
+                } else if (sy == j0) {
+                    w = static_cast<float>(static_cast<double>(j0 + 1) - t0);
+                } else if (sy == j1) {
+                    w = static_cast<float>(t1 - static_cast<double>(j1));
+                }
+                const float* hrow = horiz.data() + static_cast<size_t>(sy - sy_min) * target_w * 3;
+                for (uint16_t x = 0; x < target_w; ++x) {
+                    const size_t o = static_cast<size_t>(x) * 3;
+                    row_r[x] += hrow[o] * w;
+                    row_g[x] += hrow[o + 1] * w;
+                    row_b[x] += hrow[o + 2] * w;
+                }
+            }
+
+            uint32_t* out_row = result.pixels.data() + static_cast<size_t>(y) * target_w;
+            for (uint16_t x = 0; x < target_w; ++x) {
+                const uint32_t r = static_cast<uint32_t>(std::clamp(static_cast<int>(row_r[x] * inv + 0.5f), 0, 255));
+                const uint32_t g = static_cast<uint32_t>(std::clamp(static_cast<int>(row_g[x] * inv + 0.5f), 0, 255));
+                const uint32_t b = static_cast<uint32_t>(std::clamp(static_cast<int>(row_b[x] * inv + 0.5f), 0, 255));
+                out_row[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        return result;
+    }
+
+    // Catmull-Rom bicubic interpolation when upscaling or ~1:1 aspect-adjusting
+    auto catmull_weights = [](double t, double w[4]) {
+        const double t2 = t * t;
+        const double t3 = t2 * t;
+        w[0] = -0.5 * t + t2 - 0.5 * t3;
+        w[1] = 1.0 - 2.5 * t2 + 1.5 * t3;
+        w[2] = 0.5 * t + 2.0 * t2 - 1.5 * t3;
+        w[3] = -0.5 * t2 + 0.5 * t3;
+    };
+
+    std::vector<int> xs0(target_w), xs1(target_w), xs2(target_w), xs3(target_w);
+    std::vector<double> wx0(target_w), wx1(target_w), wx2(target_w), wx3(target_w);
+    const int max_x = static_cast<int>(src_w) - 1;
+    const int max_y = static_cast<int>(src_h) - 1;
+    for (uint16_t x = 0; x < target_w; ++x) {
+        const double sx = std::clamp(off_x + (x + 0.5) / scale - 0.5, 0.0, static_cast<double>(max_x));
+        const int ix = static_cast<int>(std::floor(sx));
+        double wx[4];
+        catmull_weights(sx - ix, wx);
+        xs0[x] = std::clamp(ix - 1, 0, max_x);
+        xs1[x] = std::clamp(ix, 0, max_x);
+        xs2[x] = std::clamp(ix + 1, 0, max_x);
+        xs3[x] = std::clamp(ix + 2, 0, max_x);
+        wx0[x] = wx[0];
+        wx1[x] = wx[1];
+        wx2[x] = wx[2];
+        wx3[x] = wx[3];
+    }
+
+    for (uint16_t y = 0; y < target_h; ++y) {
+        const double sy = std::clamp(off_y + (y + 0.5) / scale - 0.5, 0.0, static_cast<double>(max_y));
+        const int iy = static_cast<int>(std::floor(sy));
+        double wy[4];
+        catmull_weights(sy - iy, wy);
+        const int ys[4] = {
+            std::clamp(iy - 1, 0, max_y),
+            std::clamp(iy, 0, max_y),
+            std::clamp(iy + 1, 0, max_y),
+            std::clamp(iy + 2, 0, max_y),
+        };
+        const uint8_t* rows[4] = {
+            src_rgb.data() + static_cast<size_t>(ys[0]) * src_w * comps,
+            src_rgb.data() + static_cast<size_t>(ys[1]) * src_w * comps,
+            src_rgb.data() + static_cast<size_t>(ys[2]) * src_w * comps,
+            src_rgb.data() + static_cast<size_t>(ys[3]) * src_w * comps,
+        };
+        uint32_t* out_row = result.pixels.data() + static_cast<size_t>(y) * target_w;
+
+        for (uint16_t x = 0; x < target_w; ++x) {
+            const size_t ox0 = static_cast<size_t>(xs0[x]) * comps;
+            const size_t ox1 = static_cast<size_t>(xs1[x]) * comps;
+            const size_t ox2 = static_cast<size_t>(xs2[x]) * comps;
+            const size_t ox3 = static_cast<size_t>(xs3[x]) * comps;
+            const double kx0 = wx0[x], kx1 = wx1[x], kx2 = wx2[x], kx3 = wx3[x];
+
+            double acc_r = 0.0, acc_g = 0.0, acc_b = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t* rptr = rows[k];
+                const double w_row = wy[k];
+                acc_r += w_row * (rptr[ox0] * kx0 + rptr[ox1] * kx1 + rptr[ox2] * kx2 + rptr[ox3] * kx3);
+                acc_g += w_row * (rptr[ox0 + 1] * kx0 + rptr[ox1 + 1] * kx1 + rptr[ox2 + 1] * kx2 + rptr[ox3 + 1] * kx3);
+                acc_b += w_row * (rptr[ox0 + 2] * kx0 + rptr[ox1 + 2] * kx1 + rptr[ox2 + 2] * kx2 + rptr[ox3 + 2] * kx3);
+            }
+            const uint32_t r = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(acc_r)), 0, 255));
+            const uint32_t g = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(acc_g)), 0, 255));
+            const uint32_t b = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(acc_b)), 0, 255));
+            out_row[x] = (r << 16) | (g << 8) | b;
         }
     }
 
@@ -208,7 +433,7 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return result;
 
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_quiet_warning_cb);
     if (!png) {
         std::fclose(fp);
         return result;
@@ -219,6 +444,8 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
         std::fclose(fp);
         return result;
     }
+    std::vector<uint8_t> rgb;
+    std::vector<png_bytep> rows;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
         std::fclose(fp);
@@ -240,7 +467,7 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
     if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
         png_set_gray_to_rgb(png);
     }
-    if (color_type & PNG_COLOR_MASK_ALPHA) {
+    if ((color_type & PNG_COLOR_MASK_ALPHA) || png_get_valid(png, info, PNG_INFO_tRNS)) {
         png_set_strip_alpha(png);
     }
 
@@ -251,8 +478,8 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
         return result;
     }
 
-    std::vector<uint8_t> rgb(static_cast<size_t>(src_w) * src_h * 3);
-    std::vector<png_bytep> rows(src_h);
+    rgb.resize(static_cast<size_t>(src_w) * src_h * 3);
+    rows.resize(src_h);
     for (png_uint_32 y = 0; y < src_h; ++y) {
         rows[y] = rgb.data() + static_cast<size_t>(y) * src_w * 3;
     }
@@ -261,6 +488,41 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
     std::fclose(fp);
 
     return cover_scale_rgb(rgb, src_w, src_h, 3, target_w, target_h);
+}
+
+struct XcbShmFns {
+    bool loaded = false;
+    bool ok = false;
+    using QueryVerFn = xcb_void_cookie_t (*)(xcb_connection_t*);
+    using QueryVerReplyFn = void* (*)(xcb_connection_t*, xcb_void_cookie_t, xcb_generic_error_t**);
+    using AttachCheckedFn = xcb_void_cookie_t (*)(xcb_connection_t*, uint32_t, uint32_t, uint8_t);
+    using DetachFn = xcb_void_cookie_t (*)(xcb_connection_t*, uint32_t);
+    using PutImageFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_drawable_t, xcb_gcontext_t,
+                                             uint16_t, uint16_t, uint16_t, uint16_t,
+                                             uint16_t, uint16_t, int16_t, int16_t,
+                                             uint8_t, uint8_t, uint8_t, uint32_t, uint32_t);
+    QueryVerFn query_version = nullptr;
+    QueryVerReplyFn query_version_reply = nullptr;
+    AttachCheckedFn attach_checked = nullptr;
+    DetachFn detach = nullptr;
+    PutImageFn put_image = nullptr;
+};
+
+const XcbShmFns& get_xcb_shm_fns() {
+    static XcbShmFns fns = []() {
+        XcbShmFns s;
+        s.loaded = true;
+        void* handle = dlopen("libxcb-shm.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) return s;
+        s.query_version = reinterpret_cast<XcbShmFns::QueryVerFn>(dlsym(handle, "xcb_shm_query_version"));
+        s.query_version_reply = reinterpret_cast<XcbShmFns::QueryVerReplyFn>(dlsym(handle, "xcb_shm_query_version_reply"));
+        s.attach_checked = reinterpret_cast<XcbShmFns::AttachCheckedFn>(dlsym(handle, "xcb_shm_attach_checked"));
+        s.detach = reinterpret_cast<XcbShmFns::DetachFn>(dlsym(handle, "xcb_shm_detach"));
+        s.put_image = reinterpret_cast<XcbShmFns::PutImageFn>(dlsym(handle, "xcb_shm_put_image"));
+        s.ok = s.query_version && s.query_version_reply && s.attach_checked && s.detach && s.put_image;
+        return s;
+    }();
+    return fns;
 }
 
 } // namespace
@@ -305,12 +567,25 @@ std::string resolve_wallpaper_path() {
         if (fs::exists(raw, ec)) {
             return canonical_or_abs(fs::path(raw)).string();
         }
+        const fs::path raw_p(raw);
+        for (const char* ext : {".png", ".jpg", ".jpeg"}) {
+            fs::path alt = raw_p;
+            alt.replace_extension(ext);
+            if (fs::exists(alt, ec)) {
+                return canonical_or_abs(alt).string();
+            }
+        }
         const fs::path bundled_dir = find_bundled_wallpapers_dir();
         if (!bundled_dir.empty()) {
-            const fs::path fname = fs::path(raw).filename();
-            if (!fname.empty()) {
-                const fs::path bundled = bundled_dir / fname;
-                if (fs::exists(bundled, ec)) {
+            const fs::path fname = raw_p.filename();
+            const std::string stem = raw_p.stem().string();
+            const std::array<fs::path, 3> cands = {{
+                bundled_dir / fname,
+                bundled_dir / (stem + ".png"),
+                bundled_dir / (stem + ".jpg"),
+            }};
+            for (const fs::path& bundled : cands) {
+                if (!bundled.filename().empty() && fs::exists(bundled, ec)) {
                     return canonical_or_abs(bundled).string();
                 }
             }
@@ -364,8 +639,10 @@ std::string resolve_wallpaper_path() {
 
     const fs::path bundled_dir = find_bundled_wallpapers_dir();
     if (!bundled_dir.empty()) {
-        const fs::path bundled = bundled_dir / "01_lunar_eclipse.jpg";
-        if (fs::exists(bundled, ec)) return canonical_or_abs(bundled).string();
+        for (const char* def_name : {"01_lunar_eclipse.png", "01_lunar_eclipse.jpg"}) {
+            const fs::path bundled = bundled_dir / def_name;
+            if (fs::exists(bundled, ec)) return canonical_or_abs(bundled).string();
+        }
     }
     return {};
 }
@@ -383,6 +660,106 @@ bool save_wallpaper_path(const std::string& path) {
     return !out.fail();
 }
 
+namespace {
+
+std::string extract_json_string_field(const std::string& json, const char* key) {
+    if (!key || !*key) return {};
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = json.find(needle);
+    while (pos != std::string::npos) {
+        size_t p = pos + needle.size();
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p < json.size() && json[p] == ':') {
+            ++p;
+            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+            if (p < json.size() && json[p] == '"') {
+                ++p;
+                std::string val;
+                while (p < json.size()) {
+                    char c = json[p++];
+                    if (c == '\\' && p < json.size()) {
+                        char esc = json[p++];
+                        if (esc == 'n') val.push_back('\n');
+                        else if (esc == 'r') val.push_back('\r');
+                        else if (esc == 't') val.push_back('\t');
+                        else val.push_back(esc);
+                    } else if (c == '"') {
+                        return val;
+                    } else {
+                        val.push_back(c);
+                    }
+                }
+            }
+        }
+        pos = json.find(needle, pos + needle.size());
+    }
+    return {};
+}
+
+std::string live_display_tag() {
+    const char* env = std::getenv("DISPLAY");
+    std::string disp = (env && *env) ? env : ":0";
+    const size_t colon = disp.find(':');
+    if (colon != std::string::npos) disp = disp.substr(colon + 1);
+    const size_t dot = disp.find('.');
+    if (dot != std::string::npos) disp.erase(dot);
+    std::string clean;
+    for (unsigned char c : disp) {
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    return clean.empty() ? std::string("0") : clean;
+}
+
+std::vector<fs::path> find_live_wallpaper_dirs() {
+    std::error_code ec;
+    std::vector<fs::path> raw;
+    const std::string self_exe = resolve_self_exe_path("");
+    if (!self_exe.empty()) {
+        const fs::path exe_dir = fs::path(self_exe).parent_path();
+        raw.push_back(exe_dir.parent_path() / "share" / "lunar-de" / "assets" / "live-wallpapers");
+        raw.push_back(exe_dir.parent_path() / "assets" / "live-wallpapers");
+        raw.push_back(exe_dir / "assets" / "live-wallpapers");
+    }
+    raw.emplace_back("/usr/share/lunar-de/assets/live-wallpapers");
+    raw.emplace_back("/usr/local/share/lunar-de/assets/live-wallpapers");
+    raw.emplace_back("/home/lunar/Lunar_DE/assets/live-wallpapers");
+    if (const char* xdg_cfg = std::getenv("XDG_CONFIG_HOME"); xdg_cfg && *xdg_cfg) {
+        raw.push_back(fs::path(xdg_cfg) / "lunar-de" / "live-wallpapers");
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        raw.push_back(fs::path(home) / ".config" / "lunar-de" / "live-wallpapers");
+    }
+    if (const char* xdg_data = std::getenv("XDG_DATA_HOME"); xdg_data && *xdg_data) {
+        raw.push_back(fs::path(xdg_data) / "lunar-de" / "live-wallpapers");
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        raw.push_back(fs::path(home) / ".local" / "share" / "lunar-de" / "live-wallpapers");
+    }
+
+    std::vector<fs::path> out;
+    for (const auto& c : raw) {
+        if (c.empty() || !fs::exists(c, ec) || !fs::is_directory(c, ec)) continue;
+        const fs::path norm = canonical_or_abs(c);
+        bool dup = false;
+        for (const auto& prev : out) {
+            if (prev == norm) { dup = true; break; }
+        }
+        if (!dup) out.push_back(norm);
+    }
+    return out;
+}
+
+bool has_ci_ext(const fs::path& p, const std::initializer_list<const char*>& exts) {
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* e : exts) {
+        if (ext == e) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 std::vector<WallpaperEntry> collect_wallpapers() {
     std::vector<WallpaperEntry> entries;
     std::error_code ec;
@@ -395,7 +772,76 @@ std::vector<WallpaperEntry> collect_wallpapers() {
         return ext == ".jpg" || ext == ".jpeg" || ext == ".png";
     };
 
-    // 1. 32 Free Bundled Lunar Wallpapers + 33rd Cycle All option
+    // 0. Live Wallpapers (bundled + user custom)
+    {
+        const auto live_dirs = find_live_wallpaper_dirs();
+        std::vector<WallpaperEntry> live_entries;
+        std::vector<std::string> seen_live_ids;
+        for (const auto& ldir : live_dirs) {
+            std::vector<fs::path> sub_paths;
+            for (const auto& entry : fs::directory_iterator(ldir, ec)) {
+                if (ec) break;
+                const std::string fname = entry.path().filename().string();
+                if (!fname.empty() && fname[0] == '.') continue;
+                sub_paths.push_back(entry.path());
+            }
+            std::sort(sub_paths.begin(), sub_paths.end());
+            for (const auto& ep : sub_paths) {
+                if (fs::is_directory(ep, ec)) {
+                    std::string wid = ep.filename().string();
+                    std::string title = format_wallpaper_label(ep);
+                    std::string thumb_name = "preview.png";
+                    const fs::path mf = ep / "manifest.json";
+                    if (fs::exists(mf, ec)) {
+                        std::ifstream min(mf);
+                        std::string mraw((std::istreambuf_iterator<char>(min)),
+                                         std::istreambuf_iterator<char>());
+                        const std::string mid = extract_json_string_field(mraw, "id");
+                        const std::string mt = extract_json_string_field(mraw, "title");
+                        const std::string mth = extract_json_string_field(mraw, "thumbnail");
+                        if (!mid.empty()) wid = mid;
+                        if (!mt.empty()) title = mt;
+                        if (!mth.empty()) thumb_name = mth;
+                    }
+                    if (std::find(seen_live_ids.begin(), seen_live_ids.end(), wid) != seen_live_ids.end()) {
+                        continue;
+                    }
+                    const fs::path thumb_p = ep / thumb_name;
+                    const std::string thumb_str =
+                        fs::exists(thumb_p, ec) ? canonical_or_abs(thumb_p).string() : std::string{};
+                    seen_live_ids.push_back(wid);
+                    live_entries.push_back(WallpaperEntry{
+                        title, thumb_str, "Live (40+)", true, wid
+                    });
+                } else if (fs::is_regular_file(ep, ec) &&
+                           has_ci_ext(ep, {".html", ".htm", ".mp4", ".webm", ".mkv", ".mov",
+                                           ".avi", ".m4v", ".ogv", ".gif", ".m3u", ".m3u8", ".mpv"})) {
+                    const std::string wid = "custom_" + ep.stem().string();
+                    if (std::find(seen_live_ids.begin(), seen_live_ids.end(), wid) != seen_live_ids.end()) {
+                        continue;
+                    }
+                    fs::path thumb_p = ep;
+                    thumb_p.replace_extension(".png");
+                    const std::string thumb_str =
+                        fs::exists(thumb_p, ec) ? canonical_or_abs(thumb_p).string() : std::string{};
+                    seen_live_ids.push_back(wid);
+                    live_entries.push_back(WallpaperEntry{
+                        format_wallpaper_label(ep), thumb_str, "Live (40+)", true, wid
+                    });
+                }
+            }
+        }
+        if (!live_entries.empty()) {
+            entries.push_back(WallpaperEntry{
+                "Stop Live Wallpaper", "", "Live (40+)", true, "__STOP_LIVE__"
+            });
+            for (auto& le : live_entries) {
+                entries.push_back(std::move(le));
+            }
+        }
+    }
+
+    // 1. 48 Free Bundled Lunar Wallpapers + Cycle All option
     const fs::path bundled_dir = find_bundled_wallpapers_dir();
     if (!bundled_dir.empty() && fs::exists(bundled_dir, ec)) {
         std::vector<fs::path> paths;
@@ -406,9 +852,9 @@ std::vector<WallpaperEntry> collect_wallpapers() {
         }
         std::sort(paths.begin(), paths.end());
         for (const auto& p : paths) {
-            entries.push_back({format_wallpaper_label(p), p.string(), "32 Free"});
+            entries.push_back({format_wallpaper_label(p), p.string(), "48 Free", false, {}});
         }
-        entries.push_back({"Cycle All (15s)", kWallpaperCycleToken, "32 Free"});
+        entries.push_back({"Cycle All (15s)", kWallpaperCycleToken, "48 Free", false, {}});
     }
 
     // 2. Zorin OS System Wallpapers
@@ -422,7 +868,7 @@ std::vector<WallpaperEntry> collect_wallpapers() {
         }
         std::sort(paths.begin(), paths.end());
         for (const auto& p : paths) {
-            entries.push_back({format_wallpaper_label(p), p.string(), "Zorin OS"});
+            entries.push_back({format_wallpaper_label(p), p.string(), "Zorin OS", false, {}});
         }
     }
 
@@ -438,13 +884,63 @@ std::vector<WallpaperEntry> collect_wallpapers() {
             for (const auto& entry : fs::directory_iterator(cdir, ec)) {
                 if (entry.is_regular_file(ec) && is_supported_img(entry.path())) {
                     entries.push_back({format_wallpaper_label(entry.path()),
-                                       canonical_or_abs(entry.path()).string(), "Custom"});
+                                       canonical_or_abs(entry.path()).string(), "Custom", false, {}});
                 }
             }
         }
     }
 
     return entries;
+}
+
+ActiveLiveWallpaper read_active_live_wallpaper() {
+    ActiveLiveWallpaper res;
+    const std::string tag = live_display_tag();
+    const fs::path pid_file = "/tmp/lunar-live-wallpaper-" + tag + ".pid";
+    std::ifstream pin(pid_file);
+    long pid_val = 0;
+    if (!(pin >> pid_val) || pid_val <= 1) return res;
+    if (::kill(static_cast<pid_t>(pid_val), 0) != 0) return res;
+
+    const fs::path st_file = "/tmp/lunar-live-wallpaper-" + tag + ".json";
+    std::ifstream jin(st_file);
+    if (!jin.is_open()) return res;
+    std::string raw((std::istreambuf_iterator<char>(jin)), std::istreambuf_iterator<char>());
+    if (raw.empty()) return res;
+
+    res.active = true;
+    res.id = extract_json_string_field(raw, "id");
+    res.title = extract_json_string_field(raw, "title");
+    res.thumbnail = extract_json_string_field(raw, "thumbnail");
+    res.path = extract_json_string_field(raw, "path");
+
+    std::error_code ec;
+    if (res.thumbnail.empty() || !fs::exists(res.thumbnail, ec)) {
+        res.thumbnail.clear();
+        if (!res.path.empty()) {
+            const fs::path pp(res.path);
+            const fs::path side = pp.parent_path() / "preview.png";
+            if (fs::exists(side, ec)) {
+                res.thumbnail = canonical_or_abs(side).string();
+            } else {
+                fs::path same_stem = pp;
+                same_stem.replace_extension(".png");
+                if (fs::exists(same_stem, ec)) {
+                    res.thumbnail = canonical_or_abs(same_stem).string();
+                }
+            }
+        }
+        if (res.thumbnail.empty() && !res.id.empty()) {
+            for (const auto& dir : find_live_wallpaper_dirs()) {
+                const fs::path cand = dir / res.id / "preview.png";
+                if (fs::exists(cand, ec)) {
+                    res.thumbnail = canonical_or_abs(cand).string();
+                    break;
+                }
+            }
+        }
+    }
+    return res;
 }
 
 namespace {
@@ -471,6 +967,7 @@ ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, u
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = safe_jpeg_error_exit;
 
+    std::vector<uint8_t> src_rgb;
     if (setjmp(jerr.env)) {
         jpeg_destroy_decompress(&cinfo);
         std::fclose(fp);
@@ -501,7 +998,14 @@ ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, u
     const uint32_t src_h = cinfo.output_height;
     const uint32_t comps = cinfo.output_components;
 
-    std::vector<uint8_t> src_rgb(static_cast<size_t>(src_w) * src_h * comps);
+    if (src_w == 0 || src_h == 0 || src_w > 16384 || src_h > 16384 ||
+        static_cast<uint64_t>(src_w) * src_h > 64000000ULL || (comps != 3 && comps != 1)) {
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(fp);
+        return result;
+    }
+
+    src_rgb.resize(static_cast<size_t>(src_w) * src_h * comps);
     while (cinfo.output_scanline < src_h) {
         uint8_t* row_ptr = src_rgb.data() + static_cast<size_t>(cinfo.output_scanline) * src_w * comps;
         jpeg_read_scanlines(&cinfo, &row_ptr, 1);
@@ -514,17 +1018,165 @@ ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, u
 }
 
 ImageBuffer load_image_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
-    if (path.empty()) return {};
+    if (path.empty() || target_w == 0 || target_h == 0) return {};
+
+    fs::path cache_path;
+    const bool use_cache = (target_w >= 64 && target_h >= 36);
+    if (use_cache) {
+        cache_path = wp_cache_path_for(path, target_w, target_h);
+        if (!cache_path.empty()) {
+            if (FILE* rf = std::fopen(cache_path.c_str(), "rb")) {
+                uint32_t magic = 0;
+                uint16_t cw = 0, ch = 0;
+                const size_t expected_px = static_cast<size_t>(target_w) * target_h;
+                if (std::fread(&magic, sizeof(magic), 1, rf) == 1 &&
+                    std::fread(&cw, sizeof(cw), 1, rf) == 1 &&
+                    std::fread(&ch, sizeof(ch), 1, rf) == 1 &&
+                    magic == kWpCacheMagic && cw == target_w && ch == target_h) {
+                    ImageBuffer cached;
+                    cached.width = cw;
+                    cached.height = ch;
+                    cached.pixels.resize(expected_px);
+                    if (std::fread(cached.pixels.data(), sizeof(uint32_t), expected_px, rf) == expected_px) {
+                        std::fclose(rf);
+                        return cached;
+                    }
+                }
+                std::fclose(rf);
+            }
+        }
+    }
+
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return {};
     uint8_t magic[4]{};
     const size_t n = std::fread(magic, 1, sizeof(magic), fp);
     std::fclose(fp);
 
-    if (n >= 4 && magic[0] == 0x89 && magic[1] == 0x50 && magic[2] == 0x4E && magic[3] == 0x47) {
-        return load_png_cover_scaled(path, target_w, target_h);
+    ImageBuffer out = (n >= 4 && magic[0] == 0x89 && magic[1] == 0x50 && magic[2] == 0x4E && magic[3] == 0x47)
+                          ? load_png_cover_scaled(path, target_w, target_h)
+                          : load_jpeg_cover_scaled(path, target_w, target_h);
+
+    if (use_cache && !cache_path.empty() &&
+        out.width == target_w && out.height == target_h &&
+        out.pixels.size() == static_cast<size_t>(target_w) * target_h) {
+        std::error_code ec;
+        const fs::path dir = cache_path.parent_path();
+        fs::create_directories(dir, ec);
+        const uint64_t seq = g_cache_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        const fs::path tmp = cache_path.string() + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
+        if (FILE* wf = std::fopen(tmp.c_str(), "wb")) {
+            const uint32_t hdr_magic = kWpCacheMagic;
+            const uint16_t w = out.width;
+            const uint16_t h = out.height;
+            const size_t n_px = out.pixels.size();
+            const bool ok =
+                std::fwrite(&hdr_magic, sizeof(hdr_magic), 1, wf) == 1 &&
+                std::fwrite(&w, sizeof(w), 1, wf) == 1 &&
+                std::fwrite(&h, sizeof(h), 1, wf) == 1 &&
+                std::fwrite(out.pixels.data(), sizeof(uint32_t), n_px, wf) == n_px;
+            std::fclose(wf);
+            if (ok) {
+                std::rename(tmp.c_str(), cache_path.c_str());
+                prune_wp_cache_if_needed(dir);
+            } else {
+                fs::remove(tmp, ec);
+            }
+        }
     }
-    return load_jpeg_cover_scaled(path, target_w, target_h);
+    return out;
+}
+
+ImageBuffer load_image_cover_strip(const std::string& path, uint16_t mon_w, uint16_t mon_h,
+                                   int strip_x, int strip_y, uint16_t strip_w, uint16_t strip_h) {
+    if (path.empty() || mon_w == 0 || mon_h == 0 || strip_w == 0 || strip_h == 0) return {};
+    const int sx0 = std::clamp<int>(strip_x, 0, mon_w);
+    const int sy0 = std::clamp<int>(strip_y, 0, mon_h);
+    const int sw = std::min<int>(strip_w, mon_w - sx0);
+    const int sh = std::min<int>(strip_h, mon_h - sy0);
+    if (sw <= 0 || sh <= 0) return {};
+
+    if (mon_w >= 64 && mon_h >= 36) {
+        const fs::path cache_path = wp_cache_path_for(path, mon_w, mon_h);
+        if (!cache_path.empty()) {
+            if (FILE* rf = std::fopen(cache_path.c_str(), "rb")) {
+                uint32_t magic = 0;
+                uint16_t cw = 0, ch = 0;
+                if (std::fread(&magic, sizeof(magic), 1, rf) == 1 &&
+                    std::fread(&cw, sizeof(cw), 1, rf) == 1 &&
+                    std::fread(&ch, sizeof(ch), 1, rf) == 1 &&
+                    magic == kWpCacheMagic && cw == mon_w && ch == mon_h) {
+                    ImageBuffer strip;
+                    strip.width = static_cast<uint16_t>(sw);
+                    strip.height = static_cast<uint16_t>(sh);
+                    strip.pixels.resize(static_cast<size_t>(sw) * sh);
+                    bool read_ok = true;
+                    constexpr off_t kHdrBytes = 8;
+                    if (sx0 == 0 && sw == mon_w) {
+                        const off_t off = kHdrBytes + static_cast<off_t>(sy0) * mon_w * sizeof(uint32_t);
+                        read_ok = (fseeko(rf, off, SEEK_SET) == 0) &&
+                                  (std::fread(strip.pixels.data(), sizeof(uint32_t),
+                                              static_cast<size_t>(sw) * sh, rf) ==
+                                   static_cast<size_t>(sw) * sh);
+                    } else {
+                        for (int r = 0; r < sh; ++r) {
+                            const off_t off = kHdrBytes +
+                                (static_cast<off_t>(sy0 + r) * mon_w + sx0) * sizeof(uint32_t);
+                            if (fseeko(rf, off, SEEK_SET) != 0 ||
+                                std::fread(strip.pixels.data() + static_cast<size_t>(r) * sw,
+                                           sizeof(uint32_t), static_cast<size_t>(sw), rf) !=
+                                    static_cast<size_t>(sw)) {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (read_ok) {
+                        std::fclose(rf);
+                        return strip;
+                    }
+                }
+                std::fclose(rf);
+            }
+        }
+    }
+
+    ImageBuffer full = load_image_cover_scaled(path, mon_w, mon_h);
+    if (full.pixels.size() < static_cast<size_t>(mon_w) * mon_h) return {};
+    ImageBuffer strip;
+    strip.width = static_cast<uint16_t>(sw);
+    strip.height = static_cast<uint16_t>(sh);
+    strip.pixels.resize(static_cast<size_t>(sw) * sh);
+    for (int r = 0; r < sh; ++r) {
+        std::copy_n(full.pixels.data() + static_cast<size_t>(sy0 + r) * mon_w + sx0,
+                    sw, strip.pixels.data() + static_cast<size_t>(r) * sw);
+    }
+    return strip;
+}
+
+bool upload_pixels_to_drawable(xcb_connection_t* conn, const xcb_screen_t* screen,
+                               xcb_drawable_t drawable, xcb_gcontext_t gc,
+                               uint16_t width, uint16_t height,
+                               const std::vector<uint32_t>& pixels) {
+    if (!conn || !screen || drawable == XCB_NONE || gc == XCB_NONE ||
+        width == 0 || height == 0 ||
+        pixels.size() < static_cast<size_t>(width) * height) {
+        return false;
+    }
+
+    const uint16_t rows_per_chunk =
+        static_cast<uint16_t>(std::max<size_t>(1, 65536 / (static_cast<size_t>(width) * 4)));
+
+    for (uint16_t y = 0; y < height; y = static_cast<uint16_t>(y + rows_per_chunk)) {
+        const uint16_t h = static_cast<uint16_t>(std::min<int>(rows_per_chunk, height - y));
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(
+            pixels.data() + static_cast<size_t>(y) * width);
+        const uint32_t byte_len = static_cast<uint32_t>(width) * h * 4;
+        xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, drawable, gc,
+                      width, h, 0, static_cast<int16_t>(y), 0, screen->root_depth,
+                      byte_len, ptr);
+    }
+    return true;
 }
 
 bool upload_pixels_to_pixmap(xcb_connection_t* conn, const xcb_screen_t* screen,
@@ -537,28 +1189,236 @@ bool upload_pixels_to_pixmap(xcb_connection_t* conn, const xcb_screen_t* screen,
 
     xcb_gcontext_t gc = xcb_generate_id(conn);
     xcb_create_gc(conn, gc, pixmap, 0, nullptr);
+    const bool ok = upload_pixels_to_drawable(conn, screen, pixmap, gc, width, height, pixels);
+    xcb_free_gc(conn, gc);
+    return ok;
+}
 
-    const uint16_t rows_per_chunk =
-        static_cast<uint16_t>(std::max<size_t>(1, 65536 / (static_cast<size_t>(width) * 4)));
+ShmBlitter::~ShmBlitter() {
+    release(nullptr);
+}
 
-    for (uint16_t y = 0; y < height; y = static_cast<uint16_t>(y + rows_per_chunk)) {
-        const uint16_t h = static_cast<uint16_t>(std::min<int>(rows_per_chunk, height - y));
-        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(
-            pixels.data() + static_cast<size_t>(y) * width);
-        const uint32_t byte_len = static_cast<uint32_t>(width) * h * 4;
-        xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, gc,
-                      width, h, 0, static_cast<int16_t>(y), 0, screen->root_depth,
-                      byte_len, ptr);
+void ShmBlitter::wait_slot(xcb_connection_t* conn, int slot) {
+    if (slot < 0 || slot > 1 || !slot_pending_[slot] || !conn) return;
+    slot_pending_[slot] = false;
+    UniqueMalloc<xcb_get_input_focus_reply_t> sync(
+        xcb_get_input_focus_reply(conn, slot_cookie_[slot], nullptr));
+    (void)sync;
+}
+
+void ShmBlitter::release(xcb_connection_t* conn) {
+    xcb_connection_t* use_conn = conn ? conn : bound_conn_;
+    const XcbShmFns& fns = get_xcb_shm_fns();
+    if (attached_ && use_conn && !xcb_connection_has_error(use_conn) && fns.ok) {
+        wait_slot(use_conn, 0);
+        wait_slot(use_conn, 1);
+        fns.detach(use_conn, shmseg_);
+    }
+    attached_ = false;
+    slot_pending_[0] = false;
+    slot_pending_[1] = false;
+    if (shm_addr_ && shm_addr_ != reinterpret_cast<void*>(-1)) {
+        shmdt(shm_addr_);
+    }
+    shm_addr_ = nullptr;
+    shmseg_ = 0;
+    slot_cap_ = 0;
+    slot_ = 0;
+    bound_conn_ = nullptr;
+}
+
+bool ShmBlitter::ensure_segment(xcb_connection_t* conn, size_t needed_bytes) {
+    if (shm_unavailable_ || !conn || needed_bytes == 0) return false;
+    const XcbShmFns& fns = get_xcb_shm_fns();
+    if (!fns.ok) {
+        shm_unavailable_ = true;
+        return false;
     }
 
-    xcb_free_gc(conn, gc);
+    if (attached_ && bound_conn_ == conn && needed_bytes <= slot_cap_) {
+        return true;
+    }
+
+    if (bound_conn_ == nullptr) {
+        auto vcookie = fns.query_version(conn);
+        UniqueMalloc<void> vreply(fns.query_version_reply(conn, vcookie, nullptr));
+        if (!vreply) {
+            shm_unavailable_ = true;
+            return false;
+        }
+    }
+
+    release(conn);
+
+    const size_t slot_cap = std::max<size_t>(needed_bytes, 65536);
+    const size_t alloc_bytes = slot_cap * 2;
+    const int shmid = shmget(IPC_PRIVATE, alloc_bytes, IPC_CREAT | 0600);
+    if (shmid < 0) {
+        shm_unavailable_ = true;
+        return false;
+    }
+
+    void* addr = shmat(shmid, nullptr, 0);
+    if (addr == reinterpret_cast<void*>(-1) || !addr) {
+        shmctl(shmid, IPC_RMID, nullptr);
+        shm_unavailable_ = true;
+        return false;
+    }
+
+    const uint32_t seg = xcb_generate_id(conn);
+    auto attach_cookie = fns.attach_checked(conn, seg, static_cast<uint32_t>(shmid), 0);
+    UniqueMalloc<xcb_generic_error_t> err(xcb_request_check(conn, attach_cookie));
+    // Safe to mark for destruction after X server has processed attach request
+    shmctl(shmid, IPC_RMID, nullptr);
+
+    if (err) {
+        shmdt(addr);
+        shm_unavailable_ = true;
+        return false;
+    }
+
+    bound_conn_ = conn;
+    shmseg_ = seg;
+    shm_addr_ = addr;
+    slot_cap_ = slot_cap;
+    slot_ = 0;
+    slot_pending_[0] = false;
+    slot_pending_[1] = false;
+    attached_ = true;
     return true;
 }
+
+bool ShmBlitter::upload(xcb_connection_t* conn, const xcb_screen_t* screen,
+                        xcb_drawable_t drawable, xcb_gcontext_t gc,
+                        uint16_t width, uint16_t height,
+                        const std::vector<uint32_t>& pixels) {
+    return upload_subrect(conn, screen, drawable, gc,
+                          width, height, 0, 0, 0, 0, width, height, pixels, 0);
+}
+
+bool ShmBlitter::upload_subrect(xcb_connection_t* conn, const xcb_screen_t* screen,
+                                xcb_drawable_t drawable, xcb_gcontext_t gc,
+                                uint16_t src_total_w, uint16_t src_total_h,
+                                int16_t dst_x, int16_t dst_y,
+                                uint16_t src_x, uint16_t src_y,
+                                uint16_t rw, uint16_t rh,
+                                const std::vector<uint32_t>& pixels,
+                                uint8_t depth_override) {
+    if (!conn || !screen || drawable == XCB_NONE || gc == XCB_NONE ||
+        src_total_w == 0 || src_total_h == 0 || rw == 0 || rh == 0 ||
+        static_cast<size_t>(src_x) + rw > src_total_w ||
+        static_cast<size_t>(src_y) + rh > src_total_h ||
+        pixels.size() < static_cast<size_t>(src_total_w) * src_total_h) {
+        return false;
+    }
+
+    const uint8_t use_depth = (depth_override != 0) ? depth_override : screen->root_depth;
+    const size_t bytes = static_cast<size_t>(rw) * rh * 4;
+    if (use_depth >= 24 && ensure_segment(conn, bytes)) {
+        wait_slot(conn, slot_);
+        const size_t slot_off = static_cast<size_t>(slot_) * slot_cap_;
+        uint8_t* dst = static_cast<uint8_t*>(shm_addr_) + slot_off;
+        if (src_x == 0 && rw == src_total_w) {
+            std::memcpy(dst, pixels.data() + static_cast<size_t>(src_y) * src_total_w, bytes);
+        } else {
+            const size_t row_bytes = static_cast<size_t>(rw) * 4;
+            for (uint16_t row = 0; row < rh; ++row) {
+                std::memcpy(dst + static_cast<size_t>(row) * row_bytes,
+                            pixels.data() + static_cast<size_t>(src_y + row) * src_total_w + src_x,
+                            row_bytes);
+            }
+        }
+        const XcbShmFns& fns = get_xcb_shm_fns();
+        fns.put_image(conn, drawable, gc,
+                      rw, rh, 0, 0, rw, rh,
+                      dst_x, dst_y, use_depth, XCB_IMAGE_FORMAT_Z_PIXMAP,
+                      0, shmseg_, static_cast<uint32_t>(slot_off));
+        slot_cookie_[slot_] = xcb_get_input_focus(conn);
+        slot_pending_[slot_] = true;
+        slot_ = 1 - slot_;
+        return true;
+    }
+
+    const uint16_t rows_per_chunk =
+        static_cast<uint16_t>(std::max<size_t>(1, 65536 / (static_cast<size_t>(rw) * 4)));
+    if (src_x == 0 && rw == src_total_w) {
+        for (uint16_t y = 0; y < rh; y = static_cast<uint16_t>(y + rows_per_chunk)) {
+            const uint16_t h = static_cast<uint16_t>(std::min<int>(rows_per_chunk, rh - y));
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(
+                pixels.data() + static_cast<size_t>(src_y + y) * src_total_w);
+            const uint32_t byte_len = static_cast<uint32_t>(rw) * h * 4;
+            xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, drawable, gc,
+                          rw, h, dst_x, static_cast<int16_t>(dst_y + y), 0, use_depth,
+                          byte_len, ptr);
+        }
+    } else {
+        std::vector<uint32_t> row_buf(static_cast<size_t>(rw) * rows_per_chunk);
+        for (uint16_t y = 0; y < rh; y = static_cast<uint16_t>(y + rows_per_chunk)) {
+            const uint16_t h = static_cast<uint16_t>(std::min<int>(rows_per_chunk, rh - y));
+            for (uint16_t r = 0; r < h; ++r) {
+                std::copy_n(pixels.data() + static_cast<size_t>(src_y + y + r) * src_total_w + src_x,
+                            rw, row_buf.data() + static_cast<size_t>(r) * rw);
+            }
+            const uint32_t byte_len = static_cast<uint32_t>(rw) * h * 4;
+            xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, drawable, gc,
+                          rw, h, dst_x, static_cast<int16_t>(dst_y + y), 0, use_depth,
+                          byte_len, reinterpret_cast<const uint8_t*>(row_buf.data()));
+        }
+    }
+    return true;
+}
+
+struct CachedGlyph {
+    int advance_px_26_6 = 0;
+    int left = 0;
+    int top = 0;
+    uint16_t w = 0;
+    uint16_t h = 0;
+    std::vector<uint8_t> cov;
+};
 
 struct FontRenderer::Impl {
     FT_Library lib = nullptr;
     FT_Face face = nullptr;
     int current_px_size = 0;
+    mutable std::unordered_map<uint64_t, CachedGlyph> cache;
+
+    const CachedGlyph* get_glyph(uint32_t cp, int px_size) {
+        if (!face || px_size <= 0) return nullptr;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(px_size)) << 32) | cp;
+        auto it = cache.find(key);
+        if (it != cache.end()) return &it->second;
+
+        if (cache.size() > 4096) {
+            cache.clear();
+        }
+        if (current_px_size != px_size) {
+            FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px_size));
+            current_px_size = px_size;
+        }
+        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) return nullptr;
+
+        FT_GlyphSlot g = face->glyph;
+        CachedGlyph cg;
+        cg.advance_px_26_6 = static_cast<int>(g->advance.x);
+        cg.left = g->bitmap_left;
+        cg.top = g->bitmap_top;
+        cg.w = static_cast<uint16_t>(g->bitmap.width);
+        cg.h = static_cast<uint16_t>(g->bitmap.rows);
+        if (cg.w > 0 && cg.h > 0 && g->bitmap.buffer) {
+            cg.cov.resize(static_cast<size_t>(cg.w) * cg.h);
+            const int pitch = g->bitmap.pitch;
+            for (uint16_t row = 0; row < cg.h; ++row) {
+                const uint8_t* src_row = (pitch >= 0)
+                    ? (g->bitmap.buffer + static_cast<size_t>(row) * pitch)
+                    : (g->bitmap.buffer + static_cast<size_t>(cg.h - 1 - row) * (-pitch));
+                std::memcpy(cg.cov.data() + static_cast<size_t>(row) * cg.w, src_row, cg.w);
+            }
+        }
+        auto [ins_it, ok] = cache.emplace(key, std::move(cg));
+        (void)ok;
+        return &ins_it->second;
+    }
 };
 
 FontRenderer::~FontRenderer() {
@@ -591,90 +1451,210 @@ bool FontRenderer::init(bool bold) {
 
 int FontRenderer::measure_text(const std::string& utf8, int px_size) const {
     if (!impl_ || !impl_->face || utf8.empty()) return 0;
-    if (impl_->current_px_size != px_size) {
-        FT_Set_Pixel_Sizes(impl_->face, 0, static_cast<FT_UInt>(px_size));
-        impl_->current_px_size = px_size;
-    }
-
     int width_26_6 = 0;
     size_t i = 0;
     while (i < utf8.size()) {
         const uint32_t cp = next_utf8_codepoint(utf8, i);
-        if (FT_Load_Char(impl_->face, cp, FT_LOAD_DEFAULT) == 0) {
-            width_26_6 += static_cast<int>(impl_->face->glyph->advance.x);
+        if (const CachedGlyph* cg = impl_->get_glyph(cp, px_size)) {
+            width_26_6 += cg->advance_px_26_6;
         }
     }
     return (width_26_6 + 32) >> 6;
 }
 
+std::string FontRenderer::ellipsize_text(const std::string& utf8, int px_size, int max_px) const {
+    if (!impl_ || !impl_->face || utf8.empty() || max_px <= 0) return utf8;
+    const int full_w = measure_text(utf8, px_size);
+    if (full_w <= max_px) return utf8;
+
+    const int dots_w = measure_text("...", px_size);
+    const int budget_26_6 = std::max(0, (max_px - dots_w)) << 6;
+    int width_26_6 = 0;
+    size_t i = 0;
+    size_t last_fit_byte = 0;
+    while (i < utf8.size()) {
+        const size_t prev_i = i;
+        const uint32_t cp = next_utf8_codepoint(utf8, i);
+        const CachedGlyph* cg = impl_->get_glyph(cp, px_size);
+        const int adv = cg ? cg->advance_px_26_6 : 0;
+        if (width_26_6 + adv > budget_26_6 && prev_i > 0) {
+            break;
+        }
+        width_26_6 += adv;
+        last_fit_byte = i;
+    }
+    std::string prefix = utf8.substr(0, last_fit_byte);
+    while (!prefix.empty() && prefix.back() == ' ') {
+        prefix.pop_back();
+    }
+    return prefix + "...";
+}
+
+std::vector<std::string> FontRenderer::wrap_text_lines(const std::string& utf8, int px_size,
+                                                     int max_px, int max_lines) const {
+    std::vector<std::string> lines;
+    if (utf8.empty() || max_lines <= 0) return lines;
+    if (max_lines == 1) {
+        lines.push_back(ellipsize_text(utf8, px_size, max_px));
+        return lines;
+    }
+
+    // Split into words first; preserve clean word boundaries
+    std::vector<std::string> words;
+    size_t pos = 0;
+    while (pos < utf8.size()) {
+        while (pos < utf8.size() && utf8[pos] == ' ') ++pos;
+        if (pos >= utf8.size()) break;
+        const size_t start = pos;
+        while (pos < utf8.size() && utf8[pos] != ' ') ++pos;
+        words.push_back(utf8.substr(start, pos - start));
+    }
+    if (words.empty()) return lines;
+
+    std::string cur;
+    size_t wi = 0;
+    while (wi < words.size() && static_cast<int>(lines.size()) < max_lines - 1) {
+        const std::string cand = cur.empty() ? words[wi] : (cur + " " + words[wi]);
+        if (measure_text(cand, px_size) <= max_px) {
+            cur = cand;
+            ++wi;
+        } else if (cur.empty()) {
+            lines.push_back(ellipsize_text(words[wi], px_size, max_px));
+            ++wi;
+        } else {
+            lines.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (!cur.empty() && static_cast<int>(lines.size()) < max_lines - 1) {
+        lines.push_back(cur);
+        cur.clear();
+    }
+
+    // Remaining words go onto final line and get ellipsized
+    std::string rem;
+    for (size_t j = wi; j < words.size(); ++j) {
+        if (!rem.empty()) rem.push_back(' ');
+        rem += words[j];
+    }
+    if (!rem.empty()) {
+        lines.push_back(ellipsize_text(rem, px_size, max_px));
+    }
+    return lines;
+}
+
 void FontRenderer::draw_text(ImageBuffer& target, int x, int baseline_y, const std::string& utf8,
                              int px_size, uint32_t rgb) const {
-    if (!impl_ || !impl_->face || utf8.empty()) return;
-    if (impl_->current_px_size != px_size) {
-        FT_Set_Pixel_Sizes(impl_->face, 0, static_cast<FT_UInt>(px_size));
-        impl_->current_px_size = px_size;
-    }
+    if (!impl_ || !impl_->face || utf8.empty() || target.pixels.empty()) return;
+
+    const uint32_t sr = (rgb >> 16) & 0xFF;
+    const uint32_t sg = (rgb >> 8) & 0xFF;
+    const uint32_t sb = rgb & 0xFF;
+    const int tw = static_cast<int>(target.width);
+    const int th = static_cast<int>(target.height);
 
     int pen_x = x << 6;
     size_t i = 0;
     while (i < utf8.size()) {
         const uint32_t cp = next_utf8_codepoint(utf8, i);
-        if (FT_Load_Char(impl_->face, cp, FT_LOAD_RENDER) != 0) continue;
+        const CachedGlyph* cg = impl_->get_glyph(cp, px_size);
+        if (!cg) continue;
 
-        FT_GlyphSlot g = impl_->face->glyph;
-        const int gx = (pen_x >> 6) + g->bitmap_left;
-        const int gy = baseline_y - g->bitmap_top;
+        const int gx = (pen_x >> 6) + cg->left;
+        const int gy = baseline_y - cg->top;
+        pen_x += cg->advance_px_26_6;
 
-        for (unsigned int row = 0; row < g->bitmap.rows; ++row) {
-            for (unsigned int col = 0; col < g->bitmap.width; ++col) {
-                const uint8_t cov = g->bitmap.buffer[row * static_cast<unsigned int>(g->bitmap.pitch) + col];
-                if (cov > 0) {
-                    blend_pixel(target, gx + static_cast<int>(col), gy + static_cast<int>(row),
-                                rgb, static_cast<float>(cov) / 255.0f);
+        if (cg->w == 0 || cg->h == 0) continue;
+        const int rx0 = std::max(0, gx);
+        const int ry0 = std::max(0, gy);
+        const int rx1 = std::min(tw, gx + static_cast<int>(cg->w));
+        const int ry1 = std::min(th, gy + static_cast<int>(cg->h));
+        if (rx0 >= rx1 || ry0 >= ry1) continue;
+
+        for (int py = ry0; py < ry1; ++py) {
+            const uint8_t* cov_row = cg->cov.data() + static_cast<size_t>(py - gy) * cg->w - gx;
+            uint32_t* dst_row = target.pixels.data() + static_cast<size_t>(py) * tw;
+            for (int px = rx0; px < rx1; ++px) {
+                const uint32_t cov = cov_row[px];
+                if (cov == 0) continue;
+                if (cov == 255) {
+                    dst_row[px] = rgb & 0x00FFFFFF;
+                    continue;
                 }
+                const uint32_t dst = dst_row[px];
+                const uint32_t inv = 255u - cov;
+                const uint32_t r = (sr * cov + ((dst >> 16) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t g = (sg * cov + ((dst >> 8) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t b = (sb * cov + (dst & 0xFF) * inv + 128u) >> 8;
+                dst_row[px] = (r << 16) | (g << 8) | b;
             }
         }
-        pen_x += static_cast<int>(g->advance.x);
     }
 }
 
 void blend_pixel(ImageBuffer& buf, int x, int y, uint32_t rgb, float alpha) {
     if (x < 0 || y < 0 || x >= buf.width || y >= buf.height || alpha <= 0.0f) return;
-    alpha = std::min(1.0f, alpha);
+    const uint32_t a256 = static_cast<uint32_t>(std::min(1.0f, alpha) * 256.0f + 0.5f);
+    if (a256 == 0) return;
     const size_t idx = static_cast<size_t>(y) * buf.width + static_cast<size_t>(x);
-    const uint32_t dst = buf.pixels[idx];
+    if (a256 >= 256) {
+        buf.pixels[idx] = rgb & 0x00FFFFFF;
+        return;
+    }
 
-    const float inv = 1.0f - alpha;
+    const uint32_t dst = buf.pixels[idx];
+    const uint32_t inv = 256u - a256;
     const uint32_t sr = (rgb >> 16) & 0xFF;
     const uint32_t sg = (rgb >> 8) & 0xFF;
     const uint32_t sb = rgb & 0xFF;
 
-    const uint32_t dr = (dst >> 16) & 0xFF;
-    const uint32_t dg = (dst >> 8) & 0xFF;
-    const uint32_t db = dst & 0xFF;
-
-    const uint32_t r = static_cast<uint32_t>(sr * alpha + dr * inv + 0.5f);
-    const uint32_t g = static_cast<uint32_t>(sg * alpha + dg * inv + 0.5f);
-    const uint32_t b = static_cast<uint32_t>(sb * alpha + db * inv + 0.5f);
-
+    const uint32_t r = (sr * a256 + ((dst >> 16) & 0xFF) * inv + 128u) >> 8;
+    const uint32_t g = (sg * a256 + ((dst >> 8) & 0xFF) * inv + 128u) >> 8;
+    const uint32_t b = (sb * a256 + (dst & 0xFF) * inv + 128u) >> 8;
     buf.pixels[idx] = (r << 16) | (g << 8) | b;
 }
 
 void fill_rect_alpha(ImageBuffer& buf, int x, int y, int w, int h, uint32_t rgb, float alpha) {
+    if (alpha <= 0.0f || buf.pixels.empty()) return;
     const int x0 = std::max(0, x);
     const int y0 = std::max(0, y);
     const int x1 = std::min<int>(buf.width, x + w);
     const int y1 = std::min<int>(buf.height, y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const uint32_t a256 = static_cast<uint32_t>(std::min(1.0f, alpha) * 256.0f + 0.5f);
+    if (a256 == 0) return;
+    const uint32_t solid = rgb & 0x00FFFFFF;
+
+    if (a256 >= 256) {
+        for (int py = y0; py < y1; ++py) {
+            std::fill_n(buf.pixels.data() + static_cast<size_t>(py) * buf.width + x0,
+                        x1 - x0, solid);
+        }
+        return;
+    }
+
+    const uint32_t inv = 256u - a256;
+    const uint32_t sr_a = ((rgb >> 16) & 0xFF) * a256;
+    const uint32_t sg_a = ((rgb >> 8) & 0xFF) * a256;
+    const uint32_t sb_a = (rgb & 0xFF) * a256;
     for (int py = y0; py < y1; ++py) {
+        uint32_t* row = buf.pixels.data() + static_cast<size_t>(py) * buf.width;
         for (int px = x0; px < x1; ++px) {
-            blend_pixel(buf, px, py, rgb, alpha);
+            const uint32_t dst = row[px];
+            const uint32_t r = (sr_a + ((dst >> 16) & 0xFF) * inv + 128u) >> 8;
+            const uint32_t g = (sg_a + ((dst >> 8) & 0xFF) * inv + 128u) >> 8;
+            const uint32_t b = (sb_a + (dst & 0xFF) * inv + 128u) >> 8;
+            row[px] = (r << 16) | (g << 8) | b;
         }
     }
 }
 
 void fill_rounded_rect_aa(ImageBuffer& buf, float x, float y, float w, float h,
                           float radius, uint32_t rgb, float alpha) {
-    const float r = std::min({radius, w * 0.5f, h * 0.5f});
+    if (w <= 0.0f || h <= 0.0f || alpha <= 0.0f || buf.pixels.empty()) return;
+    alpha = std::min(1.0f, alpha);
+    const float r = std::max(0.0f, std::min({radius, w * 0.5f, h * 0.5f}));
     const float cx = x + w * 0.5f;
     const float cy = y + h * 0.5f;
     const float hx = w * 0.5f - r;
@@ -684,23 +1664,84 @@ void fill_rounded_rect_aa(ImageBuffer& buf, float x, float y, float w, float h,
     const int y0 = std::max(0, static_cast<int>(std::floor(y - 1.0f)));
     const int x1 = std::min<int>(buf.width, static_cast<int>(std::ceil(x + w + 1.0f)));
     const int y1 = std::min<int>(buf.height, static_cast<int>(std::ceil(y + h + 1.0f)));
+    if (x0 >= x1 || y0 >= y1) return;
 
-    for (int py = y0; py < y1; ++py) {
-        for (int px = x0; px < x1; ++px) {
+    const int ix0 = std::clamp(static_cast<int>(std::ceil(x + 0.5f)), x0, x1);
+    const int ix1 = std::clamp(static_cast<int>(std::floor(x + w - 0.5f)), ix0, x1);
+    const int iy0 = std::clamp(static_cast<int>(std::ceil(y + 0.5f)), y0, y1);
+    const int iy1 = std::clamp(static_cast<int>(std::floor(y + h - 0.5f)), iy0, y1);
+    const int cx0 = std::clamp(static_cast<int>(std::ceil(x + r + 0.5f)), ix0, ix1);
+    const int cx1 = std::clamp(static_cast<int>(std::floor(x + w - r - 0.5f)), cx0, ix1);
+    const int cy0 = std::clamp(static_cast<int>(std::ceil(y + r + 0.5f)), iy0, iy1);
+    const int cy1 = std::clamp(static_cast<int>(std::floor(y + h - r - 0.5f)), cy0, iy1);
+
+    const uint32_t a256 = static_cast<uint32_t>(alpha * 256.0f + 0.5f);
+    const uint32_t solid = rgb & 0x00FFFFFF;
+    const uint32_t inv = 256u - std::min<uint32_t>(256u, a256);
+    const uint32_t sr_a = ((rgb >> 16) & 0xFF) * std::min<uint32_t>(256u, a256);
+    const uint32_t sg_a = ((rgb >> 8) & 0xFF) * std::min<uint32_t>(256u, a256);
+    const uint32_t sb_a = (rgb & 0xFF) * std::min<uint32_t>(256u, a256);
+
+    auto fill_solid_span = [&](uint32_t* row, int sx, int ex) {
+        if (sx >= ex) return;
+        if (a256 >= 256u) {
+            std::fill_n(row + sx, ex - sx, solid);
+        } else {
+            for (int px = sx; px < ex; ++px) {
+                const uint32_t dst = row[px];
+                const uint32_t r_o = (sr_a + ((dst >> 16) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t g_o = (sg_a + ((dst >> 8) & 0xFF) * inv + 128u) >> 8;
+                const uint32_t b_o = (sb_a + (dst & 0xFF) * inv + 128u) >> 8;
+                row[px] = (r_o << 16) | (g_o << 8) | b_o;
+            }
+        }
+    };
+
+    auto eval_sdf_span = [&](uint32_t* row, float ady, int sx, int ex) {
+        const float dy = std::max(0.0f, ady - hy);
+        const float dy2 = dy * dy;
+        for (int px = sx; px < ex; ++px) {
             const float dx = std::max(0.0f, std::fabs((px + 0.5f) - cx) - hx);
-            const float dy = std::max(0.0f, std::fabs((py + 0.5f) - cy) - hy);
-            const float dist = std::hypot(dx, dy) - r;
+            const float dist = std::sqrt(dx * dx + dy2) - r;
             const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
             if (cov > 0.0f) {
-                blend_pixel(buf, px, py, rgb, alpha * cov);
+                const uint32_t ca = static_cast<uint32_t>(alpha * cov * 256.0f + 0.5f);
+                if (ca >= 256u) {
+                    row[px] = solid;
+                } else if (ca > 0u) {
+                    const uint32_t dst = row[px];
+                    const uint32_t cinv = 256u - ca;
+                    const uint32_t r_o = (((rgb >> 16) & 0xFF) * ca + ((dst >> 16) & 0xFF) * cinv + 128u) >> 8;
+                    const uint32_t g_o = (((rgb >> 8) & 0xFF) * ca + ((dst >> 8) & 0xFF) * cinv + 128u) >> 8;
+                    const uint32_t b_o = ((rgb & 0xFF) * ca + (dst & 0xFF) * cinv + 128u) >> 8;
+                    row[px] = (r_o << 16) | (g_o << 8) | b_o;
+                }
             }
+        }
+    };
+
+    for (int py = y0; py < y1; ++py) {
+        uint32_t* row = buf.pixels.data() + static_cast<size_t>(py) * buf.width;
+        const float ady = std::fabs((py + 0.5f) - cy);
+        if (py >= cy0 && py < cy1) {
+            eval_sdf_span(row, ady, x0, ix0);
+            fill_solid_span(row, ix0, ix1);
+            eval_sdf_span(row, ady, ix1, x1);
+        } else if (py >= iy0 && py < iy1) {
+            eval_sdf_span(row, ady, x0, cx0);
+            fill_solid_span(row, cx0, cx1);
+            eval_sdf_span(row, ady, cx1, x1);
+        } else {
+            eval_sdf_span(row, ady, x0, x1);
         }
     }
 }
 
 void stroke_rounded_rect_aa(ImageBuffer& buf, float x, float y, float w, float h,
                             float radius, float thickness, uint32_t rgb, float alpha) {
-    const float r = std::min({radius, w * 0.5f, h * 0.5f});
+    if (w <= 0.0f || h <= 0.0f || thickness <= 0.0f || alpha <= 0.0f || buf.pixels.empty()) return;
+    alpha = std::min(1.0f, alpha);
+    const float r = std::max(0.0f, std::min({radius, w * 0.5f, h * 0.5f}));
     const float cx = x + w * 0.5f;
     const float cy = y + h * 0.5f;
     const float hx = w * 0.5f - r;
@@ -711,35 +1752,112 @@ void stroke_rounded_rect_aa(ImageBuffer& buf, float x, float y, float w, float h
     const int y0 = std::max(0, static_cast<int>(std::floor(y - half_t - 1.0f)));
     const int x1 = std::min<int>(buf.width, static_cast<int>(std::ceil(x + w + half_t + 1.0f)));
     const int y1 = std::min<int>(buf.height, static_cast<int>(std::ceil(y + h + half_t + 1.0f)));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    // Safe hollow interior skip bounds (both band-wise and corner-wise)
+    const int hole_iy0 = std::clamp(static_cast<int>(std::ceil(y + half_t + 1.2f)), y0, y1);
+    const int hole_iy1 = std::clamp(static_cast<int>(std::floor(y + h - half_t - 1.2f)), hole_iy0, y1);
+    const int hole_cy0 = std::clamp(static_cast<int>(std::ceil(y + r + half_t + 1.2f)), y0, y1);
+    const int hole_cy1 = std::clamp(static_cast<int>(std::floor(y + h - r - half_t - 1.2f)), hole_cy0, y1);
+    const int hole_ix0 = std::clamp(static_cast<int>(std::ceil(x + half_t + 1.2f)), x0, x1);
+    const int hole_ix1 = std::clamp(static_cast<int>(std::floor(x + w - half_t - 1.2f)), hole_ix0, x1);
+    const int hole_cx0 = std::clamp(static_cast<int>(std::ceil(x + r + half_t + 1.2f)), x0, x1);
+    const int hole_cx1 = std::clamp(static_cast<int>(std::floor(x + w - r - half_t - 1.2f)), hole_cx0, x1);
 
     for (int py = y0; py < y1; ++py) {
-        for (int px = x0; px < x1; ++px) {
-            const float px_d = std::fabs((px + 0.5f) - cx) - hx;
-            const float py_d = std::fabs((py + 0.5f) - cy) - hy;
-            const float out_d = std::hypot(std::max(0.0f, px_d), std::max(0.0f, py_d));
-            const float in_d = std::min(0.0f, std::max(px_d, py_d));
-            const float sdf = out_d + in_d - r;
-            const float d = std::fabs(sdf) - half_t;
-            const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
-            if (cov > 0.0f) {
-                blend_pixel(buf, px, py, rgb, alpha * cov);
+        const float py_d = std::fabs((py + 0.5f) - cy) - hy;
+        int skip_x0 = 0;
+        int skip_x1 = 0;
+        if (py >= hole_cy0 && py < hole_cy1) {
+            skip_x0 = hole_ix0;
+            skip_x1 = hole_ix1;
+        } else if (py >= hole_iy0 && py < hole_iy1) {
+            skip_x0 = hole_cx0;
+            skip_x1 = hole_cx1;
+        }
+
+        auto eval_range = [&](int sx, int ex) {
+            for (int px = sx; px < ex; ++px) {
+                const float px_d = std::fabs((px + 0.5f) - cx) - hx;
+                const float out_dx = std::max(0.0f, px_d);
+                const float out_dy = std::max(0.0f, py_d);
+                const float out_d = std::sqrt(out_dx * out_dx + out_dy * out_dy);
+                const float in_d = std::min(0.0f, std::max(px_d, py_d));
+                const float sdf = out_d + in_d - r;
+                const float d = std::fabs(sdf) - half_t;
+                const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+                if (cov > 0.0f) {
+                    blend_pixel(buf, px, py, rgb, alpha * cov);
+                }
             }
+        };
+
+        if (skip_x1 > skip_x0) {
+            eval_range(x0, skip_x0);
+            eval_range(skip_x1, x1);
+        } else {
+            eval_range(x0, x1);
         }
     }
 }
 
 void fill_circle_aa(ImageBuffer& buf, float cx, float cy, float r, uint32_t rgb, float alpha) {
+    if (alpha <= 0.0f || r <= 0.0f || buf.pixels.empty()) return;
+    alpha = std::min(1.0f, alpha);
     const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 1.0f)));
     const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 1.0f)));
     const int x1 = std::min<int>(buf.width, static_cast<int>(std::ceil(cx + r + 1.0f)));
     const int y1 = std::min<int>(buf.height, static_cast<int>(std::ceil(cy + r + 1.0f)));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const float r_in = std::max(0.0f, r - 0.5f);
+    const float r_out = r + 0.5f;
+    const float r_in2 = (r > 0.5f) ? (r_in * r_in) : -1.0f;
+    const float r_out2 = r_out * r_out;
+
+    const uint32_t a256 = static_cast<uint32_t>(alpha * 256.0f + 0.5f);
+    if (a256 == 0) return;
+    const uint32_t solid = rgb & 0x00FFFFFFu;
+    const uint32_t sr = (rgb >> 16) & 0xFFu;
+    const uint32_t sg = (rgb >> 8) & 0xFFu;
+    const uint32_t sb = rgb & 0xFFu;
+    const uint32_t sr_a = sr * std::min<uint32_t>(256u, a256);
+    const uint32_t sg_a = sg * std::min<uint32_t>(256u, a256);
+    const uint32_t sb_a = sb * std::min<uint32_t>(256u, a256);
+    const uint32_t inv_a = 256u - std::min<uint32_t>(256u, a256);
 
     for (int py = y0; py < y1; ++py) {
+        const float dy = (py + 0.5f) - cy;
+        const float dy2 = dy * dy;
+        uint32_t* row = buf.pixels.data() + static_cast<size_t>(py) * buf.width;
         for (int px = x0; px < x1; ++px) {
-            const float dist = std::hypot((px + 0.5f) - cx, (py + 0.5f) - cy) - r;
-            const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
-            if (cov > 0.0f) {
-                blend_pixel(buf, px, py, rgb, alpha * cov);
+            const float dx = (px + 0.5f) - cx;
+            const float d2 = dx * dx + dy2;
+            if (d2 >= r_out2) continue;
+            if (d2 <= r_in2) {
+                if (a256 >= 256u) {
+                    row[px] = solid;
+                } else {
+                    const uint32_t dst = row[px];
+                    const uint32_t r_o = (sr_a + ((dst >> 16) & 0xFFu) * inv_a + 128u) >> 8;
+                    const uint32_t g_o = (sg_a + ((dst >> 8) & 0xFFu) * inv_a + 128u) >> 8;
+                    const uint32_t b_o = (sb_a + (dst & 0xFFu) * inv_a + 128u) >> 8;
+                    row[px] = (r_o << 16) | (g_o << 8) | b_o;
+                }
+                continue;
+            }
+            const float cov = std::clamp(0.5f - (std::sqrt(d2) - r), 0.0f, 1.0f);
+            if (cov <= 0.0f) continue;
+            const uint32_t ca = static_cast<uint32_t>(alpha * cov * 256.0f + 0.5f);
+            if (ca >= 256u) {
+                row[px] = solid;
+            } else if (ca > 0u) {
+                const uint32_t dst = row[px];
+                const uint32_t cinv = 256u - ca;
+                const uint32_t r_o = (sr * ca + ((dst >> 16) & 0xFFu) * cinv + 128u) >> 8;
+                const uint32_t g_o = (sg * ca + ((dst >> 8) & 0xFFu) * cinv + 128u) >> 8;
+                const uint32_t b_o = (sb * ca + (dst & 0xFFu) * cinv + 128u) >> 8;
+                row[px] = (r_o << 16) | (g_o << 8) | b_o;
             }
         }
     }
@@ -754,8 +1872,10 @@ void stroke_circle_aa(ImageBuffer& buf, float cx, float cy, float r, float thick
     const int y1 = std::min<int>(buf.height, static_cast<int>(std::ceil(cy + r + half_t + 1.0f)));
 
     for (int py = y0; py < y1; ++py) {
+        const float dy = (py + 0.5f) - cy;
         for (int px = x0; px < x1; ++px) {
-            const float d = std::fabs(std::hypot((px + 0.5f) - cx, (py + 0.5f) - cy) - r) - half_t;
+            const float dx = (px + 0.5f) - cx;
+            const float d = std::fabs(std::sqrt(dx * dx + dy * dy) - r) - half_t;
             const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
             if (cov > 0.0f) {
                 blend_pixel(buf, px, py, rgb, alpha * cov);
@@ -777,11 +1897,13 @@ void draw_line_aa(ImageBuffer& buf, float x0, float y0, float x1, float y1,
     const float len2 = vx * vx + vy * vy;
 
     for (int py = min_y; py < max_y; ++py) {
+        const float wy = (py + 0.5f) - y0;
         for (int px = min_x; px < max_x; ++px) {
             const float wx = (px + 0.5f) - x0;
-            const float wy = (py + 0.5f) - y0;
             const float t = (len2 > 1e-5f) ? std::clamp((wx * vx + wy * vy) / len2, 0.0f, 1.0f) : 0.0f;
-            const float dist = std::hypot(wx - t * vx, wy - t * vy) - half_t;
+            const float dx = wx - t * vx;
+            const float dy = wy - t * vy;
+            const float dist = std::sqrt(dx * dx + dy * dy) - half_t;
             const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
             if (cov > 0.0f) {
                 blend_pixel(buf, px, py, rgb, alpha * cov);
@@ -804,15 +1926,218 @@ void draw_arc_aa(ImageBuffer& buf, float cx, float cy, float r,
         for (int px = x0; px < x1; ++px) {
             const float dx = (px + 0.5f) - cx;
             const float dy = (py + 0.5f) - cy;
-            const float ang = std::atan2(dy, dx) / kDegToRad;
-            if (ang < start_deg || ang > end_deg) continue;
-            const float d = std::fabs(std::hypot(dx, dy) - r) - half_t;
+            const float d = std::fabs(std::sqrt(dx * dx + dy * dy) - r) - half_t;
             const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
-            if (cov > 0.0f) {
+            if (cov <= 0.0f) continue;
+
+            float deg = std::atan2(dy, dx) / kDegToRad;
+            if (deg < start_deg - 180.0f) deg += 360.0f;
+            if (deg >= start_deg && deg <= end_deg) {
                 blend_pixel(buf, px, py, rgb, alpha * cov);
             }
         }
     }
+}
+
+void blit_rounded_image(ImageBuffer& dst, const ImageBuffer& src, int dst_x, int dst_y,
+                        float radius) {
+    if (src.width == 0 || src.height == 0 ||
+        src.pixels.size() < static_cast<size_t>(src.width) * src.height ||
+        dst.pixels.empty()) {
+        return;
+    }
+
+    const int sw = static_cast<int>(src.width);
+    const int sh = static_cast<int>(src.height);
+    const int x0 = std::max(0, dst_x);
+    const int y0 = std::max(0, dst_y);
+    const int x1 = std::min<int>(dst.width, dst_x + sw);
+    const int y1 = std::min<int>(dst.height, dst_y + sh);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const float r = std::max(0.0f, std::min({radius, sw * 0.5f, sh * 0.5f}));
+    const int ri = static_cast<int>(std::ceil(r + 0.5f));
+    const float hcw = sw * 0.5f;
+    const float hch = sh * 0.5f;
+    const float hx = hcw - r;
+    const float hy = hch - r;
+
+    for (int dy = y0; dy < y1; ++dy) {
+        const int py = dy - dst_y;
+        const uint32_t* srow = src.pixels.data() + static_cast<size_t>(py) * sw;
+        uint32_t* drow = dst.pixels.data() + static_cast<size_t>(dy) * dst.width;
+
+        if (r <= 0.0f || (py >= ri && py < sh - ri)) {
+            std::copy_n(srow + (x0 - dst_x), x1 - x0, drow + x0);
+            continue;
+        }
+
+        const int mid_x0 = std::max(x0, dst_x + ri);
+        const int mid_x1 = std::min(x1, dst_x + sw - ri);
+        const float fdy = std::max(0.0f, std::fabs((py + 0.5f) - hch) - hy);
+        const float fdy2 = fdy * fdy;
+
+        auto blend_corner_px = [&](int dx) {
+            const int px = dx - dst_x;
+            const float fdx = std::max(0.0f, std::fabs((px + 0.5f) - hcw) - hx);
+            const float dist = std::sqrt(fdx * fdx + fdy2) - r;
+            if (dist > 0.5f) return;
+            const uint32_t sc = srow[px];
+            if (dist <= -0.5f) {
+                drow[dx] = sc;
+                return;
+            }
+            const uint32_t cov = static_cast<uint32_t>(std::clamp(0.5f - dist, 0.0f, 1.0f) * 256.0f + 0.5f);
+            const uint32_t inv = 256u - cov;
+            const uint32_t dc = drow[dx];
+            const uint32_t r_o = (((sc >> 16) & 0xFF) * cov + ((dc >> 16) & 0xFF) * inv + 128u) >> 8;
+            const uint32_t g_o = (((sc >> 8) & 0xFF) * cov + ((dc >> 8) & 0xFF) * inv + 128u) >> 8;
+            const uint32_t b_o = ((sc & 0xFF) * cov + (dc & 0xFF) * inv + 128u) >> 8;
+            drow[dx] = (r_o << 16) | (g_o << 8) | b_o;
+        };
+
+        for (int dx = x0; dx < std::min(x1, mid_x0); ++dx) blend_corner_px(dx);
+        if (mid_x1 > mid_x0) {
+            std::copy_n(srow + (mid_x0 - dst_x), mid_x1 - mid_x0, drow + mid_x0);
+        }
+        for (int dx = std::max(x0, mid_x1); dx < x1; ++dx) blend_corner_px(dx);
+    }
+}
+
+ImageBuffer make_blurred_backdrop(const std::string& wp_path, uint16_t width, uint16_t height,
+                                  uint32_t tint_rgb, float tint_alpha) {
+    ImageBuffer out;
+    out.width = width;
+    out.height = height;
+    out.pixels.resize(static_cast<size_t>(width) * height, tint_rgb & 0x00FFFFFF);
+    if (width == 0 || height == 0) return out;
+
+    const uint16_t sw = static_cast<uint16_t>(std::max<int>(64, width / 8));
+    const uint16_t sh = static_cast<uint16_t>(std::max<int>(36, height / 8));
+    ImageBuffer small = load_image_cover_scaled(wp_path, sw, sh);
+
+    if (small.pixels.size() == static_cast<size_t>(sw) * sh) {
+        // 3-pass separable box blur (radius = 3) at downsampled resolution
+        std::vector<uint32_t> tmp(static_cast<size_t>(sw) * sh);
+        constexpr int kRad = 3;
+        constexpr int kSpan = 2 * kRad + 1;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int y = 0; y < sh; ++y) {
+                const uint32_t* srow = small.pixels.data() + static_cast<size_t>(y) * sw;
+                uint32_t* drow = tmp.data() + static_cast<size_t>(y) * sw;
+                for (int x = 0; x < sw; ++x) {
+                    uint32_t rs = 0, gs = 0, bs = 0;
+                    for (int k = -kRad; k <= kRad; ++k) {
+                        const int sx = std::clamp(x + k, 0, sw - 1);
+                        const uint32_t p = srow[sx];
+                        rs += (p >> 16) & 0xFF;
+                        gs += (p >> 8) & 0xFF;
+                        bs += p & 0xFF;
+                    }
+                    drow[x] = ((rs / kSpan) << 16) | ((gs / kSpan) << 8) | (bs / kSpan);
+                }
+            }
+            for (int y = 0; y < sh; ++y) {
+                uint32_t* drow = small.pixels.data() + static_cast<size_t>(y) * sw;
+                for (int x = 0; x < sw; ++x) {
+                    uint32_t rs = 0, gs = 0, bs = 0;
+                    for (int k = -kRad; k <= kRad; ++k) {
+                        const int sy = std::clamp(y + k, 0, sh - 1);
+                        const uint32_t p = tmp[static_cast<size_t>(sy) * sw + x];
+                        rs += (p >> 16) & 0xFF;
+                        gs += (p >> 8) & 0xFF;
+                        bs += p & 0xFF;
+                    }
+                    drow[x] = ((rs / kSpan) << 16) | ((gs / kSpan) << 8) | (bs / kSpan);
+                }
+            }
+        }
+
+        const int ta_fp = static_cast<int>(std::clamp(tint_alpha, 0.0f, 1.0f) * 256.0f + 0.5f);
+        const int inv_fp = 256 - ta_fp;
+        const int tr_a = static_cast<int>((tint_rgb >> 16) & 0xFF) * ta_fp;
+        const int tg_a = static_cast<int>((tint_rgb >> 8) & 0xFF) * ta_fp;
+        const int tb_a = static_cast<int>(tint_rgb & 0xFF) * ta_fp;
+        const float cx = width * 0.5f;
+        const float cy = height * 0.5f;
+        const float inv_r2 = 1.0f / std::max(1.0f, cx * cx + cy * cy);
+
+        std::vector<int> x0s(width), x1s(width), wx_fp(width), inv_wx_fp(width);
+        std::vector<float> vx2(width);
+        for (uint16_t x = 0; x < width; ++x) {
+            const float fx = std::clamp(((x + 0.5f) * sw) / width - 0.5f, 0.0f, static_cast<float>(sw - 1));
+            const int x0 = static_cast<int>(fx);
+            const int x1 = std::min(x0 + 1, sw - 1);
+            const int wxf = static_cast<int>((fx - x0) * 256.0f + 0.5f);
+            x0s[x] = x0;
+            x1s[x] = x1;
+            wx_fp[x] = wxf;
+            inv_wx_fp[x] = 256 - wxf;
+            const float vx = static_cast<float>(x) - cx;
+            vx2[x] = vx * vx;
+        }
+
+        for (uint16_t y = 0; y < height; ++y) {
+            const float fy = std::clamp(((y + 0.5f) * sh) / height - 0.5f, 0.0f, static_cast<float>(sh - 1));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(y0 + 1, sh - 1);
+            const int wyf = static_cast<int>((fy - y0) * 256.0f + 0.5f);
+            const int inv_wyf = 256 - wyf;
+            const float vy = static_cast<float>(y) - cy;
+            const float vy2 = vy * vy;
+            uint32_t* drow = out.pixels.data() + static_cast<size_t>(y) * width;
+            const uint32_t* srow0 = small.pixels.data() + static_cast<size_t>(y0) * sw;
+            const uint32_t* srow1 = small.pixels.data() + static_cast<size_t>(y1) * sw;
+
+            for (uint16_t x = 0; x < width; ++x) {
+                const int x0 = x0s[x];
+                const int x1 = x1s[x];
+                const int wxf = wx_fp[x];
+                const int iwxf = inv_wx_fp[x];
+
+                const int w00 = iwxf * inv_wyf;
+                const int w10 = wxf * inv_wyf;
+                const int w01 = iwxf * wyf;
+                const int w11 = wxf * wyf;
+
+                const uint32_t p00 = srow0[x0];
+                const uint32_t p10 = srow0[x1];
+                const uint32_t p01 = srow1[x0];
+                const uint32_t p11 = srow1[x1];
+
+                const int sr = (((p00 >> 16) & 0xFFu) * w00 + ((p10 >> 16) & 0xFFu) * w10 +
+                                ((p01 >> 16) & 0xFFu) * w01 + ((p11 >> 16) & 0xFFu) * w11) >> 16;
+                const int sg = (((p00 >> 8) & 0xFFu) * w00 + ((p10 >> 8) & 0xFFu) * w10 +
+                                ((p01 >> 8) & 0xFFu) * w01 + ((p11 >> 8) & 0xFFu) * w11) >> 16;
+                const int sb = ((p00 & 0xFFu) * w00 + (p10 & 0xFFu) * w10 +
+                                (p01 & 0xFFu) * w01 + (p11 & 0xFFu) * w11) >> 16;
+
+                const int tr_m = (sr * inv_fp + tr_a) >> 8;
+                const int tg_m = (sg * inv_fp + tg_a) >> 8;
+                const int tb_m = (sb * inv_fp + tb_a) >> 8;
+
+                const float d2 = (vx2[x] + vy2) * inv_r2;
+                const int vig_fp = 256 - static_cast<int>(61.44f * (d2 >= 1.0f ? 1.0f : d2));
+
+                const uint32_t r = static_cast<uint32_t>(std::clamp((tr_m * vig_fp) >> 8, 0, 255));
+                const uint32_t g = static_cast<uint32_t>(std::clamp((tg_m * vig_fp) >> 8, 0, 255));
+                const uint32_t b = static_cast<uint32_t>(std::clamp((tb_m * vig_fp) >> 8, 0, 255));
+                drow[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+        return out;
+    }
+
+    // Fallback subtle dark radial/vertical gradient if wallpaper unavailable
+    for (uint16_t y = 0; y < height; ++y) {
+        const float t = static_cast<float>(y) / std::max<uint16_t>(1, height - 1);
+        const uint32_t r = static_cast<uint32_t>(14 + 10 * (1.0f - t));
+        const uint32_t g = static_cast<uint32_t>(19 + 14 * (1.0f - t));
+        const uint32_t b = static_cast<uint32_t>(32 + 18 * (1.0f - t));
+        std::fill_n(out.pixels.data() + static_cast<size_t>(y) * width, width,
+                    (r << 16) | (g << 8) | b);
+    }
+    return out;
 }
 
 } // namespace lunar

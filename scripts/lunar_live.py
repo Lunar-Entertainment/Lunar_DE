@@ -33,9 +33,20 @@ try:
 except Exception:
     pass
 
-STATE_PATH = Path("/tmp/lunar-live-state.json")
-CMD_PATH = Path("/tmp/lunar-live-cmd")
-AGY_LAST_OUTPUT_PATH = Path("/tmp/lunar-agy-last.txt")
+def _default_live_tmp_dir() -> Path:
+    env_dir = os.environ.get("LUNAR_LIVE_TMP_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_rt and Path(xdg_rt).is_dir():
+        return Path(xdg_rt)
+    return Path("/tmp")
+
+
+_LIVE_TMP_DIR = _default_live_tmp_dir()
+STATE_PATH = _LIVE_TMP_DIR / "lunar-live-state.json"
+CMD_PATH = _LIVE_TMP_DIR / "lunar-live-cmd"
+AGY_LAST_OUTPUT_PATH = _LIVE_TMP_DIR / "lunar-agy-last.txt"
 
 SAMPLE_RATE_IN = 16000
 SAMPLE_RATE_OUT = 24000
@@ -52,15 +63,17 @@ SYSTEM_PROMPT = (
     "You are Lunar, the fast voice assistant built into Lunar DE on Linux (X11). "
     "Keep spoken replies ultra-concise (1 to 2 short natural sentences). "
     "You have full desktop control and vision: you can view the screen (view_screen, "
-    "set_screen_vision), list/focus/minimize/maximize/snap/move/close any app window "
-    "(list_windows, open_app, close_app, manage_window), interact inside apps by "
-    "clicking, typing, scrolling, or pressing keys (interact_in_app), open URLs, "
-    "control media playback/volume/wallpapers/workspaces/clipboard or run shell commands "
-    "(media_control, desktop_control), and delegate coding or complex multi-step tasks "
-    "to Antigravity (ask_antigravity, open_antigravity, get_antigravity_status). "
-    "Act immediately without asking permission for safe everyday requests (opening, closing, "
-    "viewing, clicking, typing, workspace/media changes). Only ask before destructive acts "
-    "like force-killing apps with unsaved work or deleting files."
+    "set_screen_vision), capture screenshots or record screen video (capture_control), "
+    "list/focus/minimize/maximize/tile/center/move/close windows (list_windows, open_app, "
+    "close_app, manage_window), interact inside foreground or background apps without stealing "
+    "focus (interact_in_app, background_window_input), control live wallpapers "
+    "(live_wallpaper_control), inspect or close background processes (background_apps), "
+    "change settings/layouts (lunar_settings_control, desktop_control), manage Desktop "
+    "files/folders (desktop_files), adjust media/volume/clipboard/brightness/sandbox "
+    "(media_control, system_controls), and delegate coding or complex tasks to Antigravity "
+    "(ask_antigravity, open_antigravity, get_antigravity_status). "
+    "Act immediately without asking permission for safe everyday requests. Only ask before "
+    "destructive acts like force-killing unsaved work or deleting files."
 )
 
 TOOLS_SPEC: list[dict[str, Any]] = [
@@ -112,10 +125,15 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                                 "fullscreen",
                                 "snap_left",
                                 "snap_right",
+                                "tile_left",
+                                "tile_right",
+                                "center",
+                                "move_to_monitor",
                                 "move_to_workspace_1",
                                 "move_to_workspace_2",
                             ],
                         },
+                        "monitor_index": {"type": "INTEGER", "description": "Optional target monitor index (0, 1, ...) when action='move_to_monitor'."},
                     },
                     "required": ["target", "action"],
                 },
@@ -197,7 +215,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
             {
                 "name": "desktop_control",
-                "description": "Control Lunar DE settings and utilities: switch_workspace (1 or 2), set_wallpaper, set_bar_layout (top/taskbar/taskbar-top), open_terminal, open_display_settings, open_settings, get_system_info, get_clipboard, set_clipboard, or run_command.",
+                "description": "Control Lunar DE settings and utilities: switch_workspace (1..4), set_wallpaper, set_bar_layout (top/taskbar/taskbar-top/floating-dock/classic-bottom/compact-bottom), open_terminal, open_display_settings, open_settings (Lunar Settings), get_system_info, get_clipboard, set_clipboard, or run_command.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -216,7 +234,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                                 "run_command",
                             ],
                         },
-                        "value": {"type": "STRING", "description": "Argument (e.g. '2', 'nordic aurora', 'taskbar-top', clipboard text, or shell command)."},
+                        "value": {"type": "STRING", "description": "Argument (e.g. '2', 'nordic aurora', 'floating-dock', clipboard text, or shell command)."},
                     },
                     "required": ["action"],
                 },
@@ -254,6 +272,101 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "properties": {
                         "task_id": {"type": "STRING", "description": "Optional task ID from ask_antigravity."}
                     },
+                },
+            },
+            {
+                "name": "background_window_input",
+                "description": "Send virtual keyboard or mouse input directly to a background window (e.g. 'sober', 'discord', 'brave') via lunar-win without stealing focus.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list", "text", "key", "hold", "click"]},
+                        "target": {"type": "STRING", "description": "Target app class, window title, or X11 ID."},
+                        "text": {"type": "STRING"},
+                        "key": {"type": "STRING"},
+                        "hold_seconds": {"type": "NUMBER"},
+                        "x": {"type": "INTEGER"},
+                        "y": {"type": "INTEGER"},
+                        "button": {"type": "INTEGER"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "live_wallpaper_control",
+                "description": "Control Lunar DE's 32+ built-in animated live wallpapers or custom media backgrounds.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list", "status", "start", "stop", "next", "toggle"]},
+                        "source": {"type": "STRING", "description": "Live wallpaper ID/title or media path when action='start'."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "capture_control",
+                "description": "Take a screenshot or start/stop MP4 screen recording via lunar-capture.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["screen", "area", "record", "record-area", "stop"]}
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "background_apps",
+                "description": "List active user background processes or terminate a background process cleanly.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list", "close"]},
+                        "pid": {"type": "INTEGER"},
+                        "name": {"type": "STRING"},
+                        "force": {"type": "BOOLEAN"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "lunar_settings_control",
+                "description": "Read or update settings in ~/.config/lunar-de/settings.ini and reload WM/panel live.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["get", "set"]},
+                        "key": {"type": "STRING"},
+                        "value": {"type": "STRING"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "desktop_files",
+                "description": "List items on ~/Desktop or create a new folder or text file on the Desktop.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["list", "create_folder", "create_file"]},
+                        "name": {"type": "STRING"},
+                        "content": {"type": "STRING"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "system_controls",
+                "description": "Control notifications, lock screen, DE testing sandbox VM, Lunar Settings pages, or Lunar Connect.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "enum": ["notify", "lock", "open_testing", "open_whats_new", "open_connect", "sandbox_start", "sandbox_stop"]},
+                        "title": {"type": "STRING"},
+                        "message": {"type": "STRING"},
+                        "scenario": {"type": "STRING"},
+                    },
+                    "required": ["action"],
                 },
             },
         ]
@@ -645,12 +758,18 @@ class _XClientMessageEvent(ctypes.Structure):
 
 
 _X11_LIB: Any = None
+_X11_ERR_CB: Any = None
 
 
 def _load_x11() -> Any:
-    global _X11_LIB
+    global _X11_LIB, _X11_ERR_CB
     if _X11_LIB is None:
         lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
+        lib.XSetErrorHandler.argtypes = [err_cb_type]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        lib.XSetErrorHandler(_X11_ERR_CB)
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
         lib.XOpenDisplay.restype = ctypes.c_void_p
         lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
@@ -1510,16 +1629,42 @@ class LunarLiveDaemon:
                     True,
                     atom_pair,
                 )
-            elif action in ("snap_left", "snap_right", "move_to_workspace_1", "move_to_workspace_2"):
+            elif action in ("snap_left", "snap_right", "tile_left", "tile_right", "move_to_workspace_1", "move_to_workspace_2"):
                 send_x11_client_message(disp, wid_int, "_NET_ACTIVE_WINDOW", 2, 0, propagate_to_root=True)
                 await asyncio.sleep(0.08)
                 key_map = {
                     "snap_left": "Super_L+Left",
+                    "tile_left": "Super_L+Left",
                     "snap_right": "Super_L+Right",
+                    "tile_right": "Super_L+Right",
                     "move_to_workspace_1": "Super_L+Shift+1",
                     "move_to_workspace_2": "Super_L+Shift+2",
                 }
                 await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", key_map[action]], disp, 3.0)
+            elif action == "center":
+                mons = await asyncio.to_thread(parse_monitors, disp)
+                mx, my, mw, mh = (0, 0, 1920, 1080)
+                if mons:
+                    mx = int(mons[0].get("x", 0))
+                    my = int(mons[0].get("y", 0))
+                    mw = int(mons[0].get("width", mons[0].get("w", 1920)))
+                    mh = int(mons[0].get("height", mons[0].get("h", 1080)))
+                ww = int(win.get("width", win.get("w", 900)) or 900)
+                wh = int(win.get("height", win.get("h", 640)) or 640)
+                tx = mx + max(40, (mw - ww) // 2)
+                ty = my + max(48, (mh - wh) // 2)
+                await asyncio.to_thread(run_cmd_sync, ["xdotool", "windowmove", wid_s, str(tx), str(ty)], disp, 3.0)
+            elif action == "move_to_monitor":
+                mons = await asyncio.to_thread(parse_monitors, disp)
+                m_idx = max(0, min(len(mons) - 1, int(args.get("monitor_index", 1)))) if mons else 0
+                if mons:
+                    mon = mons[m_idx]
+                    await asyncio.to_thread(
+                        run_cmd_sync,
+                        ["xdotool", "windowmove", wid_s, str(mon["x"] + 80), str(mon["y"] + 80)],
+                        disp,
+                        3.0,
+                    )
             else:
                 return {"ok": False, "error": f"Unknown window action '{action}'."}
             return {"ok": True, "window": win["title"], "window_id": win["id"], "action": action}
@@ -1602,13 +1747,21 @@ class LunarLiveDaemon:
                 if not text:
                     return {"ok": False, "error": "Missing text for action='type'."}
                 if ("\n" in text or not text.isascii()) and shutil.which("xclip"):
-                    await asyncio.to_thread(
-                        run_cmd_sync,
-                        ["xclip", "-selection", "clipboard"],
-                        disp,
-                        3.0,
-                        text,
-                    )
+                    def _xclip_copy(val_s: str) -> tuple[int, str]:
+                        try:
+                            p = subprocess.Popen(
+                                ["xclip", "-i", "-selection", "clipboard"],
+                                env=sanitize_app_env(disp),
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            p.communicate(val_s.encode("utf-8"), timeout=2.0)
+                            return p.returncode or 0, ""
+                        except Exception as exc:
+                            return 1, str(exc)
+
+                    await asyncio.to_thread(_xclip_copy, text)
                     await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--clearmodifiers", "ctrl+v"], disp, 3.0)
                 else:
                     await asyncio.to_thread(
@@ -1726,31 +1879,68 @@ class LunarLiveDaemon:
             action = str(args.get("action", "")).strip()
             val = str(args.get("value", "")).strip()
             if action == "switch_workspace":
-                idx = 1 if val in ("2", "workspace 2", "second", "next") else 0
-                if val in ("1", "0", "workspace 1", "first"):
+                vlow = val.lower()
+                if vlow in ("1", "0", "workspace 1", "first"):
                     idx = 0
+                elif vlow in ("2", "workspace 2", "second", "next"):
+                    idx = 1
+                elif vlow in ("3", "workspace 3", "third"):
+                    idx = 2
+                elif vlow in ("4", "workspace 4", "fourth"):
+                    idx = 3
+                else:
+                    try:
+                        idx = max(0, min(3, int(vlow) - 1))
+                    except Exception:
+                        idx = 0
                 send_x11_client_message(disp, 0, "_NET_CURRENT_DESKTOP", idx, 0, propagate_to_root=True)
                 return {"ok": True, "workspace": idx + 1}
             if action == "set_wallpaper":
                 return await asyncio.to_thread(_set_wallpaper, val, disp)
             if action == "set_bar_layout":
                 layout = val.lower()
-                if layout not in ("top", "taskbar", "taskbar-top"):
-                    return {"ok": False, "error": "Layout must be 'top', 'taskbar', or 'taskbar-top'."}
+                valid_layouts = ("top", "taskbar", "taskbar-top", "floating-dock", "classic-bottom", "compact-bottom")
+                if layout not in valid_layouts:
+                    return {"ok": False, "error": f"Layout must be one of: {', '.join(valid_layouts)}."}
                 cfg_dir = get_config_dir()
                 cfg_dir.mkdir(parents=True, exist_ok=True)
+                ini_path = cfg_dir / "settings.ini"
+                ini_lines: list[str] = []
+                replaced = False
+                if ini_path.exists():
+                    for line in ini_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.strip().lower().startswith("panel_layout="):
+                            ini_lines.append(f"panel_layout={layout}")
+                            replaced = True
+                        else:
+                            ini_lines.append(line)
+                if not replaced:
+                    ini_lines.insert(0, f"panel_layout={layout}")
+                ini_path.write_text("\n".join(ini_lines) + "\n", encoding="utf-8")
                 (cfg_dir / "panel_layout").write_text(layout + "\n", encoding="utf-8")
-                return {"ok": True, "layout": layout, "note": "Saved panel_layout."}
+                panel_win = get_root_window_prop_win(disp, "_LUNAR_PANEL_WINDOW")
+                if panel_win:
+                    send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 12)
+                return {"ok": True, "layout": layout, "note": "Applied panel layout live."}
             if action == "open_terminal":
-                await asyncio.to_thread(spawn_detached, "x-terminal-emulator || gnome-terminal", None, disp)
-                return {"ok": True, "launched": "terminal"}
+                term_bin = next(
+                    (str(p) for p in (Path(__file__).resolve().parent / "lunar-terminal", Path("/usr/local/bin/lunar-terminal"), Path("/usr/bin/lunar-terminal")) if p.exists()),
+                    shutil.which("lunar-terminal") or "",
+                )
+                if term_bin:
+                    await asyncio.to_thread(spawn_detached, [term_bin], None, disp)
+                else:
+                    await asyncio.to_thread(spawn_detached, "x-terminal-emulator || gnome-terminal", None, disp)
+                return {"ok": True, "launched": term_bin or "terminal"}
             if action == "open_display_settings":
                 tool = "/usr/bin/lunar-displays" if Path("/usr/bin/lunar-displays").exists() else "lunar-displays"
                 await asyncio.to_thread(spawn_detached, [tool], None, disp)
                 return {"ok": True, "launched": "lunar-displays"}
             if action == "open_settings":
-                await asyncio.to_thread(spawn_detached, "XDG_CURRENT_DESKTOP=GNOME gnome-control-center", None, disp)
-                return {"ok": True, "launched": "gnome-control-center"}
+                local_tool = Path(__file__).resolve().parent / "lunar-settings"
+                tool = "/usr/bin/lunar-settings" if Path("/usr/bin/lunar-settings").exists() else str(local_tool)
+                await asyncio.to_thread(spawn_detached, [tool], None, disp)
+                return {"ok": True, "launched": "lunar-settings"}
             if action == "get_system_info":
                 mons = await asyncio.to_thread(parse_monitors, disp)
                 _, mem, _ = await asyncio.to_thread(run_cmd_sync, ["free", "-h"], disp, 2.0)
@@ -1770,7 +1960,21 @@ class LunarLiveDaemon:
                     return {"ok": False, "error": err or "Clipboard empty or xclip failed."}
                 return {"ok": True, "clipboard": out[:2000]}
             if action == "set_clipboard":
-                rc, _, err = await asyncio.to_thread(run_cmd_sync, ["xclip", "-selection", "clipboard"], disp, 2.0, val)
+                def _xclip_set(val_s: str) -> tuple[int, str]:
+                    try:
+                        p = subprocess.Popen(
+                            ["xclip", "-i", "-selection", "clipboard"],
+                            env=sanitize_app_env(disp),
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        p.communicate(val_s.encode("utf-8"), timeout=2.0)
+                        return p.returncode or 0, ""
+                    except Exception as exc:
+                        return 1, str(exc)
+
+                rc, err = await asyncio.to_thread(_xclip_set, val)
                 return {"ok": rc == 0, "error": err} if rc != 0 else {"ok": True, "chars": len(val)}
             if action == "run_command":
                 if not val:
@@ -1849,7 +2053,20 @@ class LunarLiveDaemon:
 
             # Fallback: focus/launch Antigravity desktop IDE and copy prompt to clipboard
             if shutil.which("xclip"):
-                await asyncio.to_thread(run_cmd_sync, ["xclip", "-selection", "clipboard"], disp, 2.0, prompt)
+                def _xclip_prompt(val_s: str) -> None:
+                    try:
+                        p = subprocess.Popen(
+                            ["xclip", "-i", "-selection", "clipboard"],
+                            env=sanitize_app_env(disp),
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        p.communicate(val_s.encode("utf-8"), timeout=2.0)
+                    except Exception:
+                        pass
+
+                await asyncio.to_thread(_xclip_prompt, prompt)
             win = await asyncio.to_thread(resolve_window, "antigravity", disp)
             if win:
                 send_x11_client_message(disp, int(win["id_int"]), "_NET_ACTIVE_WINDOW", 2, 0, propagate_to_root=True)
@@ -1893,6 +2110,207 @@ class LunarLiveDaemon:
                 "recent_tasks": recent,
                 "last_output": last_file,
             }
+
+        def _lunar_script(s_name: str) -> str:
+            for cand in (
+                Path(__file__).resolve().parent / s_name,
+                Path("/usr/local/bin") / s_name,
+                Path("/usr/bin") / s_name,
+            ):
+                if cand.is_file():
+                    return str(cand)
+            return shutil.which(s_name) or s_name
+
+        if name == "background_window_input":
+            lw = _lunar_script("lunar-win")
+            act = str(args.get("action", "")).strip()
+            target = str(args.get("target", "")).strip()
+            if act == "list":
+                rc, out, err = await asyncio.to_thread(run_cmd_sync, [lw, "list"], disp, 4.0)
+                return {"ok": rc == 0, "stdout": out, "error": err}
+            if not target:
+                return {"ok": False, "error": "Missing target window."}
+            if act == "text":
+                cmd = [lw, "type", target, "--", str(args.get("text", ""))]
+            elif act == "key":
+                cmd = [lw, "key", target, str(args.get("key", ""))]
+            elif act == "hold":
+                cmd = [lw, "hold", target, str(args.get("key", "w")), str(float(args.get("hold_seconds", 0.5)))]
+            elif act == "click":
+                cmd = [lw, "click", target, str(int(args.get("x", 100))), str(int(args.get("y", 100))), "--button", str(int(args.get("button", 1)))]
+            else:
+                return {"ok": False, "error": f"Unknown background_window_input action '{act}'"}
+            rc, out, err = await asyncio.to_thread(run_cmd_sync, cmd, disp, 8.0)
+            return {"ok": rc == 0, "stdout": out, "error": err}
+
+        if name == "live_wallpaper_control":
+            lwp = _lunar_script("lunar-live-wallpaper")
+            act = str(args.get("action", "status")).strip()
+            if act == "list":
+                rc, out, err = await asyncio.to_thread(run_cmd_sync, [lwp, "list", "--json"], disp, 4.0)
+                try:
+                    return {"ok": rc == 0, "wallpapers": json.loads(out)}
+                except Exception:
+                    return {"ok": rc == 0, "output": out, "error": err}
+            if act == "status":
+                rc, out, err = await asyncio.to_thread(run_cmd_sync, [lwp, "status", "--json"], disp, 4.0)
+                try:
+                    return {"ok": rc == 0, **json.loads(out)}
+                except Exception:
+                    return {"ok": rc == 0, "output": out, "error": err}
+            cmd = [lwp, act]
+            if act == "start":
+                src = str(args.get("source", "")).strip()
+                if src:
+                    cmd.append(src)
+            rc, out, err = await asyncio.to_thread(run_cmd_sync, cmd, disp, 6.0)
+            return {"ok": rc == 0, "output": out, "error": err}
+
+        if name == "capture_control":
+            cap_tool = _lunar_script("lunar-capture")
+            act = str(args.get("action", "screen")).strip()
+            await asyncio.to_thread(spawn_detached, [cap_tool, act], None, disp)
+            return {"ok": True, "capture_action": act}
+
+        if name == "background_apps":
+            act = str(args.get("action", "list")).strip()
+            if act == "list":
+                uid = os.getuid()
+                rc, out, _ = await asyncio.to_thread(
+                    run_cmd_sync, ["ps", "-u", str(uid), "-o", "pid=,comm=,%mem="], disp, 3.0
+                )
+                procs = []
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        procs.append({"pid": int(parts[0]), "name": parts[1], "mem": parts[2] if len(parts) > 2 else ""})
+                return {"ok": True, "processes": procs[:40]}
+            sig = signal.SIGKILL if args.get("force") else signal.SIGTERM
+            pid_arg = args.get("pid")
+            killed = []
+            if pid_arg:
+                try:
+                    os.kill(int(pid_arg), sig)
+                    killed.append(int(pid_arg))
+                except OSError as exc:
+                    return {"ok": False, "error": str(exc)}
+            elif args.get("name"):
+                nm = str(args["name"]).strip().lower()
+                if not nm:
+                    return {"ok": False, "error": "Missing process name."}
+                protected = {"lunar-wm", "lunar-panel", "lunar-session", "xorg", "picom", "systemd", "dbus-daemon"}
+                rc, out, _ = await asyncio.to_thread(run_cmd_sync, ["ps", "-u", str(os.getuid()), "-o", "pid=,comm="], disp, 2.0)
+                for line in out.splitlines():
+                    parts = line.split(None, 1)
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        p = int(parts[0])
+                    except ValueError:
+                        continue
+                    comm = parts[1].strip().lower()
+                    if p == os.getpid() or comm in protected:
+                        continue
+                    if comm == nm or (len(nm) >= 3 and nm in comm):
+                        try:
+                            os.kill(p, sig)
+                            killed.append(p)
+                        except OSError:
+                            pass
+            return {"ok": True, "killed": killed}
+
+        if name == "lunar_settings_control":
+            act = str(args.get("action", "get")).strip()
+            ini = get_config_dir() / "settings.ini"
+            raw_lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines() if ini.is_file() else []
+            vals: dict[str, str] = {}
+            for ln in raw_lines:
+                s = ln.strip()
+                if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                    continue
+                rk, rv = s.split("=", 1)
+                vals[rk.strip().lower()] = rv.strip()
+            k = str(args.get("key", "")).strip()
+            k_low = k.lower()
+            if act == "get":
+                if k:
+                    return {"ok": True, "key": k, "value": vals.get(k_low, "")}
+                return {"ok": True, "settings": vals}
+            v = str(args.get("value", "")).strip()
+            if not k:
+                return {"ok": False, "error": "Missing settings key."}
+            ini.parent.mkdir(parents=True, exist_ok=True)
+            out_lines: list[str] = []
+            replaced = False
+            for ln in raw_lines:
+                s = ln.strip()
+                if s and not s.startswith(("#", ";", "[")) and "=" in s and s.split("=", 1)[0].strip().lower() == k_low:
+                    out_lines.append(f"{k_low}={v}")
+                    replaced = True
+                    continue
+                out_lines.append(ln)
+            if not replaced:
+                out_lines.append(f"{k_low}={v}")
+            tmp = ini.with_name(f"{ini.name}.tmp.{os.getpid()}")
+            tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            os.replace(tmp, ini)
+            if k_low == "panel_layout":
+                (ini.parent / "panel_layout").write_text(v + "\n", encoding="utf-8")
+            panel_win = get_root_window_prop_win(disp, "_LUNAR_PANEL_WINDOW")
+            if panel_win:
+                send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 12)
+            send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 6, 0, propagate_to_root=True)
+            return {"ok": True, "key": k_low, "value": v}
+
+        if name == "desktop_files":
+            desk = Path.home() / "Desktop"
+            desk.mkdir(parents=True, exist_ok=True)
+            act = str(args.get("action", "list")).strip()
+            if act == "list":
+                items = [{"name": p.name, "is_dir": p.is_dir()} for p in sorted(desk.iterdir())[:40]]
+                return {"ok": True, "desktop": str(desk), "items": items}
+            fname = Path(str(args.get("name", "Untitled")).strip() or "Untitled").name
+            if not fname or fname in (".", ".."):
+                fname = "Untitled"
+            target_p = desk / fname
+            if act == "create_folder":
+                target_p.mkdir(parents=True, exist_ok=True)
+                return {"ok": True, "created_folder": str(target_p)}
+            if act == "create_file":
+                target_p.write_text(str(args.get("content", "")), encoding="utf-8")
+                return {"ok": True, "created_file": str(target_p)}
+            return {"ok": False, "error": f"Unknown desktop_files action '{act}'"}
+
+        if name == "system_controls":
+            act = str(args.get("action", "")).strip()
+            if act == "notify":
+                ttl = str(args.get("title", "Lunar DE")).strip()
+                msg = str(args.get("message", "")).strip()
+                await asyncio.to_thread(spawn_detached, ["notify-send", ttl, msg], None, disp)
+                return {"ok": True}
+            if act == "lock":
+                await asyncio.to_thread(spawn_detached, ["loginctl", "lock-session"], None, disp)
+                return {"ok": True}
+            if act == "open_testing":
+                await asyncio.to_thread(spawn_detached, [_lunar_script("lunar-settings"), "--page", "testing"], None, disp)
+                return {"ok": True}
+            if act == "open_whats_new":
+                await asyncio.to_thread(spawn_detached, [_lunar_script("lunar-settings"), "--page", "testing", "--latest-only"], None, disp)
+                return {"ok": True}
+            if act == "open_connect":
+                await asyncio.to_thread(spawn_detached, [_lunar_script("lunar-settings"), "--page", "connect"], None, disp)
+                return {"ok": True}
+            if act == "sandbox_start":
+                cmd = [_lunar_script("lunar-sandbox"), "start"]
+                sc = str(args.get("scenario", "")).strip()
+                if sc:
+                    cmd += ["--scenario", sc]
+                rc, out, err = await asyncio.to_thread(run_cmd_sync, cmd, disp, 10.0)
+                return {"ok": rc == 0, "output": out, "error": err}
+            if act == "sandbox_stop":
+                rc, out, err = await asyncio.to_thread(run_cmd_sync, [_lunar_script("lunar-sandbox"), "stop"], disp, 5.0)
+                return {"ok": rc == 0, "output": out, "error": err}
+            return {"ok": False, "error": f"Unknown system_controls action '{act}'"}
 
         return {"ok": False, "error": f"Unknown tool '{name}'"}
 
@@ -2062,7 +2480,10 @@ class LunarLiveDaemon:
 
         async def run_and_reply_tools(fcs: list[dict[str, Any]]) -> None:
             async def _one(fc: dict[str, Any]) -> dict[str, Any]:
-                res = await self.execute_tool_call_async(fc.get("name", ""), fc.get("args", {}) or {})
+                try:
+                    res = await self.execute_tool_call_async(fc.get("name", ""), fc.get("args", {}) or {})
+                except Exception as exc:
+                    res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 return {
                     "id": fc.get("id", ""),
                     "name": fc.get("name", ""),
@@ -2151,7 +2572,10 @@ class LunarLiveDaemon:
         try:
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             self.stop_live_flag = True
-            audio_out_q.put_nowait(None)
+            try:
+                audio_out_q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -2169,6 +2593,16 @@ class LunarLiveDaemon:
                 try:
                     p.terminate()
                 except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(p.wait(), timeout=0.8)
+                except asyncio.TimeoutError:
+                    try:
+                        p.kill()
+                        await p.wait()
+                    except Exception:
+                        pass
+                except Exception:
                     pass
             try:
                 await ws.close()
@@ -2208,7 +2642,7 @@ class LunarLiveDaemon:
             if self.status != "idle":
                 self.status = "idle"
             self.sync_state()
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.25)
 
 
 def main() -> int:

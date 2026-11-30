@@ -22,6 +22,12 @@ else
     LUNAR_WM="$(command -v lunar-wm || echo /usr/bin/lunar-wm)"
 fi
 
+if [[ -x "${SCRIPT_DIR}/lunar-notify" ]]; then
+    LUNAR_NOTIFY="${SCRIPT_DIR}/lunar-notify"
+else
+    LUNAR_NOTIFY="$(command -v lunar-notify || echo /usr/bin/lunar-notify)"
+fi
+
 unset WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY
 export DESKTOP_SESSION=lunar
 export XDG_SESSION_DESKTOP=lunar
@@ -35,6 +41,9 @@ export ELECTRON_OZONE_PLATFORM_HINT=x11
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
+if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
+    export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+fi
 
 # Ensure xdg-desktop-portal resolves cleanly without gnome.portal fallback timeouts
 PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
@@ -54,7 +63,14 @@ org.freedesktop.impl.portal.Usb=none;
 org.freedesktop.impl.portal.Wallpaper=none;
 EOF
 
-PID_FILE="/tmp/lunar-de-pids.txt"
+UID_TAG="$(id -u)"
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && -w "${XDG_RUNTIME_DIR}" ]]; then
+    export LUNAR_LIVE_TMP_DIR="${XDG_RUNTIME_DIR}"
+else
+    export LUNAR_LIVE_TMP_DIR="/tmp/lunar-de-${UID_TAG}"
+    mkdir -p -m 700 "${LUNAR_LIVE_TMP_DIR}"
+fi
+PID_FILE="/tmp/lunar-de-pids-${UID_TAG}.txt"
 : > "${PID_FILE}"
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -65,7 +81,9 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user import-environment \
         DISPLAY XAUTHORITY LANG LC_ALL DESKTOP_SESSION XDG_SESSION_DESKTOP \
         XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-        GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
+        SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
+        GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
+        ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
         2>/dev/null || true
 fi
 
@@ -74,7 +92,8 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         DISPLAY XAUTHORITY LANG LC_ALL DESKTOP_SESSION XDG_SESSION_DESKTOP \
         XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
         SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
-        GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
+        GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
+        ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
         2>/dev/null || true
 fi
 
@@ -120,19 +139,74 @@ if len(mons) >= 2:
 EOF
 fi
 
-if command -v picom >/dev/null 2>&1 && [[ -f "${SHARE_DIR}/config/picom.conf" ]]; then
-    if ! picom --config "${SHARE_DIR}/config/picom.conf" --backend glx --vsync </dev/null >/tmp/lunar-picom.log 2>&1 & then
-        picom --config "${SHARE_DIR}/config/picom.conf" </dev/null >/tmp/lunar-picom.log 2>&1 &
+start_picom() {
+    local conf="$1"
+    local pid=""
+    picom --config "${conf}" </dev/null >"/tmp/lunar-picom-${UID_TAG}.log" 2>&1 &
+    pid=$!
+    sleep 0.25
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        picom --config "${conf}" --backend xrender --no-vsync </dev/null >"/tmp/lunar-picom-${UID_TAG}.log" 2>&1 &
+        pid=$!
+        sleep 0.15
     fi
-    echo "$!" >> "${PID_FILE}"
+    if kill -0 "${pid}" 2>/dev/null; then
+        echo "${pid}" >> "${PID_FILE}"
+    fi
+}
+
+if command -v picom >/dev/null 2>&1 && [[ -f "${SHARE_DIR}/config/picom.conf" ]]; then
+    start_picom "${SHARE_DIR}/config/picom.conf"
 fi
 
 if command -v python3 >/dev/null 2>&1 && [[ -f "${SHARE_DIR}/scripts/lunar_live.py" ]]; then
-    python3 "${SHARE_DIR}/scripts/lunar_live.py" </dev/null >/tmp/lunar-live.log 2>&1 &
+    python3 "${SHARE_DIR}/scripts/lunar_live.py" </dev/null >"/tmp/lunar-live-${UID_TAG}.log" 2>&1 &
     echo "$!" >> "${PID_FILE}"
 fi
 
-"${LUNAR_PANEL}" </dev/null >/tmp/lunar-panel.log 2>&1 &
+if [[ -x "${LUNAR_NOTIFY}" ]]; then
+    "${LUNAR_NOTIFY}" </dev/null >"/tmp/lunar-notify-${UID_TAG}.log" 2>&1 &
+    echo "$!" >> "${PID_FILE}"
+fi
+
+"${LUNAR_PANEL}" </dev/null >"/tmp/lunar-panel-${UID_TAG}.log" 2>&1 &
 echo "$!" >> "${PID_FILE}"
 
-exec "${LUNAR_WM}" >/tmp/lunar-wm.log 2>&1
+TRAY_WATCHER="${SCRIPT_DIR}/lunar-tray-watcher"
+if [[ ! -x "${TRAY_WATCHER}" ]]; then
+    TRAY_WATCHER="$(command -v lunar-tray-watcher || true)"
+fi
+if [[ -n "${TRAY_WATCHER}" && -x "${TRAY_WATCHER}" ]]; then
+    "${TRAY_WATCHER}" </dev/null >"/tmp/lunar-tray-${UID_TAG}.log" 2>&1 &
+    echo "$!" >> "${PID_FILE}"
+fi
+
+CLIP_DAEMON="${SCRIPT_DIR}/lunar-clip"
+if [[ ! -x "${CLIP_DAEMON}" ]]; then
+    CLIP_DAEMON="$(command -v lunar-clip || true)"
+fi
+if [[ -n "${CLIP_DAEMON}" && -x "${CLIP_DAEMON}" ]]; then
+    "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
+    echo "$!" >> "${PID_FILE}"
+fi
+
+LIVE_WP_TOOL="${SCRIPT_DIR}/lunar-live-wallpaper"
+if [[ ! -x "${LIVE_WP_TOOL}" ]]; then
+    LIVE_WP_TOOL="$(command -v lunar-live-wallpaper || true)"
+fi
+if [[ -n "${LIVE_WP_TOOL}" && -x "${LIVE_WP_TOOL}" ]]; then
+    (sleep 0.6 && "${LIVE_WP_TOOL}" autostart) </dev/null >"/tmp/lunar-live-wallpaper-autostart-${UID_TAG}.log" 2>&1 &
+fi
+
+CONNECT_TOOL="${SCRIPT_DIR}/lunar-connect"
+if [[ ! -x "${CONNECT_TOOL}" ]]; then
+    CONNECT_TOOL="$(command -v lunar-connect || true)"
+fi
+if [[ -n "${CONNECT_TOOL}" && -x "${CONNECT_TOOL}" ]]; then
+    if python3 -c "import os; p=os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'lunar-de','settings.ini'); vals={k.strip().lower():v.strip().lower() for raw in (open(p,encoding='utf-8',errors='ignore').read().splitlines() if os.path.isfile(p) else []) if (s:=raw.strip()) and not s.startswith(('#',';','[')) and '=' in s for k,v in [s.split('=',1)]}; exit(0 if vals.get('connect_enabled') in ('1','true','yes','on') else 1)" 2>/dev/null; then
+        "${CONNECT_TOOL}" daemon </dev/null >"/tmp/lunar-connect-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
+    fi
+fi
+
+exec "${LUNAR_WM}" >"/tmp/lunar-wm-${UID_TAG}.log" 2>&1

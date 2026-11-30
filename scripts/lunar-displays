@@ -128,7 +128,10 @@ class MonitorState:
 
 def parse_xrandr(output: str | None = None) -> list[MonitorState]:
     if output is None:
-        output = subprocess.check_output(["xrandr", "--query"], text=True)
+        try:
+            output = subprocess.check_output(["xrandr", "--query"], text=True, timeout=3.0)
+        except Exception:
+            return []
 
     monitors: list[MonitorState] = []
     current: MonitorState | None = None
@@ -219,9 +222,12 @@ def build_xrandr_command(monitors: list[MonitorState]) -> list[str]:
         if not m.enabled:
             cmd.append("--off")
             continue
-        cmd.extend(["--mode", m.mode])
-        if m.rate > 1.0:
-            cmd.extend(["--rate", f"{m.rate:.2f}"])
+        if m.mode:
+            cmd.extend(["--mode", m.mode])
+            if m.rate > 1.0:
+                cmd.extend(["--rate", f"{m.rate:.2f}"])
+        else:
+            cmd.append("--auto")
         cmd.extend(["--pos", f"{m.x}x{m.y}", "--rotate", m.rotation])
         if m.name == prim_name:
             cmd.append("--primary")

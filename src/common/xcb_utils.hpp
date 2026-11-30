@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <limits.h>
 #include <memory>
@@ -63,12 +65,18 @@ inline constexpr uint32_t kPanelReloadWallpaper        = 6;
 inline constexpr uint32_t kPanelToggleGeminiLive       = 7;
 inline constexpr uint32_t kPanelOpenAppearance         = 8;
 inline constexpr uint32_t kPanelToggleRunDialog        = 9;
+inline constexpr uint32_t kPanelOpenGnomeAppGrid       = 10;
+inline constexpr uint32_t kPanelToggleGnomeAppGrid     = 11;
+inline constexpr uint32_t kPanelReloadSettings         = 12;
+inline constexpr uint32_t kPanelToggleBackgroundApps   = 13;
+inline constexpr uint32_t kPanelToggleNotifications    = 14;
 
 inline constexpr uint32_t kWmExit                      = 1;
 inline constexpr uint32_t kWmReloadWallpaper           = 2;
 inline constexpr uint32_t kWmToggleMinimize            = 3;
 inline constexpr uint32_t kWmReloadDesktopIcons        = 4;
 inline constexpr uint32_t kWmRestart                   = 5;
+inline constexpr uint32_t kWmReloadSettings            = 6;
 } // namespace ipc
 
 inline std::string resolve_self_exe_path(const char* fallback) {
@@ -88,6 +96,11 @@ inline std::string resolve_self_exe_path(const char* fallback) {
     return fallback ? std::string(fallback) : std::string{};
 }
 
+inline bool has_nvidia_gpu() noexcept {
+    return access("/dev/nvidiactl", F_OK) == 0 ||
+           access("/sys/module/nvidia", F_OK) == 0;
+}
+
 inline void prepare_x11_app_env() {
     unsetenv("WAYLAND_DISPLAY");
     unsetenv("SESSION_MANAGER");
@@ -99,12 +112,17 @@ inline void prepare_x11_app_env() {
     setenv("GDK_BACKEND", "x11", 1);
     setenv("QT_QPA_PLATFORM", "xcb", 1);
     setenv("SDL_VIDEODRIVER", "x11", 1);
+    setenv("SDL_VIDEO_DRIVER", "x11", 1);
+    setenv("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1", 1);
     setenv("CLUTTER_BACKEND", "x11", 1);
     setenv("ELECTRON_OZONE_PLATFORM_HINT", "x11", 1);
     setenv("GTK_USE_PORTAL", "0", 1);
     unsetenv("GIO_USE_VFS");
     setenv("NO_AT_BRIDGE", "1", 1);
     setenv("GTK_A11Y", "none", 1);
+    if (has_nvidia_gpu()) {
+        setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+    }
     setenv("XDG_CURRENT_DESKTOP", "Lunar", 1);
 }
 
@@ -195,6 +213,31 @@ inline xcb_atom_t intern_atom(xcb_connection_t* conn, const char* name, bool onl
                                   static_cast<uint16_t>(std::char_traits<char>::length(name)), name);
     UniqueMalloc<xcb_intern_atom_reply_t> reply(xcb_intern_atom_reply(conn, cookie, nullptr));
     return reply ? reply->atom : static_cast<xcb_atom_t>(XCB_ATOM_NONE);
+}
+
+inline bool is_compositor_active(xcb_connection_t* conn, int screen_idx) {
+    if (!conn || screen_idx < 0) return false;
+    char atom_name[32]{};
+    std::snprintf(atom_name, sizeof(atom_name), "_NET_WM_CM_S%d", screen_idx);
+    const xcb_atom_t cm_atom = intern_atom(conn, atom_name, false);
+    if (cm_atom == XCB_ATOM_NONE) return false;
+    auto cookie = xcb_get_selection_owner(conn, cm_atom);
+    UniqueMalloc<xcb_get_selection_owner_reply_t> reply(
+        xcb_get_selection_owner_reply(conn, cookie, nullptr));
+    return reply && reply->owner != XCB_WINDOW_NONE;
+}
+
+inline void set_window_opacity(xcb_connection_t* conn, xcb_atom_t opacity_atom,
+                               xcb_window_t win, float opacity) {
+    if (!conn || opacity_atom == XCB_ATOM_NONE || win == XCB_WINDOW_NONE) return;
+    if (opacity >= 0.999f) {
+        xcb_delete_property(conn, win, opacity_atom);
+        return;
+    }
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    const uint32_t val = static_cast<uint32_t>(static_cast<double>(clamped) * 4294967295.0);
+    xcb_change_property(conn, XCB_PROP_MODE_REPLACE, win, opacity_atom,
+                        XCB_ATOM_CARDINAL, 32, 1, &val);
 }
 
 inline uint16_t detect_numlock_mask(xcb_connection_t* conn, xcb_keycode_t numlock_keycode) {
@@ -312,6 +355,65 @@ inline void apply_rounded_shape(xcb_connection_t* conn, xcb_window_t win,
     shape_mask_fn(conn, kShapeSet, kShapeBounding, win, offset, offset, mask);
     xcb_free_gc(conn, gc);
     xcb_free_pixmap(conn, mask);
+}
+
+inline xcb_visualid_t find_argb32_visual(xcb_connection_t* conn, const xcb_screen_t* screen) {
+    if (!conn || !screen) return XCB_NONE;
+    xcb_depth_iterator_t depth_it = xcb_screen_allowed_depths_iterator(screen);
+    for (; depth_it.rem; xcb_depth_next(&depth_it)) {
+        if (depth_it.data->depth != 32) continue;
+        xcb_visualtype_iterator_t vis_it = xcb_depth_visuals_iterator(depth_it.data);
+        for (; vis_it.rem; xcb_visualtype_next(&vis_it)) {
+            if (vis_it.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR) {
+                return vis_it.data->visual_id;
+            }
+        }
+    }
+    return XCB_NONE;
+}
+
+inline void set_window_input_passthrough(xcb_connection_t* conn, xcb_window_t win, bool passthrough) {
+    if (!conn || win == XCB_WINDOW_NONE) return;
+    using ShapeRectanglesFn = xcb_void_cookie_t (*)(
+        xcb_connection_t*, uint8_t, uint8_t, uint8_t, xcb_window_t,
+        int16_t, int16_t, uint32_t, const xcb_rectangle_t*);
+    using ShapeMaskFn = xcb_void_cookie_t (*)(
+        xcb_connection_t*, uint8_t, uint8_t, xcb_window_t, int16_t, int16_t, xcb_pixmap_t);
+    static void* shape_handle = dlopen("libxcb-shape.so.0", RTLD_LAZY | RTLD_LOCAL);
+    static auto shape_rects_fn = shape_handle
+        ? reinterpret_cast<ShapeRectanglesFn>(dlsym(shape_handle, "xcb_shape_rectangles"))
+        : nullptr;
+    static auto shape_mask_fn = shape_handle
+        ? reinterpret_cast<ShapeMaskFn>(dlsym(shape_handle, "xcb_shape_mask"))
+        : nullptr;
+
+    constexpr uint8_t kShapeSet = 0;
+    constexpr uint8_t kShapeInput = 2;
+    if (passthrough) {
+        if (shape_rects_fn) {
+            shape_rects_fn(conn, kShapeSet, kShapeInput, 0, win, 0, 0, 0, nullptr);
+        }
+    } else if (shape_mask_fn) {
+        shape_mask_fn(conn, kShapeSet, kShapeInput, win, 0, 0, XCB_PIXMAP_NONE);
+    }
+}
+
+inline void set_window_bounding_rects(xcb_connection_t* conn, xcb_window_t win,
+                                      const std::vector<xcb_rectangle_t>& rects) {
+    if (!conn || win == XCB_WINDOW_NONE) return;
+    using ShapeRectanglesFn = xcb_void_cookie_t (*)(
+        xcb_connection_t*, uint8_t, uint8_t, uint8_t, xcb_window_t,
+        int16_t, int16_t, uint32_t, const xcb_rectangle_t*);
+    static void* shape_handle = dlopen("libxcb-shape.so.0", RTLD_LAZY | RTLD_LOCAL);
+    static auto shape_rects_fn = shape_handle
+        ? reinterpret_cast<ShapeRectanglesFn>(dlsym(shape_handle, "xcb_shape_rectangles"))
+        : nullptr;
+    if (!shape_rects_fn) return;
+    constexpr uint8_t kShapeSet = 0;
+    constexpr uint8_t kShapeBounding = 0;
+    shape_rects_fn(conn, kShapeSet, kShapeBounding, 0, win, 0, 0,
+                   static_cast<uint32_t>(rects.size()),
+                   rects.empty() ? nullptr : rects.data());
 }
 
 } // namespace lunar

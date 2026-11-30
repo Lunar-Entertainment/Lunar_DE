@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""Lunar Terminal — Custom translucent GTK3 + VTE 2.91 terminal skin for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+THEMES: dict[str, dict[str, Any]] = {
+    "midnight": {
+        "label": "Midnight",
+        "bg": "#090d18",
+        "header": "#0f1526",
+        "fg": "#e2e8f0",
+        "accent": "#38bdf8",
+        "palette": [
+            "#0f172a", "#f87171", "#34d399", "#fbbf24",
+            "#60a5fa", "#c084fc", "#22d3ee", "#cbd5e1",
+            "#475569", "#fca5a5", "#6ee7b7", "#fde68a",
+            "#93c5fd", "#d8b4fe", "#67e8f9", "#f8fafc",
+        ],
+    },
+    "aurora": {
+        "label": "Aurora",
+        "bg": "#061311",
+        "header": "#0b1e1b",
+        "fg": "#d1fae5",
+        "accent": "#10b981",
+        "palette": [
+            "#0b1d1a", "#fb7185", "#34d399", "#fcd34d",
+            "#38bdf8", "#a78bfa", "#2dd4bf", "#a7f3d0",
+            "#365e57", "#fda4af", "#6ee7b7", "#fde68a",
+            "#7dd3fc", "#c4b5fd", "#5eead4", "#ecfdf5",
+        ],
+    },
+    "cyber": {
+        "label": "Cyber",
+        "bg": "#0e0617",
+        "header": "#180b28",
+        "fg": "#f5d0fe",
+        "accent": "#ec4899",
+        "palette": [
+            "#1a0b2e", "#f43f5e", "#22c55e", "#facc15",
+            "#38bdf8", "#ec4899", "#06b6d4", "#e9d5ff",
+            "#581c87", "#fb7185", "#4ade80", "#fde047",
+            "#7dd3fc", "#f472b6", "#67e8f9", "#fdf4ff",
+        ],
+    },
+    "solar": {
+        "label": "Solar",
+        "bg": "#120a05",
+        "header": "#1f1208",
+        "fg": "#fef3c7",
+        "accent": "#f59e0b",
+        "palette": [
+            "#1c1108", "#ef4444", "#84cc16", "#f59e0b",
+            "#38bdf8", "#fb923c", "#2dd4bf", "#fde68a",
+            "#573b22", "#f87171", "#a3e635", "#fbbf24",
+            "#7dd3fc", "#fdba74", "#5eead4", "#fffbeb",
+        ],
+    },
+    "frost": {
+        "label": "Frost",
+        "bg": "#0a1220",
+        "header": "#111d33",
+        "fg": "#e0f2fe",
+        "accent": "#60a5fa",
+        "palette": [
+            "#0f1c30", "#f87171", "#4ade80", "#facc15",
+            "#60a5fa", "#a78bfa", "#38bdf8", "#bae6fd",
+            "#3b5278", "#fca5a5", "#86efac", "#fde047",
+            "#93c5fd", "#c4b5fd", "#7dd3fc", "#f0f9ff",
+        ],
+    },
+}
+
+
+def settings_ini_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de" / "settings.ini"
+
+
+def load_terminal_prefs() -> tuple[str, int]:
+    p = settings_ini_path()
+    theme = "midnight"
+    opacity = 92
+    if p.is_file():
+        try:
+            for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip().lower()
+                v = v.strip()
+                if k == "terminal_theme":
+                    t = v.lower()
+                    if t in THEMES:
+                        theme = t
+                elif k == "terminal_opacity":
+                    try:
+                        opacity = max(55, min(100, int(v)))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+    return theme, opacity
+
+
+def save_terminal_prefs(theme: str, opacity: int) -> None:
+    p = settings_ini_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    clean_theme = theme if theme in THEMES else "midnight"
+    clean_opacity = str(max(55, min(100, int(opacity))))
+    lines: list[str] = []
+    if p.is_file():
+        try:
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            lines = []
+    found_theme = False
+    found_opacity = False
+    out_lines: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if s and not s.startswith(("#", ";", "[")) and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            if k == "terminal_theme":
+                out_lines.append(f"terminal_theme={clean_theme}")
+                found_theme = True
+                continue
+            if k == "terminal_opacity":
+                out_lines.append(f"terminal_opacity={clean_opacity}")
+                found_opacity = True
+                continue
+        out_lines.append(raw)
+    if not found_theme:
+        out_lines.append(f"terminal_theme={clean_theme}")
+    if not found_opacity:
+        out_lines.append(f"terminal_opacity={clean_opacity}")
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def find_rc_script() -> Path | None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "config" / "lunar-terminal-rc.sh",
+        Path("/usr/share/lunar-de/config/lunar-terminal-rc.sh"),
+        Path("/usr/local/share/lunar-de/config/lunar-terminal-rc.sh"),
+        Path("/etc/lunar-de/lunar-terminal-rc.sh"),
+        Path("/home/lunar/Lunar_DE/config/lunar-terminal-rc.sh"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_luna_shell() -> str | None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "build" / "luna",
+        here.parent.parent / "build" / "third_party" / "luna" / "luna",
+        here.parent / "luna",
+        Path("/usr/bin/luna"),
+        Path("/usr/local/bin/luna"),
+    ]
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = shutil.which("luna")
+    return found if found and os.access(found, os.X_OK) else None
+
+
+def resolve_default_shell(override: str | None = None) -> str:
+    pref = (override or "").strip()
+    if not pref:
+        p = settings_ini_path()
+        if p.is_file():
+            try:
+                for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = raw.strip()
+                    if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip().lower() == "terminal_shell":
+                        pref = v.strip()
+                        break
+            except Exception:
+                pass
+    low = pref.lower()
+    if low in ("", "luna", "auto"):
+        luna_bin = find_luna_shell()
+        if luna_bin:
+            return luna_bin
+        return os.environ.get("SHELL") or "/bin/bash"
+    if low == "bash":
+        return shutil.which("bash") or "/bin/bash"
+    if Path(pref).is_file() and os.access(pref, os.X_OK):
+        return pref
+    found = shutil.which(pref)
+    if found:
+        return found
+    return find_luna_shell() or os.environ.get("SHELL") or "/bin/bash"
+
+
+def sync_luna_shell_theme(theme_key: str) -> None:
+    """Keep ~/.config/lunar-de/shell_theme in sync with Lunar Terminal skin for Luna's truecolor prompt."""
+    spec = THEMES.get(theme_key, THEMES["midnight"])
+    out = settings_ini_path().parent / "shell_theme"
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        err_col = spec["palette"][1] if len(spec.get("palette", [])) > 1 else "#f87171"
+        muted_col = spec["palette"][7] if len(spec.get("palette", [])) > 7 else "#9ca3af"
+        content = (
+            f"accent={spec['accent'].lstrip('#')}\n"
+            f"text_primary={spec['fg'].lstrip('#')}\n"
+            f"text_muted={muted_col.lstrip('#')}\n"
+            f"error={err_col.lstrip('#')}\n"
+        )
+        out.write_text(content, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def apply_gnome_terminal_skin(theme_key: str, opacity: int) -> bool:
+    """Optionally apply the chosen Lunar skin colors to GNOME Terminal default profile."""
+    gsettings = shutil.which("gsettings")
+    if not gsettings:
+        return False
+    spec = THEMES.get(theme_key, THEMES["midnight"])
+    try:
+        res = subprocess.run(
+            [gsettings, "get", "org.gnome.Terminal.ProfilesList", "default"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return False
+        prof_id = res.stdout.strip().strip("'\"")
+        if not prof_id:
+            return False
+        schema_path = f"org.gnome.Terminal.Legacy.Profile:/org/gnome/terminal/legacy/profiles:/:{prof_id}/"
+        pal_str = "[" + ", ".join(f"'{c}'" for c in spec["palette"]) + "]"
+        cmds = [
+            [gsettings, "set", schema_path, "use-theme-colors", "false"],
+            [gsettings, "set", schema_path, "background-color", spec["bg"]],
+            [gsettings, "set", schema_path, "foreground-color", spec["fg"]],
+            [gsettings, "set", schema_path, "palette", pal_str],
+            [gsettings, "set", schema_path, "use-transparent-background", "true" if opacity < 100 else "false"],
+            [gsettings, "set", schema_path, "background-transparency-percent", str(max(0, 100 - opacity))],
+        ]
+        for c in cmds:
+            subprocess.run(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+        return True
+    except Exception:
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lunar DE Custom Skinned Terminal")
+    parser.add_argument("--theme", choices=sorted(THEMES.keys()), help="Skin theme name")
+    parser.add_argument("--opacity", type=int, help="Background opacity 55..100")
+    parser.add_argument("--shell", default=None, help="Shell to run (default: luna; or bash / path)")
+    parser.add_argument("--workdir", default=None, help="Starting working directory")
+    parser.add_argument("-e", "--command", dest="cmd_args", nargs=argparse.REMAINDER, help="Command to execute")
+    parser.add_argument("--apply-gnome-skin", action="store_true", help="Sync skin colors to GNOME Terminal default profile")
+    parser.add_argument("--self-test", action="store_true", help="Verify VTE/GTK imports, themes, and config without opening UI")
+    args = parser.parse_args(argv)
+
+    def_theme, def_opacity = load_terminal_prefs()
+    active_theme = args.theme or def_theme
+    active_opacity = max(55, min(100, args.opacity if args.opacity is not None else def_opacity))
+    active_shell = resolve_default_shell(args.shell)
+
+    if args.self_test:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Vte", "2.91")
+        from gi.repository import Gtk, Vte  # noqa: F401
+        rc = find_rc_script()
+        print(f"lunar-terminal OK: themes={len(THEMES)} theme={active_theme} opacity={active_opacity}% shell={active_shell} rc={rc}")
+        return 0
+
+    if args.apply_gnome_skin:
+        ok = apply_gnome_terminal_skin(active_theme, active_opacity)
+        print("Applied Lunar skin to GNOME Terminal" if ok else "GNOME Terminal profile unavailable")
+        if args.theme and not args.cmd_args:
+            save_terminal_prefs(active_theme, active_opacity)
+        return 0
+
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Gdk, GLib, Gtk, Pango, Vte
+
+    state = {
+        "theme": active_theme,
+        "opacity": active_opacity,
+        "font_pt": 11,
+        "save_prefs": (args.theme is not None or args.opacity is not None),
+    }
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_title("Lunar Terminal")
+    win.set_role("lunar-terminal")
+    win.set_default_size(880, 560)
+    win.set_app_paintable(True)
+
+    screen = win.get_screen()
+    if screen is not None:
+        vis = screen.get_rgba_visual()
+        if vis is not None:
+            win.set_visual(vis)
+
+    root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    root_box.get_style_context().add_class("lunar-term-root")
+    win.add(root_box)
+
+    # Compact skin toolbar header
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    header.set_margin_top(6)
+    header.set_margin_bottom(6)
+    header.set_margin_start(10)
+    header.set_margin_end(10)
+    header.get_style_context().add_class("lunar-term-bar")
+
+    brand = Gtk.Label(label="❯ Lunar Terminal")
+    brand.get_style_context().add_class("lunar-term-brand")
+    header.pack_start(brand, False, False, 4)
+
+    theme_buttons: dict[str, Gtk.Button] = {}
+    for key, spec in THEMES.items():
+        b = Gtk.Button(label=spec["label"])
+        b.set_can_focus(False)
+        b.get_style_context().add_class("lunar-skin-pill")
+        header.pack_start(b, False, False, 0)
+        theme_buttons[key] = b
+
+    spacer = Gtk.Box()
+    header.pack_start(spacer, True, True, 0)
+
+    op_label = Gtk.Label(label=f"{state['opacity']}%")
+    op_label.get_style_context().add_class("lunar-op-lbl")
+
+    op_minus = Gtk.Button(label="◐-")
+    op_minus.set_can_focus(False)
+    op_minus.set_tooltip_text("More transparent")
+    op_minus.get_style_context().add_class("lunar-tool-btn")
+
+    op_plus = Gtk.Button(label="●+")
+    op_plus.set_can_focus(False)
+    op_plus.set_tooltip_text("More opaque")
+    op_plus.get_style_context().add_class("lunar-tool-btn")
+
+    new_tab_btn = Gtk.Button(label="+ Tab")
+    new_tab_btn.set_can_focus(False)
+    new_tab_btn.get_style_context().add_class("lunar-add-btn")
+
+    header.pack_start(op_minus, False, False, 0)
+    header.pack_start(op_label, False, False, 2)
+    header.pack_start(op_plus, False, False, 0)
+    header.pack_start(new_tab_btn, False, False, 4)
+    root_box.pack_start(header, False, False, 0)
+
+    notebook = Gtk.Notebook()
+    notebook.set_scrollable(True)
+    notebook.set_show_border(False)
+    notebook.set_show_tabs(False)
+    notebook.get_style_context().add_class("lunar-term-nb")
+    root_box.pack_start(notebook, True, True, 0)
+
+    css_provider = Gtk.CssProvider()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    terminals: list[Vte.Terminal] = []
+
+    def parse_rgba(hex_color: str, alpha: float = 1.0) -> Gdk.RGBA:
+        rgba = Gdk.RGBA()
+        rgba.parse(hex_color)
+        rgba.alpha = alpha
+        return rgba
+
+    def update_tab_bar_visibility() -> None:
+        notebook.set_show_tabs(notebook.get_n_pages() > 1)
+
+    def apply_theme_all() -> None:
+        spec = THEMES[state["theme"]]
+        alpha = max(0.55, min(1.0, state["opacity"] / 100.0))
+        op_label.set_text(f"{state['opacity']}%")
+
+        css = f"""
+        .lunar-term-root {{
+            background-color: transparent;
+        }}
+        .lunar-term-bar {{
+            background-color: {spec['header']};
+            border-bottom: 1px solid rgba(255,255,255,0.09);
+            padding: 2px 4px;
+        }}
+        .lunar-term-brand {{
+            color: {spec['accent']};
+            font-weight: 700;
+            font-size: 12px;
+        }}
+        .lunar-op-lbl {{
+            color: #94a3b8;
+            font-size: 11px;
+            min-width: 34px;
+        }}
+        .lunar-skin-pill, .lunar-tool-btn, .lunar-add-btn {{
+            background-image: none;
+            background-color: rgba(255,255,255,0.06);
+            color: #cbd5e1;
+            border: 1px solid rgba(255,255,255,0.10);
+            border-radius: 6px;
+            padding: 2px 8px;
+            min-height: 22px;
+            font-size: 11px;
+            box-shadow: none;
+        }}
+        .lunar-skin-pill:hover, .lunar-tool-btn:hover, .lunar-add-btn:hover {{
+            background-color: rgba(255,255,255,0.14);
+            color: #ffffff;
+        }}
+        .lunar-skin-pill-active {{
+            background-color: {spec['accent']};
+            color: #060913;
+            font-weight: 700;
+            border-color: {spec['accent']};
+        }}
+        .lunar-term-nb, .lunar-term-nb header {{
+            background-color: {spec['header']};
+            border: none;
+        }}
+        .lunar-term-nb tab {{
+            background-color: rgba(255,255,255,0.04);
+            color: #94a3b8;
+            padding: 3px 10px;
+            border: none;
+        }}
+        .lunar-term-nb tab:checked {{
+            background-color: rgba(255,255,255,0.12);
+            color: #f8fafc;
+            border-bottom: 2px solid {spec['accent']};
+        }}
+        """
+        css_provider.load_from_data(css.encode("utf-8"))
+
+        for k, b in theme_buttons.items():
+            sc = b.get_style_context()
+            if k == state["theme"]:
+                sc.add_class("lunar-skin-pill-active")
+            else:
+                sc.remove_class("lunar-skin-pill-active")
+
+        fg = parse_rgba(spec["fg"], 1.0)
+        bg = parse_rgba(spec["bg"], alpha)
+        cursor_bg = parse_rgba(spec["accent"], 1.0)
+        pal = [parse_rgba(c, 1.0) for c in spec["palette"]]
+        font_desc = Pango.FontDescription(f"Monospace {state['font_pt']}")
+        sync_luna_shell_theme(state["theme"])
+        for term in list(terminals):
+            try:
+                term.set_colors(fg, bg, pal)
+                term.set_color_cursor(cursor_bg)
+                term.set_font(font_desc)
+            except Exception:
+                pass
+
+    def build_spawn_argv(initial_cmd: list[str] | None = None) -> tuple[list[str], list[str]]:
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["LUNAR_TERMINAL"] = "1"
+        env["LUNAR_TERMINAL_THEME"] = state["theme"]
+        env["LUNAR_SHELL"] = active_shell
+        if not initial_cmd:
+            env["SHELL"] = active_shell
+        envp = [f"{k}={v}" for k, v in env.items()]
+
+        if initial_cmd:
+            return initial_cmd, envp
+
+        shell = active_shell
+        rc = find_rc_script()
+        if Path(shell).name == "bash" and rc is not None:
+            return [shell, "--rcfile", str(rc), "-i"], envp
+        return [shell], envp
+
+    def close_page_widget(scroll: Gtk.ScrolledWindow, term: Vte.Terminal) -> None:
+        if term in terminals:
+            terminals.remove(term)
+        idx = notebook.page_num(scroll)
+        if idx >= 0:
+            notebook.remove_page(idx)
+        update_tab_bar_visibility()
+        if notebook.get_n_pages() == 0:
+            Gtk.main_quit()
+
+    def add_tab(initial_cmd: list[str] | None = None) -> None:
+        prev_term = current_term()
+        term = Vte.Terminal()
+        term.set_scrollback_lines(10000)
+        term.set_cursor_blink_mode(Vte.CursorBlinkMode.ON)
+        term.set_mouse_autohide(True)
+        term.set_audible_bell(False)
+        terminals.append(term)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(term)
+
+        tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_lbl = Gtk.Label(label=f"Shell {notebook.get_n_pages() + 1}")
+        close_btn = Gtk.Button(label="×")
+        close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        close_btn.set_can_focus(False)
+        close_btn.connect("clicked", lambda *_: close_page_widget(scroll, term))
+        tab_box.pack_start(tab_lbl, False, False, 0)
+        tab_box.pack_start(close_btn, False, False, 0)
+        tab_box.show_all()
+
+        def on_title_changed(_t: Any) -> None:
+            ttl = term.get_window_title() or "Lunar Terminal"
+            tab_lbl.set_text(ttl[:24])
+            if notebook.get_nth_page(notebook.get_current_page()) is scroll:
+                win.set_title(f"{ttl} — Lunar Terminal")
+
+        term.connect("window-title-changed", on_title_changed)
+        term.connect("child-exited", lambda *_: close_page_widget(scroll, term))
+
+        page_idx = notebook.append_page(scroll, tab_box)
+        notebook.show_all()
+        notebook.set_current_page(page_idx)
+        update_tab_bar_visibility()
+        apply_theme_all()
+        term.grab_focus()
+
+        argv_cmd, envp = build_spawn_argv(initial_cmd)
+        wd = args.workdir or os.getcwd()
+        if prev_term is not None and prev_term is not term and not args.workdir:
+            try:
+                uri = prev_term.get_current_directory_uri()
+                if uri and uri.startswith("file://"):
+                    parsed = urllib.parse.urlparse(uri)
+                    cand_wd = urllib.parse.unquote(parsed.path)
+                    if cand_wd and os.path.isdir(cand_wd):
+                        wd = cand_wd
+            except Exception:
+                pass
+        term.spawn_async(
+            Vte.PtyFlags.DEFAULT,
+            wd,
+            argv_cmd,
+            envp,
+            GLib.SpawnFlags.SEARCH_PATH,
+            None,
+            None,
+            -1,
+            None,
+            lambda *_: None,
+        )
+
+    def current_term() -> Vte.Terminal | None:
+        pg = notebook.get_current_page()
+        if pg < 0:
+            return None
+        scr = notebook.get_nth_page(pg)
+        return scr.get_child() if scr is not None else None
+
+    def on_key_press(_w: Any, ev: Any) -> bool:
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        key = Gdk.keyval_name(ev.keyval) or ""
+        low = key.lower()
+        if ctrl and shift and low == "t":
+            add_tab()
+            return True
+        if ctrl and shift and low == "w":
+            pg = notebook.get_current_page()
+            if pg >= 0:
+                scr = notebook.get_nth_page(pg)
+                t = scr.get_child()
+                close_page_widget(scr, t)
+            return True
+        if ctrl and shift and low == "c":
+            t = current_term()
+            if t is not None:
+                t.copy_clipboard_format(Vte.Format.TEXT)
+            return True
+        if ctrl and shift and low == "v":
+            t = current_term()
+            if t is not None:
+                t.paste_clipboard()
+            return True
+        if ctrl and key in ("plus", "equal", "KP_Add"):
+            state["font_pt"] = min(24, state["font_pt"] + 1)
+            apply_theme_all()
+            return True
+        if ctrl and key in ("minus", "KP_Subtract"):
+            state["font_pt"] = max(7, state["font_pt"] - 1)
+            apply_theme_all()
+            return True
+        if ctrl and key == "0":
+            state["font_pt"] = 11
+            apply_theme_all()
+            return True
+        return False
+
+    for k, btn in theme_buttons.items():
+        def on_pick(_b: Any, tk: str = k) -> None:
+            state["theme"] = tk
+            save_terminal_prefs(state["theme"], state["opacity"])
+            apply_theme_all()
+            t = current_term()
+            if t is not None:
+                t.grab_focus()
+        btn.connect("clicked", on_pick)
+
+    def change_opacity(delta: int) -> None:
+        state["opacity"] = max(55, min(100, state["opacity"] + delta))
+        save_terminal_prefs(state["theme"], state["opacity"])
+        apply_theme_all()
+        t = current_term()
+        if t is not None:
+            t.grab_focus()
+
+    op_minus.connect("clicked", lambda *_: change_opacity(-5))
+    op_plus.connect("clicked", lambda *_: change_opacity(+5))
+    new_tab_btn.connect("clicked", lambda *_: add_tab())
+    win.connect("key-press-event", on_key_press)
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+
+    if state["save_prefs"]:
+        save_terminal_prefs(state["theme"], state["opacity"])
+
+    win.show_all()
+    init_cmd = list(args.cmd_args) if args.cmd_args else None
+    if init_cmd and init_cmd[0] == "--":
+        init_cmd = init_cmd[1:]
+    add_tab(init_cmd if init_cmd else None)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

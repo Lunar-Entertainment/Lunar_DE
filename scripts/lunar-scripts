@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""lunar-scripts — Per-window background script & macro manager for Lunar DE (powered by lunar-win)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def scripts_db_path() -> Path:
+    return config_dir() / "window_scripts.json"
+
+
+def run_dir() -> Path:
+    d = Path(f"/tmp/lunar-scripts-{os.getuid()}")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def resolve_lunar_win() -> str:
+    here = Path(__file__).resolve().parent / "lunar-win"
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which("lunar-win") or "/usr/bin/lunar-win"
+
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "sober-afk": {
+        "name": "Sober / Roblox Anti-AFK",
+        "target": "sober",
+        "kind": "macro",
+        "script": "hold w 0.12; sleep 1.2; hold s 0.12; sleep 1.2; key space; sleep 4.0",
+        "mode": "auto",
+        "seat": "lunar-sober",
+        "loop": True,
+    },
+    "minecraft-click": {
+        "name": "Minecraft Auto-Click",
+        "target": "minecraft",
+        "kind": "macro",
+        "script": "click 50% 50%; sleep 0.65",
+        "mode": "auto",
+        "seat": "lunar-mc",
+        "loop": True,
+    },
+    "discord-keepalive": {
+        "name": "Discord Keep-Alive",
+        "target": "discord",
+        "kind": "macro",
+        "script": "move 50% 50%; sleep 30",
+        "mode": "auto",
+        "seat": "lunar-discord",
+        "loop": True,
+    },
+}
+
+
+def load_scripts() -> list[dict[str, Any]]:
+    p = scripts_db_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict) and x.get("id")]
+    except Exception:
+        pass
+    return []
+
+
+def save_scripts(items: list[dict[str, Any]]) -> None:
+    p = scripts_db_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(items, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _pid_file(sid: str) -> Path:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "_", sid)
+    return run_dir() / f"{clean}.pid"
+
+
+def _log_file(sid: str) -> Path:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "_", sid)
+    return run_dir() / f"{clean}.log"
+
+
+def get_running_pid(sid: str) -> int:
+    pf = _pid_file(sid)
+    if not pf.is_file():
+        return 0
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+        if pid > 1:
+            os.kill(pid, 0)
+            return pid
+    except Exception:
+        pf.unlink(missing_ok=True)
+    return 0
+
+
+def start_script(item: dict[str, Any]) -> dict[str, Any]:
+    sid = str(item["id"])
+    existing = get_running_pid(sid)
+    if existing:
+        return {"ok": True, "id": sid, "pid": existing, "already_running": True}
+
+    kind = str(item.get("kind", "macro")).lower()
+    target = str(item.get("target", "")).strip()
+    script_text = str(item.get("script", "")).strip()
+    mode = str(item.get("mode", "auto")).strip() or "auto"
+    seat = str(item.get("seat", f"lunar-s-{sid[:6]}")).strip() or f"lunar-s-{sid[:6]}"
+    loop = bool(item.get("loop", True))
+
+    if not script_text:
+        return {"ok": False, "error": "Empty script/macro content"}
+
+    lw = resolve_lunar_win()
+    if kind == "shell":
+        sp = Path(os.path.expanduser(script_text))
+        if sp.is_file():
+            cmd = ["bash", str(sp)]
+        else:
+            cmd = ["bash", "-lc", script_text]
+    else:
+        if not target:
+            return {"ok": False, "error": "Target window is required for macro scripts"}
+        cmd = [lw, "--mode", mode, "--seat", seat, "run", target, script_text]
+        if loop:
+            cmd.append("--loop")
+
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    env["LUNAR_WIN_TARGET"] = target
+    env["LUNAR_WIN_SEAT"] = seat
+    env["LUNAR_WIN_MODE"] = mode
+
+    lf_path = _log_file(sid)
+    with open(lf_path, "wb") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    _pid_file(sid).write_text(f"{proc.pid}\n", encoding="utf-8")
+    return {"ok": True, "id": sid, "pid": proc.pid, "log": str(lf_path)}
+
+
+def stop_script(item: dict[str, Any]) -> dict[str, Any]:
+    sid = str(item["id"])
+    pid = get_running_pid(sid)
+    if pid > 1:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline and get_running_pid(sid):
+            time.sleep(0.05)
+        if get_running_pid(sid):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    _pid_file(sid).unlink(missing_ok=True)
+
+    seat = str(item.get("seat", "")).strip()
+    if seat:
+        subprocess.run(
+            [resolve_lunar_win(), "--seat", seat, "cleanup"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=2.0,
+        )
+    return {"ok": True, "id": sid, "stopped": True}
+
+
+def enrich(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for it in items:
+        pid = get_running_pid(str(it["id"]))
+        cp = dict(it)
+        cp["running"] = pid > 0
+        cp["pid"] = pid
+        cp["log"] = str(_log_file(str(it["id"])))
+        out.append(cp)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Lunar DE Per-Window Script & Macro Manager")
+    sub = p.add_subparsers(dest="cmd")
+
+    p_ls = sub.add_parser("list")
+    p_ls.add_argument("--json", action="store_true")
+
+    p_pr = sub.add_parser("presets")
+    p_pr.add_argument("--json", action="store_true")
+
+    p_add = sub.add_parser("add")
+    p_add.add_argument("--name", required=True)
+    p_add.add_argument("--target", default="")
+    p_add.add_argument("--kind", choices=["macro", "shell"], default="macro")
+    p_add.add_argument("--script", required=True)
+    p_add.add_argument("--mode", choices=["auto", "mpx", "gamepad", "sendevent", "focus"], default="auto")
+    p_add.add_argument("--seat", default="")
+    p_add.add_argument("--no-loop", action="store_true")
+
+    p_addp = sub.add_parser("add-preset")
+    p_addp.add_argument("preset", choices=sorted(PRESETS.keys()))
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("id")
+
+    p_st = sub.add_parser("start")
+    p_st.add_argument("id")
+
+    p_sp = sub.add_parser("stop")
+    p_sp.add_argument("id")
+
+    p_tg = sub.add_parser("toggle")
+    p_tg.add_argument("id")
+
+    sub.add_parser("stop-all")
+
+    args = p.parse_args(argv)
+    items = load_scripts()
+
+    if args.cmd == "presets":
+        if args.json:
+            print(json.dumps(PRESETS, indent=2))
+        else:
+            for k, v in PRESETS.items():
+                print(f"{k:18s} [{v['target']}] {v['name']}")
+        return 0
+
+    if args.cmd == "list" or not args.cmd:
+        en = enrich(items)
+        if getattr(args, "json", False):
+            print(json.dumps(en, indent=2))
+        else:
+            if not en:
+                print("No per-window scripts configured.")
+            for it in en:
+                st = f"RUN({it['pid']})" if it["running"] else "STOP"
+                print(f"{it['id']}  {st:10s}  [{it.get('target') or '*'}]  {it.get('name')} ({it.get('kind')})")
+        return 0
+
+    if args.cmd == "add":
+        sid = secrets.token_hex(4)
+        seat = args.seat.strip() or f"lunar-s-{sid}"
+        entry = {
+            "id": sid,
+            "name": args.name.strip(),
+            "target": args.target.strip(),
+            "kind": args.kind,
+            "script": args.script.strip(),
+            "mode": args.mode,
+            "seat": seat,
+            "loop": not args.no_loop,
+        }
+        items.append(entry)
+        save_scripts(items)
+        print(json.dumps({"ok": True, "item": entry}))
+        return 0
+
+    if args.cmd == "add-preset":
+        sid = secrets.token_hex(4)
+        base = dict(PRESETS[args.preset])
+        base["id"] = sid
+        items.append(base)
+        save_scripts(items)
+        print(json.dumps({"ok": True, "item": base}))
+        return 0
+
+    if args.cmd == "stop-all":
+        for it in items:
+            stop_script(it)
+        print(json.dumps({"ok": True, "stopped": len(items)}))
+        return 0
+
+    target_item = next((x for x in items if str(x.get("id")) == getattr(args, "id", "")), None)
+    if target_item is None:
+        print(json.dumps({"ok": False, "error": f"Unknown script id '{getattr(args, 'id', '')}'"}))
+        return 1
+
+    if args.cmd == "remove":
+        stop_script(target_item)
+        items = [x for x in items if str(x.get("id")) != target_item["id"]]
+        save_scripts(items)
+        print(json.dumps({"ok": True, "removed": target_item["id"]}))
+        return 0
+
+    if args.cmd == "start":
+        res = start_script(target_item)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "stop":
+        res = stop_script(target_item)
+        print(json.dumps(res))
+        return 0
+
+    if args.cmd == "toggle":
+        res = stop_script(target_item) if get_running_pid(target_item["id"]) else start_script(target_item)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

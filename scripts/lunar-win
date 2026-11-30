@@ -1,0 +1,3121 @@
+#!/usr/bin/env python3
+"""lunar-win — Per-window background X11 automation & scripting tool for Lunar DE.
+
+Target specific windows (e.g., sober, discord, brave, or an X11 window ID) from
+shell scripts, cron jobs, or AI assistants without interrupting what you are
+doing in your currently focused window (such as Antigravity).
+
+Backends:
+  - mpx (via auto): Creates/uses a secondary XInput2 virtual master seat
+    ("lunar-vseat") with an invisible pointer cursor and independent keyboard
+    focus (XISetFocus) + hardware-level XTestFakeDevice* events (send_event=0).
+    Your core mouse, core modifiers (Shift/Ctrl/Alt), and Antigravity focus
+    stay untouched.
+  - sendevent (automatic fallback for occluded clicks, or --mode sendevent):
+    Dispatches direct XSendEvent packets to the target XID so background windows
+    covered by another window never accidentally receive clicks meant for top.
+  - focus (--mode focus): Briefly activates target, sends core XTest input,
+    then restores prior active window and cursor position.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# X11 / XInput2 / XTest ctypes bindings
+# ---------------------------------------------------------------------------
+
+XA_ATOM = 4
+XA_CARDINAL = 6
+XA_STRING = 31
+XA_WINDOW = 33
+
+CURRENT_TIME = 0
+POINTER_ROOT = 1
+IS_VIEWABLE = 2
+INPUT_OUTPUT = 1
+RETAIN_PERMANENT = 1
+GRAB_MODE_ASYNC = 1
+
+KEY_PRESS = 2
+KEY_RELEASE = 3
+BUTTON_PRESS = 4
+BUTTON_RELEASE = 5
+MOTION_NOTIFY = 6
+ENTER_NOTIFY = 7
+FOCUS_IN = 9
+
+KEY_PRESS_MASK = 1 << 0
+KEY_RELEASE_MASK = 1 << 1
+BUTTON_PRESS_MASK = 1 << 2
+BUTTON_RELEASE_MASK = 1 << 3
+ENTER_WINDOW_MASK = 1 << 4
+POINTER_MOTION_MASK = 1 << 6
+FOCUS_CHANGE_MASK = 1 << 21
+
+SHIFT_MASK = 1 << 0
+LOCK_MASK = 1 << 1
+CONTROL_MASK = 1 << 2
+MOD1_MASK = 1 << 3
+MOD4_MASK = 1 << 6
+MOD5_MASK = 1 << 7
+
+XI_ADD_MASTER = 1
+XI_REMOVE_MASTER = 2
+XI_ATTACH_TO_MASTER = 1
+XI_MASTER_POINTER = 1
+XI_MASTER_KEYBOARD = 2
+XI_SLAVE_POINTER = 3
+XI_SLAVE_KEYBOARD = 4
+XI_ALL_DEVICES = 0
+
+PROP_MODE_REPLACE = 0
+
+
+class XColor(ctypes.Structure):
+    _fields_ = [
+        ("pixel", ctypes.c_ulong),
+        ("red", ctypes.c_ushort),
+        ("green", ctypes.c_ushort),
+        ("blue", ctypes.c_ushort),
+        ("flags", ctypes.c_char),
+        ("pad", ctypes.c_char),
+    ]
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XButtonEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("button", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XMotionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("is_hint", ctypes.c_char),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XCrossingEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("mode", ctypes.c_int),
+        ("detail", ctypes.c_int),
+        ("same_screen", ctypes.c_int),
+        ("focus", ctypes.c_int),
+        ("state", ctypes.c_uint),
+    ]
+
+
+class XFocusChangeEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("mode", ctypes.c_int),
+        ("detail", ctypes.c_int),
+    ]
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [
+        ("deviceid", ctypes.c_int),
+        ("mask_len", ctypes.c_int),
+        ("mask", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", XKeyEvent),
+        ("xbutton", XButtonEvent),
+        ("xmotion", XMotionEvent),
+        ("xcrossing", XCrossingEvent),
+        ("xfocus", XFocusChangeEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+class XIAddMasterInfo(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("name", ctypes.c_char_p),
+        ("send_core", ctypes.c_int),
+        ("enable", ctypes.c_int),
+    ]
+
+
+class XIRemoveMasterInfo(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("deviceid", ctypes.c_int),
+        ("return_mode", ctypes.c_int),
+        ("return_pointer", ctypes.c_int),
+        ("return_keyboard", ctypes.c_int),
+    ]
+
+
+class XIAnyHierarchyChangeInfo(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("add", XIAddMasterInfo),
+        ("remove", XIRemoveMasterInfo),
+    ]
+
+
+class XIDeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("deviceid", ctypes.c_int),
+        ("name", ctypes.c_char_p),
+        ("use", ctypes.c_int),
+        ("attachment", ctypes.c_int),
+        ("enabled", ctypes.c_int),
+        ("num_classes", ctypes.c_int),
+        ("classes", ctypes.c_void_p),
+    ]
+
+
+_X11_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_LAST_X11_ERROR: list[str] = []
+
+
+def _on_x11_error(_dpy: int, _ev: int) -> int:
+    _LAST_X11_ERROR.append("x11_error")
+    return 0
+
+
+_ERROR_HANDLER_CB = _X11_ERROR_HANDLER_TYPE(_on_x11_error)
+
+
+def _load_shared(names: tuple[str, ...]) -> ctypes.CDLL:
+    for candidate in names:
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError:
+            pass
+    lib_name = names[0].replace("lib", "").split(".so")[0]
+    found = ctypes.util.find_library(lib_name)
+    if found:
+        return ctypes.CDLL(found)
+    raise RuntimeError(f"Required X11 shared library not found: {names[0]}")
+
+
+class X11Bindings:
+    """Thin typed ctypes wrapper over libX11, libXi, and libXtst."""
+
+    def __init__(self) -> None:
+        self.x11 = _load_shared(("libX11.so.6", "libX11.so"))
+        self.xi = _load_shared(("libXi.so.6", "libXi.so"))
+        self.xtst = _load_shared(("libXtst.so.6", "libXtst.so"))
+
+        x = self.x11
+        x.XSetErrorHandler.argtypes = [_X11_ERROR_HANDLER_TYPE]
+        x.XSetErrorHandler.restype = ctypes.c_void_p
+        x.XSetErrorHandler(_ERROR_HANDLER_CB)
+
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x.XCloseDisplay.restype = ctypes.c_int
+        x.XSetCloseDownMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XSetCloseDownMode.restype = ctypes.c_int
+        x.XKillClient.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XKillClient.restype = ctypes.c_int
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        x.XFlush.restype = ctypes.c_int
+        x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XSync.restype = ctypes.c_int
+        x.XFree.argtypes = [ctypes.c_void_p]
+        x.XFree.restype = ctypes.c_int
+
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+            ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x.XGetWindowProperty.restype = ctypes.c_int
+        x.XChangeProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        x.XChangeProperty.restype = ctypes.c_int
+        x.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        x.XDeleteProperty.restype = ctypes.c_int
+
+        x.XQueryTree.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x.XQueryTree.restype = ctypes.c_int
+        x.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)
+        ]
+        x.XGetWindowAttributes.restype = ctypes.c_int
+        x.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x.XGetGeometry.restype = ctypes.c_int
+        x.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        x.XTranslateCoordinates.restype = ctypes.c_int
+        x.XQueryPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x.XQueryPointer.restype = ctypes.c_int
+        x.XWarpPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        x.XWarpPointer.restype = ctypes.c_int
+        x.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        x.XSetInputFocus.restype = ctypes.c_int
+        x.XGetInputFocus.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int)
+        ]
+        x.XGetInputFocus.restype = ctypes.c_int
+        x.XSendEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(XEvent)
+        ]
+        x.XSendEvent.restype = ctypes.c_int
+
+        x.XDisplayKeycodes.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)
+        ]
+        x.XDisplayKeycodes.restype = ctypes.c_int
+        x.XGetKeyboardMapping.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int)
+        ]
+        x.XGetKeyboardMapping.restype = ctypes.POINTER(ctypes.c_ulong)
+        x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XKeysymToKeycode.restype = ctypes.c_uint
+        x.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x.XStringToKeysym.restype = ctypes.c_ulong
+        x.XCreateBitmapFromData.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint
+        ]
+        x.XCreateBitmapFromData.restype = ctypes.c_ulong
+        x.XCreatePixmapCursor.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.POINTER(XColor), ctypes.POINTER(XColor),
+            ctypes.c_uint, ctypes.c_uint,
+        ]
+        x.XCreatePixmapCursor.restype = ctypes.c_ulong
+        x.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XFreePixmap.restype = ctypes.c_int
+
+        xi = self.xi
+        xi.XIQueryVersion.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)
+        ]
+        xi.XIQueryVersion.restype = ctypes.c_int
+        xi.XIQueryDevice.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)
+        ]
+        xi.XIQueryDevice.restype = ctypes.POINTER(XIDeviceInfo)
+        xi.XIFreeDeviceInfo.argtypes = [ctypes.POINTER(XIDeviceInfo)]
+        xi.XIFreeDeviceInfo.restype = None
+        xi.XIChangeHierarchy.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(XIAnyHierarchyChangeInfo), ctypes.c_int
+        ]
+        xi.XIChangeHierarchy.restype = ctypes.c_int
+        xi.XISetFocus.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong
+        ]
+        xi.XISetFocus.restype = ctypes.c_int
+        xi.XIGetFocus.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_ulong)
+        ]
+        xi.XIGetFocus.restype = ctypes.c_int
+        xi.XISetClientPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+        xi.XISetClientPointer.restype = ctypes.c_int
+        xi.XIGetClientPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_int)
+        ]
+        xi.XIGetClientPointer.restype = ctypes.c_int
+        xi.XIGetSelectedEvents.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_int)
+        ]
+        xi.XIGetSelectedEvents.restype = ctypes.POINTER(XIEventMask)
+        xi.XIDefineCursor.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong
+        ]
+        xi.XIDefineCursor.restype = ctypes.c_int
+        xi.XIUndefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong]
+        xi.XIUndefineCursor.restype = ctypes.c_int
+        xi.XIWarpPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_double, ctypes.c_double, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_double, ctypes.c_double,
+        ]
+        xi.XIWarpPointer.restype = ctypes.c_int
+        xi.XIGrabDevice.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(XIEventMask),
+        ]
+        xi.XIGrabDevice.restype = ctypes.c_int
+        xi.XIUngrabDevice.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong]
+        xi.XIUngrabDevice.restype = ctypes.c_int
+        xi.XOpenDevice.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        xi.XOpenDevice.restype = ctypes.c_void_p
+        xi.XCloseDevice.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        xi.XCloseDevice.restype = ctypes.c_int
+
+        xt = self.xtst
+        xt.XTestFakeDeviceKeyEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_ulong,
+        ]
+        xt.XTestFakeDeviceKeyEvent.restype = ctypes.c_int
+        xt.XTestFakeDeviceButtonEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_ulong,
+        ]
+        xt.XTestFakeDeviceButtonEvent.restype = ctypes.c_int
+        xt.XTestFakeDeviceMotionEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_ulong,
+        ]
+        xt.XTestFakeDeviceMotionEvent.restype = ctypes.c_int
+        xt.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
+        ]
+        xt.XTestFakeKeyEvent.restype = ctypes.c_int
+        xt.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
+        ]
+        xt.XTestFakeButtonEvent.restype = ctypes.c_int
+
+
+# ---------------------------------------------------------------------------
+# Keysym / character resolution
+# ---------------------------------------------------------------------------
+
+KEY_ALIASES: dict[str, str] = {
+    "ctrl": "Control_L",
+    "control": "Control_L",
+    "lctrl": "Control_L",
+    "rctrl": "Control_R",
+    "shift": "Shift_L",
+    "lshift": "Shift_L",
+    "rshift": "Shift_R",
+    "alt": "Alt_L",
+    "lalt": "Alt_L",
+    "ralt": "ISO_Level3_Shift",
+    "altgr": "ISO_Level3_Shift",
+    "super": "Super_L",
+    "win": "Super_L",
+    "windows": "Super_L",
+    "meta": "Super_L",
+    "lsuper": "Super_L",
+    "rsuper": "Super_R",
+    "enter": "Return",
+    "return": "Return",
+    "ret": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "space": "space",
+    "spc": "space",
+    "tab": "Tab",
+    "bs": "BackSpace",
+    "backspace": "BackSpace",
+    "del": "Delete",
+    "delete": "Delete",
+    "ins": "Insert",
+    "insert": "Insert",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pgup": "Page_Up",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "prior": "Page_Up",
+    "pgdn": "Page_Down",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "next": "Page_Down",
+    "slash": "slash",
+    "backslash": "backslash",
+    "minus": "minus",
+    "plus": "plus",
+    "equal": "equal",
+    "comma": "comma",
+    "period": "period",
+    "dot": "period",
+    "semicolon": "semicolon",
+    "apostrophe": "apostrophe",
+    "grave": "grave",
+    "capslock": "Caps_Lock",
+    "caps": "Caps_Lock",
+    "prtsc": "Print",
+    "print": "Print",
+    "pause": "Pause",
+    "menu": "Menu",
+}
+
+MODIFIER_NAMES = {
+    "Control_L", "Control_R", "Shift_L", "Shift_R",
+    "Alt_L", "Alt_R", "Super_L", "Super_R", "ISO_Level3_Shift",
+}
+
+CHAR_TO_KEYSYM_NAME: dict[str, str] = {
+    "\n": "Return",
+    "\r": "Return",
+    "\t": "Tab",
+    " ": "space",
+    "!": "exclam",
+    "\"": "quotedbl",
+    "#": "numbersign",
+    "$": "dollar",
+    "%": "percent",
+    "&": "ampersand",
+    "'": "apostrophe",
+    "(": "parenleft",
+    ")": "parenright",
+    "*": "asterisk",
+    "+": "plus",
+    ",": "comma",
+    "-": "minus",
+    ".": "period",
+    "/": "slash",
+    ":": "colon",
+    ";": "semicolon",
+    "<": "less",
+    "=": "equal",
+    ">": "greater",
+    "?": "question",
+    "@": "at",
+    "[": "bracketleft",
+    "\\": "backslash",
+    "]": "bracketright",
+    "^": "asciicircum",
+    "_": "underscore",
+    "`": "grave",
+    "{": "braceleft",
+    "|": "bar",
+    "}": "braceright",
+    "~": "asciitilde",
+}
+
+
+class KeymapResolver:
+    """Maps X11 keysym names and characters to live hardware keycodes + modifiers."""
+
+    def __init__(self, xb: X11Bindings, dpy: int) -> None:
+        self.xb = xb
+        self.dpy = dpy
+        self.keysym_map: dict[int, tuple[int, bool, bool]] = {}
+        self._load_keymap()
+
+    def _load_keymap(self) -> None:
+        min_kc = ctypes.c_int(0)
+        max_kc = ctypes.c_int(0)
+        self.xb.x11.XDisplayKeycodes(self.dpy, ctypes.byref(min_kc), ctypes.byref(max_kc))
+        count = max_kc.value - min_kc.value + 1
+        syms_per = ctypes.c_int(0)
+        table = self.xb.x11.XGetKeyboardMapping(
+            self.dpy, min_kc.value, count, ctypes.byref(syms_per)
+        )
+        if not table:
+            return
+        try:
+            sp = syms_per.value
+            for i in range(count):
+                kc = min_kc.value + i
+                base = i * sp
+                # Preference order: column 0 (plain), 1 (Shift), 4 (AltGr), 5 (AltGr+Shift)
+                for col, shift_req, altgr_req in ((0, False, False), (1, True, False), (4, False, True), (5, True, True)):
+                    if col >= sp:
+                        continue
+                    ks = int(table[base + col])
+                    if ks and ks not in self.keysym_map:
+                        self.keysym_map[ks] = (kc, shift_req, altgr_req)
+        finally:
+            self.xb.x11.XFree(table)
+
+    def resolve_keysym_name(self, token: str) -> tuple[str, int, int, bool, bool]:
+        """Return (canonical_name, keysym, keycode, shift_req, altgr_req)."""
+        tok = token.strip()
+        if not tok:
+            raise ValueError("Empty key name")
+        low = tok.lower()
+        if low in KEY_ALIASES:
+            sym_name = KEY_ALIASES[low]
+        elif re.fullmatch(r"f([1-9]|1[0-2])", low):
+            sym_name = low.upper()
+        elif len(tok) == 1 and tok in CHAR_TO_KEYSYM_NAME:
+            sym_name = CHAR_TO_KEYSYM_NAME[tok]
+        elif len(tok) == 1:
+            sym_name = tok
+        else:
+            sym_name = tok
+
+        ks = int(self.xb.x11.XStringToKeysym(sym_name.encode("utf-8")))
+        if not ks and low != tok:
+            ks = int(self.xb.x11.XStringToKeysym(tok.encode("utf-8")))
+        if not ks and len(tok) == 1:
+            ks = int(self.xb.x11.XStringToKeysym(f"U{ord(tok):04X}".encode("ascii")))
+        if not ks:
+            raise ValueError(f"Unknown X11 keysym: '{token}'")
+
+        if ks in self.keysym_map:
+            kc, shift_req, altgr_req = self.keysym_map[ks]
+            return sym_name, ks, kc, shift_req, altgr_req
+
+        kc = int(self.xb.x11.XKeysymToKeycode(self.dpy, ks))
+        if not kc:
+            raise ValueError(f"Keysym '{sym_name}' has no mapped keycode on this keyboard")
+        return sym_name, ks, kc, (len(tok) == 1 and tok.isupper()), False
+
+    def resolve_char(self, ch: str) -> tuple[int, int, bool, bool]:
+        """Return (keysym, keycode, shift_req, altgr_req) for one character."""
+        if len(ch) != 1:
+            raise ValueError(f"Expected single character, got {ch!r}")
+        sym_name = CHAR_TO_KEYSYM_NAME.get(ch, ch)
+        ks = int(self.xb.x11.XStringToKeysym(sym_name.encode("utf-8")))
+        if not ks:
+            ks = int(self.xb.x11.XStringToKeysym(f"U{ord(ch):04X}".encode("ascii")))
+        if not ks:
+            raise ValueError(f"Cannot map character {ch!r} to an X11 keysym")
+        if ks in self.keysym_map:
+            kc, shift_req, altgr_req = self.keysym_map[ks]
+            return ks, kc, shift_req, altgr_req
+        kc = int(self.xb.x11.XKeysymToKeycode(self.dpy, ks))
+        if not kc:
+            raise ValueError(f"Character {ch!r} is not mapped in current X11 keymap")
+        return ks, kc, ch.isupper(), False
+
+    def modifier_keycode(self, name: str) -> int:
+        _, _, kc, _, _ = self.resolve_keysym_name(name)
+        return kc
+
+
+# ---------------------------------------------------------------------------
+# Window inspection & targeting
+# ---------------------------------------------------------------------------
+
+@dataclass
+class WindowInfo:
+    wid: int
+    title: str
+    wm_instance: str
+    wm_class: str
+    pid: int
+    comm: str
+    cmdline: str
+    desktop: int
+    mapped: bool
+    minimized: bool
+    fullscreen: bool
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "xid": hex(self.wid),
+            "wid": self.wid,
+            "title": self.title,
+            "instance": self.wm_instance,
+            "class": self.wm_class,
+            "pid": self.pid,
+            "comm": self.comm,
+            "desktop": self.desktop,
+            "mapped": self.mapped,
+            "minimized": self.minimized,
+            "fullscreen": self.fullscreen,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+def _get_prop(xb: X11Bindings, dpy: int, win: int, atom_name: str, req_type: int = 0) -> tuple[int, int, bytes]:
+    atom = int(xb.x11.XInternAtom(dpy, atom_name.encode("ascii"), 0))
+    if not atom:
+        return 0, 0, b""
+    actual_type = ctypes.c_ulong(0)
+    actual_fmt = ctypes.c_int(0)
+    nitems = ctypes.c_ulong(0)
+    bytes_after = ctypes.c_ulong(0)
+    data = ctypes.c_void_p(0)
+    rc = xb.x11.XGetWindowProperty(
+        dpy, win, atom, 0, 65536, 0, req_type,
+        ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+        ctypes.byref(nitems), ctypes.byref(bytes_after),
+        ctypes.byref(data),
+    )
+    if rc != 0 or not data.value or nitems.value == 0:
+        if data.value:
+            xb.x11.XFree(data)
+        return 0, 0, b""
+    try:
+        fmt = actual_fmt.value
+        count = nitems.value
+        unit = ctypes.sizeof(ctypes.c_ulong) if fmt == 32 else (2 if fmt == 16 else 1)
+        raw = ctypes.string_at(data.value, count * unit)
+        return int(actual_type.value), fmt, raw
+    finally:
+        xb.x11.XFree(data)
+
+
+def _unpack_ulongs(raw: bytes, fmt: int) -> list[int]:
+    if fmt != 32 or not raw:
+        return []
+    sz = ctypes.sizeof(ctypes.c_ulong)
+    n = len(raw) // sz
+    arr = (ctypes.c_ulong * n).from_buffer_copy(raw[: n * sz])
+    return [int(v) for v in arr]
+
+
+def _read_proc_info(pid: int) -> tuple[str, str]:
+    if pid <= 0:
+        return "", ""
+    comm = ""
+    cmdline = ""
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    try:
+        raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+    except OSError:
+        pass
+    return comm, cmdline
+
+
+def read_window_geometry(xb: X11Bindings, dpy: int, root: int, win: int) -> tuple[int, int, int, int, bool]:
+    """Return (root_x, root_y, width, height, viewable)."""
+    attr = XWindowAttributes()
+    if xb.x11.XGetWindowAttributes(dpy, win, ctypes.byref(attr)) == 0:
+        return 0, 0, 0, 0, False
+    rx = ctypes.c_int(0)
+    ry = ctypes.c_int(0)
+    child = ctypes.c_ulong(0)
+    xb.x11.XTranslateCoordinates(
+        dpy, win, root, 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child)
+    )
+    return rx.value, ry.value, attr.width, attr.height, (attr.map_state == IS_VIEWABLE)
+
+
+def list_managed_windows(xb: X11Bindings, dpy: int) -> tuple[list[WindowInfo], int, int]:
+    """Return (windows, current_desktop, active_wid)."""
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+
+    _, fmt_d, raw_d = _get_prop(xb, dpy, root, "_NET_CURRENT_DESKTOP", XA_CARDINAL)
+    cur_desktop_vals = _unpack_ulongs(raw_d, fmt_d)
+    cur_desktop = cur_desktop_vals[0] if cur_desktop_vals else 0
+
+    _, fmt_a, raw_a = _get_prop(xb, dpy, root, "_NET_ACTIVE_WINDOW", XA_WINDOW)
+    act_vals = _unpack_ulongs(raw_a, fmt_a)
+    active_wid = act_vals[0] if act_vals else 0
+
+    _, fmt_c, raw_c = _get_prop(xb, dpy, root, "_NET_CLIENT_LIST_STACKING", XA_WINDOW)
+    wids = _unpack_ulongs(raw_c, fmt_c)
+    if not wids:
+        _, fmt_c2, raw_c2 = _get_prop(xb, dpy, root, "_NET_CLIENT_LIST", XA_WINDOW)
+        wids = _unpack_ulongs(raw_c2, fmt_c2)
+    if not wids:
+        # Fallback to direct root children if WM doesn't publish EWMH client lists
+        r_ret = ctypes.c_ulong(0)
+        p_ret = ctypes.c_ulong(0)
+        ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+        ch_len = ctypes.c_uint(0)
+        if xb.x11.XQueryTree(dpy, root, ctypes.byref(r_ret), ctypes.byref(p_ret),
+                             ctypes.byref(ch_ptr), ctypes.byref(ch_len)) != 0 and ch_len.value:
+            try:
+                wids = [int(ch_ptr[i]) for i in range(ch_len.value)]
+            finally:
+                xb.x11.XFree(ch_ptr)
+
+    hidden_atom = int(xb.x11.XInternAtom(dpy, b"_NET_WM_STATE_HIDDEN", 0))
+    fs_atom = int(xb.x11.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0))
+    utf8_atom = int(xb.x11.XInternAtom(dpy, b"UTF8_STRING", 0))
+
+    out: list[WindowInfo] = []
+    seen: set[int] = set()
+    for wid in reversed(wids):
+        if wid in seen or wid == 0:
+            continue
+        seen.add(wid)
+        attr = XWindowAttributes()
+        if xb.x11.XGetWindowAttributes(dpy, wid, ctypes.byref(attr)) == 0:
+            continue
+
+        _, _, raw_name = _get_prop(xb, dpy, wid, "_NET_WM_NAME", utf8_atom)
+        if not raw_name:
+            _, _, raw_name = _get_prop(xb, dpy, wid, "WM_NAME", 0)
+        title = raw_name.rstrip(b"\x00").decode("utf-8", errors="ignore")
+
+        _, _, raw_cls = _get_prop(xb, dpy, wid, "WM_CLASS", XA_STRING)
+        parts = [p.decode("utf-8", errors="ignore") for p in raw_cls.split(b"\x00") if p]
+        wm_instance = parts[0] if len(parts) >= 1 else ""
+        wm_class = parts[1] if len(parts) >= 2 else ""
+
+        _, fmt_p, raw_p = _get_prop(xb, dpy, wid, "_NET_WM_PID", XA_CARDINAL)
+        pid_vals = _unpack_ulongs(raw_p, fmt_p)
+        pid = pid_vals[0] if pid_vals else 0
+        comm, cmdline = _read_proc_info(pid)
+
+        _, fmt_wd, raw_wd = _get_prop(xb, dpy, wid, "_NET_WM_DESKTOP", XA_CARDINAL)
+        wd_vals = _unpack_ulongs(raw_wd, fmt_wd)
+        desk = wd_vals[0] if wd_vals else 0
+
+        _, fmt_st, raw_st = _get_prop(xb, dpy, wid, "_NET_WM_STATE", XA_ATOM)
+        states = set(_unpack_ulongs(raw_st, fmt_st))
+        minimized = hidden_atom in states
+        fullscreen = fs_atom in states
+
+        rx, ry, rw, rh, mapped = read_window_geometry(xb, dpy, root, wid)
+        out.append(WindowInfo(
+            wid=wid, title=title, wm_instance=wm_instance, wm_class=wm_class,
+            pid=pid, comm=comm, cmdline=cmdline, desktop=desk,
+            mapped=mapped, minimized=minimized, fullscreen=fullscreen,
+            x=rx, y=ry, width=rw, height=rh,
+        ))
+    return out, cur_desktop, active_wid
+
+
+def resolve_window(xb: X11Bindings, dpy: int, target: str, index: int = 0) -> WindowInfo:
+    """Find matching window by hex/dec XID, exact/sub instance/class/comm, title, or cmdline."""
+    wins, cur_desktop, _ = list_managed_windows(xb, dpy)
+    t = target.strip()
+    if not t:
+        raise LookupError("Empty window target")
+
+    # 1. Explicit XID
+    if t.lower().startswith("0x") or t.isdigit():
+        try:
+            wanted = int(t, 16) if t.lower().startswith("0x") else int(t, 10)
+            for w in wins:
+                if w.wid == wanted:
+                    return w
+            # Allow targeting even non-EWMH window XIDs if valid
+            root = int(xb.x11.XDefaultRootWindow(dpy))
+            rx, ry, rw, rh, mapped = read_window_geometry(xb, dpy, root, wanted)
+            if rw > 0 and rh > 0:
+                return WindowInfo(
+                    wid=wanted, title=hex(wanted), wm_instance="", wm_class="",
+                    pid=0, comm="", cmdline="", desktop=0, mapped=mapped,
+                    minimized=False, fullscreen=False, x=rx, y=ry, width=rw, height=rh,
+                )
+        except ValueError:
+            pass
+
+    q = t.lower()
+    scored: list[tuple[tuple[int, int, int, int, int], WindowInfo]] = []
+    for w in wins:
+        inst = w.wm_instance.lower()
+        cls = w.wm_class.lower()
+        comm = w.comm.lower()
+        title = w.title.lower()
+        cmd = w.cmdline.lower()
+
+        tier = -1
+        if inst == q or cls == q or comm == q:
+            tier = 4
+        elif q in inst or q in cls or (comm and q in comm):
+            tier = 3
+        elif q in title:
+            tier = 2
+        elif cmd and q in cmd:
+            tier = 1
+        if tier < 0:
+            continue
+
+        rank = (
+            tier,
+            1 if (w.mapped and not w.minimized) else 0,
+            1 if w.desktop == cur_desktop else 0,
+            1 if w.width >= 80 and w.height >= 80 else 0,
+            w.width * w.height,
+        )
+        scored.append((rank, w))
+
+    if not scored:
+        raise LookupError(
+            f"No window matching '{target}'. Run 'lunar-win list' to see open windows."
+        )
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    if index < 0 or index >= len(scored):
+        raise LookupError(
+            f"Window match index {index} out of range (matched {len(scored)} windows for '{target}')"
+        )
+    return scored[index][1]
+
+
+# ---------------------------------------------------------------------------
+# MPX Virtual Seat Management + Lock
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VirtualSeat:
+    name: str
+    master_ptr: int
+    master_kbd: int
+    xtest_ptr: int
+    xtest_kbd: int
+
+
+def _seat_prop_name(seat_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", seat_name)
+    return f"_LUNAR_VSEAT_CUR_{clean}"
+
+
+def _seat_clients_prop_name(seat_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", seat_name)
+    return f"_LUNAR_VSEAT_CLIENTS_{clean}"
+
+
+def _seat_lock_path(disp: str, seat_name: str) -> Path:
+    d = re.sub(r"[^A-Za-z0-9_]", "_", disp)
+    s = re.sub(r"[^A-Za-z0-9_]", "_", seat_name)
+    return Path(f"/tmp/lunar-win-{d}-{s}.lock")
+
+
+def _seat_sock_path(disp: str, seat_name: str) -> Path:
+    d = re.sub(r"[^A-Za-z0-9_]", "_", disp)
+    s = re.sub(r"[^A-Za-z0-9_]", "_", seat_name)
+    return Path(f"/tmp/lunar-win-{d}-{s}.sock")
+
+
+class SeatLock:
+    """Exclusive per-seat lock preventing concurrent scripts from racing modifiers."""
+
+    def __init__(self, disp: str, seat_name: str) -> None:
+        self.path = _seat_lock_path(disp, seat_name)
+        self.fd: int | None = None
+
+    def __enter__(self) -> SeatLock:
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
+
+
+def query_xi_devices(xb: X11Bindings, dpy: int) -> list[tuple[int, str, int, int]]:
+    """Return list of (deviceid, name, use, attachment)."""
+    n = ctypes.c_int(0)
+    arr = xb.xi.XIQueryDevice(dpy, XI_ALL_DEVICES, ctypes.byref(n))
+    if not arr:
+        return []
+    try:
+        out: list[tuple[int, str, int, int]] = []
+        for i in range(n.value):
+            d = arr[i]
+            dname = d.name.decode("utf-8", errors="ignore") if d.name else ""
+            out.append((int(d.deviceid), dname, int(d.use), int(d.attachment)))
+        return out
+    finally:
+        xb.xi.XIFreeDeviceInfo(arr)
+
+
+def find_virtual_seat(xb: X11Bindings, dpy: int, seat_name: str) -> VirtualSeat | None:
+    devs = query_xi_devices(xb, dpy)
+    mp = mk = sp = sk = 0
+    ptr_name = f"{seat_name} pointer"
+    kbd_name = f"{seat_name} keyboard"
+    xtest_ptr_name = f"{seat_name} XTEST pointer"
+    xtest_kbd_name = f"{seat_name} XTEST keyboard"
+    for did, name, use, _att in devs:
+        if use == XI_MASTER_POINTER and name == ptr_name:
+            mp = did
+        elif use == XI_MASTER_KEYBOARD and name == kbd_name:
+            mk = did
+        elif use == XI_SLAVE_POINTER and name == xtest_ptr_name:
+            sp = did
+        elif use == XI_SLAVE_KEYBOARD and name == xtest_kbd_name:
+            sk = did
+    if mp and mk and sp and sk:
+        return VirtualSeat(seat_name, mp, mk, sp, sk)
+    return None
+
+
+def list_all_lunar_seats(xb: X11Bindings, dpy: int) -> list[VirtualSeat]:
+    devs = query_xi_devices(xb, dpy)
+    names: set[str] = set()
+    for _did, name, use, _att in devs:
+        if use == XI_MASTER_POINTER and name.endswith(" pointer") and name != "Virtual core pointer":
+            names.add(name[: -len(" pointer")])
+    out: list[VirtualSeat] = []
+    for n in sorted(names):
+        seat = find_virtual_seat(xb, dpy, n)
+        if seat is not None:
+            out.append(seat)
+    return out
+
+
+def ensure_invisible_cursor(xb: X11Bindings, disp_b: bytes, dpy: int, seat: VirtualSeat) -> None:
+    """Define a permanent 1x1 invisible cursor on seat.master_ptr so it never flickers onscreen."""
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+    prop = _seat_prop_name(seat.name)
+    _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
+    if _unpack_ulongs(raw, fmt):
+        return
+
+    cur_dpy = xb.x11.XOpenDisplay(disp_b)
+    if not cur_dpy:
+        return
+    try:
+        xb.x11.XSetCloseDownMode(cur_dpy, RETAIN_PERMANENT)
+        c_root = int(xb.x11.XDefaultRootWindow(cur_dpy))
+        pm = xb.x11.XCreateBitmapFromData(cur_dpy, c_root, b"\x00", 1, 1)
+        col = XColor()
+        invis = xb.x11.XCreatePixmapCursor(
+            cur_dpy, pm, pm, ctypes.byref(col), ctypes.byref(col), 0, 0
+        )
+        xb.x11.XFreePixmap(cur_dpy, pm)
+        xb.xi.XIDefineCursor(cur_dpy, seat.master_ptr, c_root, invis)
+
+        atom = int(xb.x11.XInternAtom(cur_dpy, prop.encode("ascii"), 0))
+        val = (ctypes.c_ulong * 1)(invis)
+        xb.x11.XChangeProperty(
+            cur_dpy, c_root, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE, val, 1
+        )
+        xb.x11.XSync(cur_dpy, 0)
+    finally:
+        xb.x11.XCloseDisplay(cur_dpy)
+
+
+def ensure_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> VirtualSeat:
+    major, minor = ctypes.c_int(2), ctypes.c_int(2)
+    xb.xi.XIQueryVersion(dpy, ctypes.byref(major), ctypes.byref(minor))
+
+    seat = find_virtual_seat(xb, dpy, seat_name)
+    if seat is None:
+        root = int(xb.x11.XDefaultRootWindow(dpy))
+        r_w, c_w = ctypes.c_ulong(0), ctypes.c_ulong(0)
+        orig_x, orig_y = ctypes.c_int(0), ctypes.c_int(0)
+        wx, wy = ctypes.c_int(0), ctypes.c_int(0)
+        mask = ctypes.c_uint(0)
+        have_pos = xb.x11.XQueryPointer(
+            dpy, root, ctypes.byref(r_w), ctypes.byref(c_w),
+            ctypes.byref(orig_x), ctypes.byref(orig_y),
+            ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask),
+        )
+        info = XIAnyHierarchyChangeInfo()
+        info.add.type = XI_ADD_MASTER
+        info.add.name = seat_name.encode("utf-8")
+        info.add.send_core = 1
+        info.add.enable = 1
+        rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
+        xb.x11.XSync(dpy, 0)
+        if rc != 0:
+            # Fallback to xinput CLI if available
+            subprocess.run(
+                ["xinput", "create-master", seat_name],
+                env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        seat = find_virtual_seat(xb, dpy, seat_name)
+        if seat is None:
+            raise RuntimeError(f"Failed to create MPX virtual seat '{seat_name}' (XInput2 required)")
+        # Park the virtual master pointer at (0, 0) so it never sits over the active window
+        xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
+        if have_pos:
+            xb.x11.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, orig_x.value, orig_y.value)
+        xb.x11.XSync(dpy, 0)
+
+    ensure_invisible_cursor(xb, disp_b, dpy, seat)
+    return seat
+
+
+def _notify_wm_bg_input(
+    xb: X11Bindings,
+    dpy: int,
+    root: int,
+    wid: int,
+    enable: bool,
+    seat_ptr: int = 0,
+    seat_kbd: int = 0,
+    key_wid: int = 0,
+) -> None:
+    """Notify lunar-wm to assert _NET_WM_STATE_FOCUSED, preserve viewability offscreen across workspaces/minimize,
+    and automatically restore ClientPointer + re-bounce virtual keyboard focus whenever the user clicks away from wid."""
+    if not wid:
+        return
+    atom = int(xb.x11.XInternAtom(dpy, b"_LUNAR_BG_INPUT", 0))
+    if not atom:
+        return
+    if enable:
+        val = (ctypes.c_ulong * 1)(1)
+        xb.x11.XChangeProperty(dpy, wid, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE, val, 1)
+    else:
+        xb.x11.XDeleteProperty(dpy, wid, atom)
+
+    class _XClientMsg(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("serial", ctypes.c_ulong),
+            ("send_event", ctypes.c_int),
+            ("display", ctypes.c_void_p),
+            ("window", ctypes.c_ulong),
+            ("message_type", ctypes.c_ulong),
+            ("format", ctypes.c_int),
+            ("l0", ctypes.c_long),
+            ("l1", ctypes.c_long),
+            ("l2", ctypes.c_long),
+            ("l3", ctypes.c_long),
+            ("l4", ctypes.c_long),
+        ]
+
+    cm = _XClientMsg()
+    cm.type = 33  # ClientMessage
+    cm.send_event = 1
+    cm.display = dpy
+    cm.window = wid
+    cm.message_type = atom
+    cm.format = 32
+    cm.l0 = 1 if enable else 0
+    cm.l1 = int(seat_ptr)
+    cm.l2 = int(seat_kbd)
+    cm.l3 = int(key_wid or wid) if enable else 0
+    substructure_mask = (1 << 20) | (1 << 19)
+    xb.x11.XSendEvent(
+        dpy, root, 0, substructure_mask,
+        ctypes.cast(ctypes.byref(cm), ctypes.POINTER(XEvent)),
+    )
+
+
+class UInputGamepad:
+    """Kernel-level /dev/uinput virtual Xbox 360 gamepad for zero-focus background game input."""
+
+    EV_SYN = 0x00
+    EV_KEY = 0x01
+    EV_ABS = 0x03
+    SYN_REPORT = 0
+
+    BTN_SOUTH = 0x130   # A (Jump)
+    BTN_EAST = 0x131    # B
+    BTN_NORTH = 0x133   # Y
+    BTN_WEST = 0x134    # X (Interact)
+    BTN_TL = 0x136      # L1
+    BTN_TR = 0x137      # R1
+    BTN_SELECT = 0x13A
+    BTN_START = 0x13B
+    BTN_THUMBL = 0x13D  # L3 (Sprint)
+    BTN_THUMBR = 0x13E  # R3
+
+    ABS_X = 0x00
+    ABS_Y = 0x01
+    ABS_RX = 0x03
+    ABS_RY = 0x04
+
+    UI_SET_EVBIT = 0x40045564
+    UI_SET_KEYBIT = 0x40045565
+    UI_SET_ABSBIT = 0x40045567
+    UI_ABS_SETUP = 0x401C5504
+    UI_DEV_SETUP = 0x405C5503
+    UI_DEV_CREATE = 0x5501
+    UI_DEV_DESTROY = 0x5502
+
+    def __init__(self, seat_name: str = "lunar-vseat") -> None:
+        self.fd: int | None = None
+        self.axes: dict[int, int] = {self.ABS_X: 0, self.ABS_Y: 0, self.ABS_RX: 0, self.ABS_RY: 0}
+        self.held_btns: set[int] = set()
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot open /dev/uinput ({exc})") from exc
+        try:
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_KEY)
+            fcntl.ioctl(fd, self.UI_SET_EVBIT, self.EV_ABS)
+            for btn in (
+                self.BTN_SOUTH, self.BTN_EAST, self.BTN_NORTH, self.BTN_WEST,
+                self.BTN_TL, self.BTN_TR, self.BTN_SELECT, self.BTN_START,
+                self.BTN_THUMBL, self.BTN_THUMBR,
+            ):
+                fcntl.ioctl(fd, self.UI_SET_KEYBIT, btn)
+            for axis in (self.ABS_X, self.ABS_Y, self.ABS_RX, self.ABS_RY):
+                fcntl.ioctl(fd, self.UI_SET_ABSBIT, axis)
+                # struct uinput_abs_setup: __u16 code, pad(2), struct input_absinfo (6 x __s32)
+                abs_setup = struct.pack("<Hxxiiiiii", axis, 0, -32768, 32767, 16, 128, 0)
+                fcntl.ioctl(fd, self.UI_ABS_SETUP, abs_setup)
+            # struct uinput_setup: struct input_id (4 x __u16), char name[80], __u32 ff_effects_max
+            dev_name = f"Microsoft X-Box 360 pad ({seat_name[:24]})".encode("ascii", "ignore")[:79]
+            dev_setup = struct.pack("<HHHH80sI", 0x03, 0x045E, 0x028E, 0x0110, dev_name, 0)
+            fcntl.ioctl(fd, self.UI_DEV_SETUP, dev_setup)
+            fcntl.ioctl(fd, self.UI_DEV_CREATE)
+            self.fd = fd
+            time.sleep(0.08)
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _emit(self, ev_type: int, code: int, val: int) -> None:
+        if self.fd is None:
+            return
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        os.write(self.fd, struct.pack("@llHHi", sec, usec, ev_type, code, int(val)))
+
+    def sync(self) -> None:
+        self._emit(self.EV_SYN, self.SYN_REPORT, 0)
+
+    def apply_token(self, tok: str, down: bool) -> None:
+        low = tok.strip().lower()
+        if low in ("w", "up"):
+            self.axes[self.ABS_Y] = -32767 if down else 0
+            self._emit(self.EV_ABS, self.ABS_Y, self.axes[self.ABS_Y])
+        elif low in ("s", "down"):
+            self.axes[self.ABS_Y] = 32767 if down else 0
+            self._emit(self.EV_ABS, self.ABS_Y, self.axes[self.ABS_Y])
+        elif low in ("a", "left"):
+            self.axes[self.ABS_X] = -32767 if down else 0
+            self._emit(self.EV_ABS, self.ABS_X, self.axes[self.ABS_X])
+        elif low in ("d", "right"):
+            self.axes[self.ABS_X] = 32767 if down else 0
+            self._emit(self.EV_ABS, self.ABS_X, self.axes[self.ABS_X])
+        else:
+            btn_map = {
+                "space": self.BTN_SOUTH,
+                "spc": self.BTN_SOUTH,
+                "return": self.BTN_SOUTH,
+                "enter": self.BTN_SOUTH,
+                "e": self.BTN_WEST,
+                "q": self.BTN_EAST,
+                "esc": self.BTN_EAST,
+                "escape": self.BTN_EAST,
+                "r": self.BTN_NORTH,
+                "shift": self.BTN_THUMBL,
+                "lshift": self.BTN_THUMBL,
+            }
+            btn = btn_map.get(low, self.BTN_SOUTH)
+            self._emit(self.EV_KEY, btn, 1 if down else 0)
+            if down:
+                self.held_btns.add(btn)
+            else:
+                self.held_btns.discard(btn)
+        self.sync()
+
+    def release_all(self) -> None:
+        if self.fd is None:
+            return
+        for axis in (self.ABS_X, self.ABS_Y, self.ABS_RX, self.ABS_RY):
+            if self.axes.get(axis, 0) != 0:
+                self.axes[axis] = 0
+                self._emit(self.EV_ABS, axis, 0)
+        for btn in list(self.held_btns):
+            self._emit(self.EV_KEY, btn, 0)
+        self.held_btns.clear()
+        self.sync()
+
+    def close(self) -> None:
+        if self.fd is not None:
+            try:
+                self.release_all()
+                fcntl.ioctl(self.fd, self.UI_DEV_DESTROY)
+            except Exception:
+                pass
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+            self.fd = None
+
+
+def remove_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> bool:
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+    seat = find_virtual_seat(xb, dpy, seat_name)
+
+    # Restore ClientPointer -> Virtual core pointer (2) and clear _LUNAR_BG_INPUT on bound windows
+    cprop = _seat_clients_prop_name(seat_name)
+    _, cfmt, craw = _get_prop(xb, dpy, root, cprop, XA_WINDOW)
+    bound_wids = set(_unpack_ulongs(craw, cfmt))
+
+    # Also scan managed windows in case a window was bound to this seat before recording
+    if seat is not None:
+        try:
+            wins, _, _ = list_managed_windows(xb, dpy)
+            for w in wins:
+                cp = ctypes.c_int(0)
+                if xb.xi.XIGetClientPointer(dpy, w.wid, ctypes.byref(cp)) and int(cp.value) == seat.master_ptr:
+                    bound_wids.add(w.wid)
+        except Exception:
+            pass
+
+    if bound_wids:
+        for bwid in bound_wids:
+            _LAST_X11_ERROR.clear()
+            _notify_wm_bg_input(xb, dpy, root, bwid, False, 0, 0, 0)
+            xb.xi.XISetClientPointer(dpy, bwid, 2)
+        catom = int(xb.x11.XInternAtom(dpy, cprop.encode("ascii"), 0))
+        xb.x11.XDeleteProperty(dpy, root, catom)
+        xb.x11.XSync(dpy, 0)
+
+    prop = _seat_prop_name(seat_name)
+    _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
+    vals = _unpack_ulongs(raw, fmt)
+    if vals:
+        _LAST_X11_ERROR.clear()
+        xb.x11.XKillClient(dpy, vals[0])
+        atom = int(xb.x11.XInternAtom(dpy, prop.encode("ascii"), 0))
+        xb.x11.XDeleteProperty(dpy, root, atom)
+        xb.x11.XSync(dpy, 0)
+
+    if seat is None:
+        return False
+
+    xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
+    xb.x11.XSync(dpy, 0)
+
+    info = XIAnyHierarchyChangeInfo()
+    info.remove.type = XI_REMOVE_MASTER
+    info.remove.deviceid = seat.master_ptr
+    info.remove.return_mode = XI_ATTACH_TO_MASTER
+    info.remove.return_pointer = 2
+    info.remove.return_keyboard = 3
+    rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
+    xb.x11.XSync(dpy, 0)
+    if rc != 0:
+        subprocess.run(
+            ["xinput", "remove-master", str(seat.master_ptr)],
+            env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Occlusion detection & coordinate resolution
+# ---------------------------------------------------------------------------
+
+def _root_ancestor_chain(xb: X11Bindings, dpy: int, root: int, win: int) -> set[int]:
+    chain = {win}
+    cur = win
+    for _ in range(16):
+        r_ret = ctypes.c_ulong(0)
+        parent = ctypes.c_ulong(0)
+        ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+        ch_len = ctypes.c_uint(0)
+        if xb.x11.XQueryTree(dpy, cur, ctypes.byref(r_ret), ctypes.byref(parent),
+                             ctypes.byref(ch_ptr), ctypes.byref(ch_len)) == 0:
+            break
+        if ch_ptr:
+            xb.x11.XFree(ch_ptr)
+        p = int(parent.value)
+        if p == 0 or p == root:
+            break
+        chain.add(p)
+        cur = p
+    return chain
+
+
+def is_point_occluded(xb: X11Bindings, dpy: int, root: int, target_wid: int, abs_x: int, abs_y: int) -> bool:
+    """Return True if another viewable InputOutput window covers (abs_x, abs_y) above target."""
+    target_chain = _root_ancestor_chain(xb, dpy, root, target_wid)
+    r_ret = ctypes.c_ulong(0)
+    p_ret = ctypes.c_ulong(0)
+    ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+    ch_len = ctypes.c_uint(0)
+    if xb.x11.XQueryTree(dpy, root, ctypes.byref(r_ret), ctypes.byref(p_ret),
+                         ctypes.byref(ch_ptr), ctypes.byref(ch_len)) == 0:
+        return True
+    try:
+        children = [int(ch_ptr[i]) for i in range(ch_len.value)]
+    finally:
+        if ch_ptr:
+            xb.x11.XFree(ch_ptr)
+
+    desktop_type_atom = int(xb.x11.XInternAtom(dpy, b"_NET_WM_WINDOW_TYPE_DESKTOP", 0))
+
+    # XQueryTree returns children bottom-to-top; walk top-to-bottom.
+    for w in reversed(children):
+        if w in target_chain:
+            return False
+        attr = XWindowAttributes()
+        if xb.x11.XGetWindowAttributes(dpy, w, ctypes.byref(attr)) == 0:
+            continue
+        if attr.map_state != IS_VIEWABLE or attr.c_class != INPUT_OUTPUT:
+            continue
+        if attr.width <= 2 and attr.height <= 2:
+            continue
+        if not (attr.x <= abs_x < (attr.x + attr.width) and attr.y <= abs_y < (attr.y + attr.height)):
+            continue
+        if desktop_type_atom:
+            _, wt_fmt, wt_raw = _get_prop(xb, dpy, w, "_NET_WM_WINDOW_TYPE", XA_ATOM)
+            if desktop_type_atom in _unpack_ulongs(wt_raw, wt_fmt):
+                continue
+        return True
+    return True
+
+
+def parse_coord(token: str, span: int) -> int:
+    s = token.strip()
+    if s.endswith("%"):
+        pct = float(s[:-1])
+        val = int(round((pct / 100.0) * span))
+        return max(0, min(max(0, span - 1), val))
+    v = int(float(s))
+    if v < 0:
+        v = span + v
+    return max(0, min(max(0, span - 1), v))
+
+
+def parse_point(x_tok: str | None, y_tok: str | None, w: WindowInfo) -> tuple[int, int, int, int]:
+    """Return (rel_x, rel_y, abs_x, abs_y)."""
+    rel_x = w.width // 2 if x_tok is None else parse_coord(x_tok, w.width)
+    rel_y = w.height // 2 if y_tok is None else parse_coord(y_tok, w.height)
+    return rel_x, rel_y, w.x + rel_x, w.y + rel_y
+
+
+# ---------------------------------------------------------------------------
+# Input execution engine (MPX, XSendEvent, Focus fallback)
+# ---------------------------------------------------------------------------
+
+class WindowInputDriver:
+    """Unified keyboard/mouse injection driver supporting mpx, sendevent, focus, and auto."""
+
+    def __init__(
+        self,
+        xb: X11Bindings,
+        disp: str,
+        mode: str = "auto",
+        seat_name: str = "lunar-vseat",
+        verbose: bool = False,
+    ) -> None:
+        self.xb = xb
+        self.disp = disp
+        self.disp_b = disp.encode("utf-8")
+        self.mode = mode
+        self.seat_name = seat_name
+        self.verbose = verbose
+
+        self.dpy = xb.x11.XOpenDisplay(self.disp_b)
+        if not self.dpy:
+            raise RuntimeError(f"Cannot open X11 display '{disp}'")
+        self.root = int(xb.x11.XDefaultRootWindow(self.dpy))
+        self.keymap = KeymapResolver(xb, self.dpy)
+
+        self.seat: VirtualSeat | None = None
+        self.gamepad: UInputGamepad | None = None
+        self.dev_sk: int = 0
+        self.dev_sp: int = 0
+        self.pressed_mpx_kcs: list[int] = []
+        self.pressed_core_kcs: list[int] = []
+        self.pressed_send_ev: list[tuple[int, int, int]] = []  # (wid, kc, state)
+        self.stop_requested = False
+
+        self._saved_focus_wid: int = 0
+        self._saved_focus_rev: int = 0
+        self._saved_ptr_x: int = 0
+        self._saved_ptr_y: int = 0
+        self._focused_mpx_wid: int = 0
+        self._primed_wids: set[int] = set()
+        self._last_active_wid: int = 0
+        self._wid_focus_gen: dict[int, int] = {}
+        self.release_on_close: bool = True
+
+    def close(self) -> None:
+        try:
+            if self.release_on_close:
+                self.release_all_keys()
+        finally:
+            if self.gamepad is not None:
+                self.gamepad.close()
+                self.gamepad = None
+            if self.dev_sk:
+                self.xb.xi.XCloseDevice(self.dpy, self.dev_sk)
+                self.dev_sk = 0
+            if self.dev_sp:
+                self.xb.xi.XCloseDevice(self.dpy, self.dev_sp)
+                self.dev_sp = 0
+            if self.dpy:
+                self.xb.x11.XCloseDisplay(self.dpy)
+                self.dpy = 0
+
+    def _ensure_gamepad(self) -> UInputGamepad:
+        if self.gamepad is None:
+            self.gamepad = UInputGamepad(self.seat_name)
+        return self.gamepad
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            print(f"[lunar-win] {msg}", file=sys.stderr)
+
+    def _ensure_mpx(self) -> VirtualSeat:
+        if self.seat is not None:
+            # Verify cached seat wasn't removed externally (e.g. cleanup --all / xinput remove-master)
+            live = find_virtual_seat(self.xb, self.dpy, self.seat_name)
+            if live is None or live.master_ptr != self.seat.master_ptr or live.master_kbd != self.seat.master_kbd:
+                if self.dev_sk:
+                    self.xb.xi.XCloseDevice(self.dpy, self.dev_sk)
+                    self.dev_sk = 0
+                if self.dev_sp:
+                    self.xb.xi.XCloseDevice(self.dpy, self.dev_sp)
+                    self.dev_sp = 0
+                self.seat = None
+                self._primed_wids.clear()
+                self._focused_mpx_wid = 0
+        if self.seat is None:
+            self.seat = ensure_virtual_seat(self.xb, self.disp_b, self.dpy, self.seat_name)
+        if not self.dev_sk:
+            self.dev_sk = self.xb.xi.XOpenDevice(self.dpy, self.seat.xtest_kbd)
+        if not self.dev_sp:
+            self.dev_sp = self.xb.xi.XOpenDevice(self.dpy, self.seat.xtest_ptr)
+        if not self.dev_sk or not self.dev_sp:
+            raise RuntimeError(
+                f"Failed to open XTest devices for MPX virtual seat '{self.seat_name}'"
+            )
+        return self.seat
+
+    def _send_synthetic_focus_in(self, wid: int) -> None:
+        """Send a targeted FocusIn event ONLY to wid (never FocusOut anywhere else) so SDL2/Chromium/GTK stay active in background."""
+        ev = XEvent()
+        ev.xfocus.type = FOCUS_IN
+        ev.xfocus.send_event = 1
+        ev.xfocus.display = self.dpy
+        ev.xfocus.window = wid
+        ev.xfocus.mode = 0    # NotifyNormal
+        ev.xfocus.detail = 3  # NotifyNonlinear
+        self.xb.x11.XSendEvent(self.dpy, wid, 0, FOCUS_CHANGE_MASK, ctypes.byref(ev))
+
+    def _send_synthetic_enter(self, wid: int, rel_x: int, rel_y: int, abs_x: int, abs_y: int) -> None:
+        ev = XEvent()
+        ev.xcrossing.type = ENTER_NOTIFY
+        ev.xcrossing.send_event = 1
+        ev.xcrossing.display = self.dpy
+        ev.xcrossing.window = wid
+        ev.xcrossing.root = self.root
+        ev.xcrossing.subwindow = 0
+        ev.xcrossing.time = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        ev.xcrossing.x = rel_x
+        ev.xcrossing.y = rel_y
+        ev.xcrossing.x_root = abs_x
+        ev.xcrossing.y_root = abs_y
+        ev.xcrossing.mode = 0    # NotifyNormal
+        ev.xcrossing.detail = 3  # NotifyNonlinear
+        ev.xcrossing.same_screen = 1
+        ev.xcrossing.focus = 1
+        ev.xcrossing.state = 0
+        self.xb.x11.XSendEvent(self.dpy, wid, 0, ENTER_WINDOW_MASK, ctypes.byref(ev))
+
+    def _get_active_window(self) -> int:
+        _, fmt_a, raw_a = _get_prop(self.xb, self.dpy, self.root, "_NET_ACTIVE_WINDOW", XA_WINDOW)
+        vals = _unpack_ulongs(raw_a, fmt_a)
+        return vals[0] if vals else 0
+
+    def _send_net_active_window(self, wid: int) -> None:
+        if not wid:
+            return
+        atom = int(self.xb.x11.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", 0))
+        if not atom:
+            return
+        ev = XEvent()
+        ev.type = 33  # ClientMessage
+        # Populate XClientMessageEvent layout in pad:
+        # [0]=type(int/long), [1]=serial, [2]=send_event, [3]=display, [4]=window, [5]=message_type, [6]=format, [7..11]=data.l[0..4]
+        class XClientMsg(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("l0", ctypes.c_long),
+                ("l1", ctypes.c_long),
+                ("l2", ctypes.c_long),
+                ("l3", ctypes.c_long),
+                ("l4", ctypes.c_long),
+            ]
+        cm = XClientMsg()
+        cm.type = 33
+        cm.send_event = 1
+        cm.display = self.dpy
+        cm.window = wid
+        cm.message_type = atom
+        cm.format = 32
+        cm.l0 = 2  # pager / automation source
+        cm.l1 = CURRENT_TIME
+        cm.l2 = 0
+        substructure_redirect_notify = (1 << 20) | (1 << 19)
+        self.xb.x11.XSendEvent(
+            self.dpy, self.root, 0, substructure_redirect_notify,
+            ctypes.cast(ctypes.byref(cm), ctypes.POINTER(XEvent)),
+        )
+
+    def _resolve_key_target(self, wid: int) -> int:
+        """Prefer wid if it selects KeyPressMask; otherwise BFS viewable descendants that do."""
+        attr = XWindowAttributes()
+        if self.xb.x11.XGetWindowAttributes(self.dpy, wid, ctypes.byref(attr)) != 0:
+            if attr.all_event_masks & KEY_PRESS_MASK:
+                return wid
+
+        best_w = wid
+        best_area = -1
+        queue: list[tuple[int, int]] = [(wid, 0)]
+        visited = 0
+        while queue and visited < 64:
+            cur_w, depth = queue.pop(0)
+            if depth >= 4:
+                continue
+            r_ret = ctypes.c_ulong(0)
+            p_ret = ctypes.c_ulong(0)
+            ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+            ch_len = ctypes.c_uint(0)
+            if self.xb.x11.XQueryTree(
+                self.dpy, cur_w, ctypes.byref(r_ret), ctypes.byref(p_ret),
+                ctypes.byref(ch_ptr), ctypes.byref(ch_len),
+            ) == 0 or not ch_len.value:
+                continue
+            try:
+                children = [int(ch_ptr[i]) for i in range(ch_len.value)]
+            finally:
+                if ch_ptr:
+                    self.xb.x11.XFree(ch_ptr)
+            for c in children:
+                visited += 1
+                if visited > 64:
+                    break
+                ca = XWindowAttributes()
+                if self.xb.x11.XGetWindowAttributes(self.dpy, c, ctypes.byref(ca)) == 0:
+                    continue
+                if ca.map_state != IS_VIEWABLE or ca.c_class != INPUT_OUTPUT:
+                    continue
+                area = ca.width * ca.height
+                if (ca.all_event_masks & KEY_PRESS_MASK) and (area > best_area):
+                    best_w = c
+                    best_area = area
+                if depth + 1 < 4:
+                    queue.append((c, depth + 1))
+        return best_w
+
+    def _record_seat_client(self, wid: int, seat: VirtualSeat) -> None:
+        """Record wid in root property so cleanup always restores ClientPointer -> 2 & clears _LUNAR_BG_INPUT."""
+        cprop = _seat_clients_prop_name(seat.name)
+        _, fmt, raw = _get_prop(self.xb, self.dpy, self.root, cprop, XA_WINDOW)
+        existing = _unpack_ulongs(raw, fmt)
+        if wid not in existing:
+            existing.append(wid)
+            existing = existing[-32:]
+            arr = (ctypes.c_ulong * len(existing))(*existing)
+            catom = int(self.xb.x11.XInternAtom(self.dpy, cprop.encode("ascii"), 0))
+            self.xb.x11.XChangeProperty(
+                self.dpy, self.root, catom, XA_WINDOW, 32, PROP_MODE_REPLACE, arr, len(existing)
+            )
+
+    def _bind_client_pointer(self, wid: int, seat: VirtualSeat) -> None:
+        """Bind wid's XInput2 ClientPointer to seat.master_ptr so XGetInputFocus/XQueryKeymap/XQueryPointer
+        inside games (Sober/SDL, Minecraft/GLFW, Wine/Proton) see this virtual seat instead of the core seat."""
+        self._record_seat_client(wid, seat)
+        active_wid = self._get_active_window()
+        if active_wid == wid:
+            # Never hijack ClientPointer while the user is actively focused on this window
+            return
+        cur_cp = ctypes.c_int(0)
+        already_bound = bool(
+            self.xb.xi.XIGetClientPointer(self.dpy, wid, ctypes.byref(cur_cp))
+            and cur_cp.value == seat.master_ptr
+        )
+        if not already_bound:
+            self.xb.xi.XISetClientPointer(self.dpy, wid, seat.master_ptr)
+            self._log(f"XISetClientPointer {hex(wid)} -> master_ptr={seat.master_ptr}")
+
+    def _get_wm_bg_focus_gen(self, wid: int) -> int:
+        _, fmt, raw = _get_prop(self.xb, self.dpy, wid, "_LUNAR_BG_FOCUS_GEN", XA_CARDINAL)
+        vals = _unpack_ulongs(raw, fmt)
+        return vals[0] if vals else 0
+
+    def _find_unoccluded_point(self, wid: int, rx: int, ry: int, rw: int, rh: int) -> tuple[int, int] | None:
+        if rw <= 4 or rh <= 4 or rx <= -4000 or ry <= -4000:
+            return None
+        for fx, fy in ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)):
+            px = rx + max(2, min(rw - 3, int(rw * fx)))
+            py = ry + max(2, min(rh - 3, int(rh * fy)))
+            if px >= 0 and py >= 0 and not is_point_occluded(self.xb, self.dpy, self.root, wid, px, py):
+                return px, py
+        return None
+
+    def _ensure_mpx_focus(self, wid: int) -> None:
+        seat = self._ensure_mpx()
+        key_wid = self._resolve_key_target(wid)
+
+        # Notify lunar-wm to assert _NET_WM_STATE_FOCUSED, track seat_ptr + seat_kbd + key_wid,
+        # and park offscreen if minimized/off-workspace so the window stays viewable for MPX input.
+        _notify_wm_bg_input(
+            self.xb, self.dpy, self.root, wid, True, seat.master_ptr, seat.master_kbd, key_wid
+        )
+        self.xb.x11.XSync(self.dpy, 0)
+
+        rx, ry, rw, rh, viewable = read_window_geometry(self.xb, self.dpy, self.root, wid)
+        if not viewable:
+            deadline = time.monotonic() + 0.25
+            while time.monotonic() < deadline:
+                time.sleep(0.01)
+                rx, ry, rw, rh, viewable = read_window_geometry(self.xb, self.dpy, self.root, wid)
+                if viewable:
+                    break
+            if viewable:
+                key_wid = self._resolve_key_target(wid)
+                _notify_wm_bg_input(
+                    self.xb, self.dpy, self.root, wid, True, seat.master_ptr, seat.master_kbd, key_wid
+                )
+                self.xb.x11.XSync(self.dpy, 0)
+
+        active_wid = self._get_active_window()
+        is_active = (active_wid == wid)
+        wm_gen = self._get_wm_bg_focus_gen(wid)
+
+        cur_cp = ctypes.c_int(0)
+        has_cp = bool(self.xb.xi.XIGetClientPointer(self.dpy, wid, ctypes.byref(cur_cp)))
+        cp_was_reclaimed = (not is_active) and ((not has_cp) or int(cur_cp.value) != seat.master_ptr)
+
+        self._bind_client_pointer(wid, seat)
+        if key_wid != wid:
+            self._bind_client_pointer(key_wid, seat)
+
+        cur = ctypes.c_ulong(0)
+        self.xb.xi.XIGetFocus(self.dpy, seat.master_kbd, ctypes.byref(cur))
+        need_xisetfocus = (int(cur.value) != key_wid)
+
+        if is_active:
+            # While the user actively focuses wid, keep seat.master_kbd pointing to key_wid
+            # without stealing ClientPointer, and clear primed state so we immediately re-prime
+            # once the user focuses another window.
+            if need_xisetfocus and viewable:
+                self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
+                self.xb.x11.XSync(self.dpy, 0)
+            self._primed_wids.discard(key_wid)
+            self._last_active_wid = active_wid
+            self._wid_focus_gen[wid] = wm_gen
+            self._focused_mpx_wid = key_wid
+            return
+
+        active_left_target = (self._last_active_wid == wid)
+        wm_gen_changed = (wm_gen != 0 and wm_gen != self._wid_focus_gen.get(wid, 0))
+        need_prime = (
+            need_xisetfocus
+            or cp_was_reclaimed
+            or active_left_target
+            or wm_gen_changed
+            or (key_wid not in self._primed_wids)
+        )
+
+        if need_prime:
+            # Position invisible virtual pointer inside an unoccluded region of wid if onscreen.
+            # When occluded/offscreen, do not warp onto (0,0) to avoid poking top-left panels/apps.
+            unocc = self._find_unoccluded_point(wid, rx, ry, rw, rh)
+            if unocc is not None:
+                self._warp_virtual_pointer(seat, unocc[0], unocc[1])
+
+            if viewable:
+                if need_xisetfocus:
+                    self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
+                    self._log(f"XISetFocus master_kbd={seat.master_kbd} -> {hex(key_wid)}")
+                else:
+                    # Bounce virtual master_kbd focus (None -> key_wid) because XISetFocus to the
+                    # already-focused window is a no-op in Xorg; bouncing emits genuine server-side
+                    # CoreFocusIn + XI_FocusIn (send_event=0) after any core FocusOut without
+                    # disturbing the user's active foreground window.
+                    self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, 0, CURRENT_TIME)
+                    self.xb.x11.XSync(self.dpy, 0)
+                    self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
+                    self._log(f"XISetFocus bounce master_kbd={seat.master_kbd} -> {hex(key_wid)}")
+
+            cx = max(1, rw // 2)
+            cy = max(1, rh // 2)
+            self._send_synthetic_enter(key_wid, cx, cy, rx + cx, ry + cy)
+            self._send_synthetic_focus_in(key_wid)
+            if key_wid != wid:
+                self._send_synthetic_focus_in(wid)
+
+            self.xb.x11.XSync(self.dpy, 0)
+            self._primed_wids.add(key_wid)
+            # Allow multi-threaded engines (e.g. Sober SDL -> Roblox DataModel thread) to process
+            # WindowFocused before the first KeyPress arrives.
+            self.sleep_interruptible(0.022)
+
+        self._last_active_wid = active_wid
+        self._wid_focus_gen[wid] = wm_gen
+        self._focused_mpx_wid = key_wid
+
+    def sleep_interruptible(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        end = time.monotonic() + seconds
+        while not self.stop_requested:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.05, rem))
+
+    def release_all_keys(self) -> None:
+        if self.gamepad is not None:
+            self.gamepad.release_all()
+        if self.pressed_mpx_kcs and self.dev_sk:
+            for kc in reversed(self.pressed_mpx_kcs):
+                self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 0, None, 0, 0)
+            self.pressed_mpx_kcs.clear()
+        if self.pressed_core_kcs:
+            for kc in reversed(self.pressed_core_kcs):
+                self.xb.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
+            self.pressed_core_kcs.clear()
+        if self.pressed_send_ev:
+            for wid, kc, state in reversed(self.pressed_send_ev):
+                self._send_xkey(wid, KEY_RELEASE, kc, state)
+            self.pressed_send_ev.clear()
+        if self.dpy:
+            self.xb.x11.XSync(self.dpy, 0)
+
+    # ---- Key sending ----
+
+    def _send_xkey(self, wid: int, ev_type: int, kc: int, state: int) -> None:
+        ev = XEvent()
+        ev.xkey.type = ev_type
+        ev.xkey.send_event = 1
+        ev.xkey.display = self.dpy
+        ev.xkey.window = wid
+        ev.xkey.root = self.root
+        ev.xkey.subwindow = 0
+        ev.xkey.time = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        ev.xkey.x = 1
+        ev.xkey.y = 1
+        ev.xkey.x_root = 1
+        ev.xkey.y_root = 1
+        ev.xkey.state = state
+        ev.xkey.keycode = kc
+        ev.xkey.same_screen = 1
+        mask = KEY_PRESS_MASK if ev_type == KEY_PRESS else KEY_RELEASE_MASK
+        self.xb.x11.XSendEvent(self.dpy, wid, 1, mask, ctypes.byref(ev))
+
+    def _save_core_focus_and_pointer(self) -> None:
+        self._saved_active_wid = self._get_active_window()
+        focus_w = ctypes.c_ulong(0)
+        rev = ctypes.c_int(0)
+        self.xb.x11.XGetInputFocus(self.dpy, ctypes.byref(focus_w), ctypes.byref(rev))
+        self._saved_focus_wid = int(focus_w.value)
+        self._saved_focus_rev = int(rev.value)
+
+        r_w = ctypes.c_ulong(0)
+        c_w = ctypes.c_ulong(0)
+        rx, ry = ctypes.c_int(0), ctypes.c_int(0)
+        wx, wy = ctypes.c_int(0), ctypes.c_int(0)
+        mask = ctypes.c_uint(0)
+        self.xb.x11.XQueryPointer(
+            self.dpy, self.root, ctypes.byref(r_w), ctypes.byref(c_w),
+            ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        self._saved_ptr_x = rx.value
+        self._saved_ptr_y = ry.value
+
+    def _restore_core_focus(self) -> None:
+        prev_active = getattr(self, "_saved_active_wid", 0)
+        if prev_active:
+            self._send_net_active_window(prev_active)
+        if self._saved_focus_wid:
+            self.xb.x11.XSetInputFocus(
+                self.dpy, self._saved_focus_wid, self._saved_focus_rev or 1, CURRENT_TIME
+            )
+        self.xb.x11.XSync(self.dpy, 0)
+
+    def _parse_key_sequence(self, spec: str) -> tuple[list[int], list[int]]:
+        """Parse 'Ctrl+Shift+a' or 'w+d' -> (modifier_kcs, key_kcs)."""
+        tokens = [t.strip() for t in spec.split("+") if t.strip()]
+        if not tokens:
+            raise ValueError(f"Empty key spec: {spec!r}")
+        mod_kcs: list[int] = []
+        main_kcs: list[int] = []
+        shift_kc: int | None = None
+        altgr_kc: int | None = None
+
+        for tok in tokens:
+            cname, _ks, kc, need_shift, need_altgr = self.keymap.resolve_keysym_name(tok)
+            if cname in MODIFIER_NAMES and len(tokens) > 1:
+                if kc not in mod_kcs:
+                    mod_kcs.append(kc)
+            else:
+                if need_shift:
+                    if shift_kc is None:
+                        shift_kc = self.keymap.modifier_keycode("Shift_L")
+                    if shift_kc not in mod_kcs:
+                        mod_kcs.append(shift_kc)
+                if need_altgr:
+                    if altgr_kc is None:
+                        altgr_kc = self.keymap.modifier_keycode("ISO_Level3_Shift")
+                    if altgr_kc not in mod_kcs:
+                        mod_kcs.append(altgr_kc)
+                main_kcs.append(kc)
+
+        if not main_kcs:
+            # Allow holding pure modifier e.g. 'shift'
+            main_kcs = mod_kcs
+            mod_kcs = []
+        return mod_kcs, main_kcs
+
+    def _mpx_key_down(self, wid: int, kc: int) -> None:
+        self._ensure_mpx_focus(wid)
+        self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 1, None, 0, 0)
+        self.pressed_mpx_kcs.append(kc)
+        self.xb.x11.XFlush(self.dpy)
+
+    def _mpx_key_up(self, kc: int) -> None:
+        self._ensure_mpx()
+        self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 0, None, 0, 0)
+        if kc in self.pressed_mpx_kcs:
+            self.pressed_mpx_kcs.remove(kc)
+        self.xb.x11.XFlush(self.dpy)
+
+    def _send_key_chord_impl(
+        self, wid: int, mod_kcs: list[int], main_kcs: list[int], hold_ms: float
+    ) -> None:
+        if self.mode == "sendevent":
+            state = 0
+            shift_kc = self.keymap.modifier_keycode("Shift_L")
+            ctrl_kc = self.keymap.modifier_keycode("Control_L")
+            alt_kc = self.keymap.modifier_keycode("Alt_L")
+            sup_kc = self.keymap.modifier_keycode("Super_L")
+            for mkc in mod_kcs:
+                if mkc == shift_kc:
+                    state |= SHIFT_MASK
+                elif mkc == ctrl_kc:
+                    state |= CONTROL_MASK
+                elif mkc == alt_kc:
+                    state |= MOD1_MASK
+                elif mkc == sup_kc:
+                    state |= MOD4_MASK
+            for mkc in mod_kcs:
+                self._send_xkey(wid, KEY_PRESS, mkc, state)
+                self.pressed_send_ev.append((wid, mkc, state))
+            for kc in main_kcs:
+                self._send_xkey(wid, KEY_PRESS, kc, state)
+                self.pressed_send_ev.append((wid, kc, state))
+            self.xb.x11.XFlush(self.dpy)
+            self.sleep_interruptible(hold_ms / 1000.0)
+            for kc in reversed(main_kcs):
+                self._send_xkey(wid, KEY_RELEASE, kc, state)
+                if (wid, kc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((wid, kc, state))
+            for mkc in reversed(mod_kcs):
+                self._send_xkey(wid, KEY_RELEASE, mkc, state)
+                if (wid, mkc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((wid, mkc, state))
+            self.xb.x11.XFlush(self.dpy)
+            return
+
+        if self.mode == "focus":
+            self._save_core_focus_and_pointer()
+            try:
+                self._log(f"focus -> {hex(wid)} (prev={hex(getattr(self, '_saved_active_wid', 0))}) kcs={mod_kcs + main_kcs} hold={hold_ms:.0f}ms")
+                self._send_net_active_window(wid)
+                self.xb.x11.XSetInputFocus(self.dpy, wid, 1, CURRENT_TIME)
+                self.xb.x11.XSync(self.dpy, 0)
+                self.sleep_interruptible(0.08)
+                for kc in mod_kcs + main_kcs:
+                    self.xb.xtst.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
+                    self.pressed_core_kcs.append(kc)
+                self.xb.x11.XFlush(self.dpy)
+                self.sleep_interruptible(hold_ms / 1000.0)
+                for kc in reversed(mod_kcs + main_kcs):
+                    self.xb.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
+                    if kc in self.pressed_core_kcs:
+                        self.pressed_core_kcs.remove(kc)
+                self.xb.x11.XSync(self.dpy, 0)
+            finally:
+                self._restore_core_focus()
+            return
+
+        # Default: auto / mpx
+        self._ensure_mpx_focus(wid)
+        for kc in mod_kcs + main_kcs:
+            self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 1, None, 0, 0)
+            self.pressed_mpx_kcs.append(kc)
+        self.xb.x11.XFlush(self.dpy)
+        self.sleep_interruptible(hold_ms / 1000.0)
+        for kc in reversed(mod_kcs + main_kcs):
+            self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 0, None, 0, 0)
+            if kc in self.pressed_mpx_kcs:
+                self.pressed_mpx_kcs.remove(kc)
+        self.xb.x11.XSync(self.dpy, 0)
+
+    def send_key(self, wid: int, spec: str, repeat: int = 1, delay_ms: float = 50.0, hold_ms: float = 45.0) -> None:
+        if self.mode == "gamepad":
+            gp = self._ensure_gamepad()
+            toks = [t.strip() for t in spec.split("+") if t.strip()]
+            for i in range(max(1, repeat)):
+                if self.stop_requested:
+                    break
+                for tok in toks:
+                    gp.apply_token(tok, True)
+                self.sleep_interruptible(hold_ms / 1000.0)
+                for tok in reversed(toks):
+                    gp.apply_token(tok, False)
+                if i + 1 < repeat:
+                    self.sleep_interruptible(delay_ms / 1000.0)
+            return
+        mod_kcs, main_kcs = self._parse_key_sequence(spec)
+        for i in range(max(1, repeat)):
+            if self.stop_requested:
+                break
+            self._send_key_chord_impl(wid, mod_kcs, main_kcs, hold_ms)
+            if i + 1 < repeat:
+                self.sleep_interruptible(delay_ms / 1000.0)
+
+    def hold_keys(self, wid: int, spec: str, seconds: float) -> None:
+        if self.mode == "gamepad":
+            self.send_key(wid, spec, repeat=1, hold_ms=max(0.0, seconds * 1000.0))
+            return
+        mod_kcs, main_kcs = self._parse_key_sequence(spec)
+        self._send_key_chord_impl(wid, mod_kcs, main_kcs, max(0.0, seconds * 1000.0))
+
+    def _mod_state_for_kcs(self, mod_kcs: list[int]) -> int:
+        state = 0
+        shift_kc = self.keymap.modifier_keycode("Shift_L")
+        ctrl_kc = self.keymap.modifier_keycode("Control_L")
+        alt_kc = self.keymap.modifier_keycode("Alt_L")
+        sup_kc = self.keymap.modifier_keycode("Super_L")
+        for mkc in mod_kcs:
+            if mkc == shift_kc:
+                state |= SHIFT_MASK
+            elif mkc == ctrl_kc:
+                state |= CONTROL_MASK
+            elif mkc == alt_kc:
+                state |= MOD1_MASK
+            elif mkc == sup_kc:
+                state |= MOD4_MASK
+        return state
+
+    def key_down(self, wid: int, spec: str) -> None:
+        if self.mode == "gamepad":
+            gp = self._ensure_gamepad()
+            for tok in [t.strip() for t in spec.split("+") if t.strip()]:
+                gp.apply_token(tok, True)
+            return
+        mod_kcs, main_kcs = self._parse_key_sequence(spec)
+        if self.mode == "sendevent":
+            state = self._mod_state_for_kcs(mod_kcs)
+            for kc in mod_kcs + main_kcs:
+                self._send_xkey(wid, KEY_PRESS, kc, state)
+                self.pressed_send_ev.append((wid, kc, state))
+            self.xb.x11.XFlush(self.dpy)
+        else:
+            for kc in mod_kcs + main_kcs:
+                self._mpx_key_down(wid, kc)
+
+    def key_up(self, wid: int, spec: str) -> None:
+        if self.mode == "gamepad":
+            gp = self._ensure_gamepad()
+            for tok in reversed([t.strip() for t in spec.split("+") if t.strip()]):
+                gp.apply_token(tok, False)
+            return
+        mod_kcs, main_kcs = self._parse_key_sequence(spec)
+        if self.mode == "sendevent":
+            state = self._mod_state_for_kcs(mod_kcs)
+            for kc in reversed(mod_kcs + main_kcs):
+                self._send_xkey(wid, KEY_RELEASE, kc, state)
+                if (wid, kc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((wid, kc, state))
+            self.xb.x11.XFlush(self.dpy)
+        else:
+            for kc in reversed(mod_kcs + main_kcs):
+                self._mpx_key_up(kc)
+
+    def type_text(self, wid: int, text: str, delay_ms: float = 12.0, enter: bool = False) -> None:
+        shift_kc = self.keymap.modifier_keycode("Shift_L")
+        altgr_kc = None
+        for ch in text:
+            if self.stop_requested:
+                break
+            _ks, kc, need_shift, need_altgr = self.keymap.resolve_char(ch)
+            mods: list[int] = []
+            if need_shift:
+                mods.append(shift_kc)
+            if need_altgr:
+                if altgr_kc is None:
+                    try:
+                        altgr_kc = self.keymap.modifier_keycode("ISO_Level3_Shift")
+                    except ValueError:
+                        altgr_kc = 0
+                if altgr_kc:
+                    mods.append(altgr_kc)
+            self._send_key_chord_impl(wid, mods, [kc], hold_ms=10.0)
+            if delay_ms > 0:
+                self.sleep_interruptible(delay_ms / 1000.0)
+        if enter and not self.stop_requested:
+            self.send_key(wid, "Return", hold_ms=25.0)
+
+    # ---- Pointer sending (occlusion-safe!) ----
+
+    def _resolve_deepest_child(self, wid: int, rel_x: int, rel_y: int) -> tuple[int, int, int]:
+        """Walk down viewable InputOutput child windows to find deepest target at (rel_x, rel_y)."""
+        cur = wid
+        lx, ly = rel_x, rel_y
+        for _ in range(12):
+            r_ret = ctypes.c_ulong(0)
+            p_ret = ctypes.c_ulong(0)
+            ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+            ch_len = ctypes.c_uint(0)
+            if self.xb.x11.XQueryTree(
+                self.dpy, cur, ctypes.byref(r_ret), ctypes.byref(p_ret),
+                ctypes.byref(ch_ptr), ctypes.byref(ch_len),
+            ) == 0:
+                break
+            nxt = 0
+            try:
+                for i in range(ch_len.value - 1, -1, -1):
+                    child = int(ch_ptr[i])
+                    attr = XWindowAttributes()
+                    if self.xb.x11.XGetWindowAttributes(self.dpy, child, ctypes.byref(attr)) == 0:
+                        continue
+                    if attr.map_state != IS_VIEWABLE or attr.c_class != INPUT_OUTPUT:
+                        continue
+                    if attr.x <= lx < (attr.x + attr.width) and attr.y <= ly < (attr.y + attr.height):
+                        nxt = child
+                        lx -= attr.x
+                        ly -= attr.y
+                        break
+            finally:
+                if ch_ptr:
+                    self.xb.x11.XFree(ch_ptr)
+            if not nxt:
+                break
+            cur = nxt
+        return cur, lx, ly
+
+    def _send_xbutton(self, wid: int, ev_type: int, btn: int, rel_x: int, rel_y: int, abs_x: int, abs_y: int) -> None:
+        target_w, tx, ty = self._resolve_deepest_child(wid, rel_x, rel_y)
+        ev = XEvent()
+        ev.xbutton.type = ev_type
+        ev.xbutton.send_event = 1
+        ev.xbutton.display = self.dpy
+        ev.xbutton.window = target_w
+        ev.xbutton.root = self.root
+        ev.xbutton.subwindow = 0
+        ev.xbutton.time = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        ev.xbutton.x = tx
+        ev.xbutton.y = ty
+        ev.xbutton.x_root = abs_x
+        ev.xbutton.y_root = abs_y
+        ev.xbutton.state = (1 << (7 + btn)) if ev_type == BUTTON_RELEASE and 1 <= btn <= 3 else 0
+        ev.xbutton.button = btn
+        ev.xbutton.same_screen = 1
+        mask = BUTTON_PRESS_MASK if ev_type == BUTTON_PRESS else BUTTON_RELEASE_MASK
+        self.xb.x11.XSendEvent(self.dpy, target_w, 1, mask, ctypes.byref(ev))
+
+    def _send_xmotion(self, wid: int, rel_x: int, rel_y: int, abs_x: int, abs_y: int) -> None:
+        target_w, tx, ty = self._resolve_deepest_child(wid, rel_x, rel_y)
+        ev = XEvent()
+        ev.xmotion.type = MOTION_NOTIFY
+        ev.xmotion.send_event = 1
+        ev.xmotion.display = self.dpy
+        ev.xmotion.window = target_w
+        ev.xmotion.root = self.root
+        ev.xmotion.subwindow = 0
+        ev.xmotion.time = int(time.monotonic() * 1000) & 0xFFFFFFFF
+        ev.xmotion.x = tx
+        ev.xmotion.y = ty
+        ev.xmotion.x_root = abs_x
+        ev.xmotion.y_root = abs_y
+        ev.xmotion.state = 0
+        ev.xmotion.is_hint = b"\x00"
+        ev.xmotion.same_screen = 1
+        self.xb.x11.XSendEvent(self.dpy, target_w, 1, POINTER_MOTION_MASK, ctypes.byref(ev))
+
+    def _warp_virtual_pointer(self, seat: VirtualSeat, abs_x: int, abs_y: int) -> None:
+        """Synchronize both XTEST slave pointer valuators (dev_sp) and virtual master pointer."""
+        axes = (ctypes.c_int * 2)(int(abs_x), int(abs_y))
+        self.xb.xtst.XTestFakeDeviceMotionEvent(self.dpy, self.dev_sp, 0, 0, axes, 2, 0)
+        self.xb.xi.XIWarpPointer(
+            self.dpy, seat.master_ptr, 0, self.root, 0.0, 0.0, 0, 0, float(abs_x), float(abs_y)
+        )
+
+    def move_pointer(self, w: WindowInfo, x_tok: str | None, y_tok: str | None) -> None:
+        rel_x, rel_y, abs_x, abs_y = parse_point(x_tok, y_tok, w)
+        occluded = is_point_occluded(self.xb, self.dpy, self.root, w.wid, abs_x, abs_y)
+        if self.mode == "sendevent" or (self.mode in ("auto", "mpx") and occluded):
+            self._log(f"move via XSendEvent (occluded={occluded}) -> {hex(w.wid)} rel=({rel_x},{rel_y})")
+            target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
+            self._send_synthetic_focus_in(w.wid)
+            self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
+            self._send_xmotion(w.wid, rel_x, rel_y, abs_x, abs_y)
+            self.xb.x11.XFlush(self.dpy)
+            return
+
+        if self.mode == "focus":
+            self.xb.x11.XWarpPointer(self.dpy, 0, self.root, 0, 0, 0, 0, abs_x, abs_y)
+            self.xb.x11.XFlush(self.dpy)
+            return
+
+        seat = self._ensure_mpx()
+        self._bind_client_pointer(w.wid, seat)
+        target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
+        self._send_synthetic_focus_in(w.wid)
+        self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
+        self._warp_virtual_pointer(seat, abs_x, abs_y)
+        self.xb.x11.XFlush(self.dpy)
+
+    def move_pointer_relative(self, w: WindowInfo, dx: int, dy: int) -> None:
+        """Send relative XI_RawMotion delta on the virtual pointer (for 3D camera look)."""
+        seat = self._ensure_mpx()
+        self._ensure_mpx_focus(w.wid)
+        axes = (ctypes.c_int * 2)(int(dx), int(dy))
+        self.xb.xtst.XTestFakeDeviceMotionEvent(self.dpy, self.dev_sp, 1, 0, axes, 2, 0)
+        self.xb.x11.XFlush(self.dpy)
+
+    def click(
+        self,
+        w: WindowInfo,
+        x_tok: str | None,
+        y_tok: str | None,
+        button: int = 1,
+        double: bool = False,
+        hold_ms: float = 35.0,
+    ) -> None:
+        rel_x, rel_y, abs_x, abs_y = parse_point(x_tok, y_tok, w)
+        occluded = is_point_occluded(self.xb, self.dpy, self.root, w.wid, abs_x, abs_y)
+        if occluded and x_tok is None and y_tok is None and self.mode in ("auto", "mpx"):
+            # For default (unspecified coordinate) clicks, prefer any unoccluded point on the
+            # window so XI2-only apps (Sober/SDL3, GTK3, Chromium) receive real hardware clicks.
+            unocc = self._find_unoccluded_point(w.wid, w.x, w.y, w.width, w.height)
+            if unocc is not None:
+                abs_x, abs_y = unocc
+                rel_x, rel_y = abs_x - w.x, abs_y - w.y
+                occluded = False
+        clicks = 2 if double else 1
+
+        if self.mode == "sendevent" or (self.mode in ("auto", "mpx") and occluded):
+            self._log(f"click via XSendEvent (occluded={occluded}) -> {hex(w.wid)} rel=({rel_x},{rel_y}) btn={button}")
+            self._ensure_mpx_focus(w.wid)
+            target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
+            self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
+            self._send_xmotion(w.wid, rel_x, rel_y, abs_x, abs_y)
+            for i in range(clicks):
+                self._send_xbutton(w.wid, BUTTON_PRESS, button, rel_x, rel_y, abs_x, abs_y)
+                self.xb.x11.XFlush(self.dpy)
+                self.sleep_interruptible(hold_ms / 1000.0)
+                self._send_xbutton(w.wid, BUTTON_RELEASE, button, rel_x, rel_y, abs_x, abs_y)
+                self.xb.x11.XFlush(self.dpy)
+                if i + 1 < clicks:
+                    self.sleep_interruptible(0.06)
+            return
+
+        if self.mode == "focus":
+            self._save_core_focus_and_pointer()
+            try:
+                self._send_net_active_window(w.wid)
+                self.xb.x11.XSetInputFocus(self.dpy, w.wid, 1, CURRENT_TIME)
+                self.xb.x11.XSync(self.dpy, 0)
+                self.sleep_interruptible(0.025)
+                self.xb.x11.XWarpPointer(self.dpy, 0, self.root, 0, 0, 0, 0, abs_x, abs_y)
+                self.xb.x11.XSync(self.dpy, 0)
+                for i in range(clicks):
+                    self.xb.xtst.XTestFakeButtonEvent(self.dpy, button, 1, 0)
+                    self.xb.x11.XFlush(self.dpy)
+                    self.sleep_interruptible(hold_ms / 1000.0)
+                    self.xb.xtst.XTestFakeButtonEvent(self.dpy, button, 0, 0)
+                    self.xb.x11.XFlush(self.dpy)
+                    if i + 1 < clicks:
+                        self.sleep_interruptible(0.06)
+            finally:
+                self.xb.x11.XWarpPointer(
+                    self.dpy, 0, self.root, 0, 0, 0, 0, self._saved_ptr_x, self._saved_ptr_y
+                )
+                self._restore_core_focus()
+            return
+
+        # Default unoccluded MPX hardware click (virtual seat only, core mouse & focus untouched!)
+        seat = self._ensure_mpx()
+        self._ensure_mpx_focus(w.wid)
+        target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
+        self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
+        self._log(f"click via MPX ptr={seat.master_ptr} -> {hex(w.wid)} abs=({abs_x},{abs_y}) btn={button}")
+        self._warp_virtual_pointer(seat, abs_x, abs_y)
+        self.xb.x11.XSync(self.dpy, 0)
+        self.sleep_interruptible(0.008)
+        for i in range(clicks):
+            self.xb.xtst.XTestFakeDeviceButtonEvent(self.dpy, self.dev_sp, button, 1, None, 0, 0)
+            self.xb.x11.XFlush(self.dpy)
+            self.sleep_interruptible(hold_ms / 1000.0)
+            self.xb.xtst.XTestFakeDeviceButtonEvent(self.dpy, self.dev_sp, button, 0, None, 0, 0)
+            self.xb.x11.XSync(self.dpy, 0)
+            if i + 1 < clicks:
+                self.sleep_interruptible(0.06)
+
+    def scroll(
+        self,
+        w: WindowInfo,
+        direction: str,
+        steps: int = 3,
+        x_tok: str | None = None,
+        y_tok: str | None = None,
+    ) -> None:
+        d = direction.strip().lower()
+        btn_map = {"up": 4, "down": 5, "left": 6, "right": 7}
+        if d not in btn_map:
+            raise ValueError(f"Invalid scroll direction '{direction}' (expected up|down|left|right)")
+        btn = btn_map[d]
+        for _ in range(max(1, steps)):
+            if self.stop_requested:
+                break
+            self.click(w, x_tok, y_tok, button=btn, hold_ms=10.0)
+            self.sleep_interruptible(0.025)
+
+    # ---- Batch macro runner ----
+
+    def run_sequence(self, target_str: str, script_source: str, index: int = 0, loop_count: int | None = None) -> None:
+        """Execute semicolon or newline separated commands against target window."""
+        p = Path(script_source)
+        text = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else script_source
+
+        raw_lines: list[str] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            for part in line.split(";"):
+                part = part.strip()
+                if part:
+                    raw_lines.append(part)
+
+        if not raw_lines:
+            raise ValueError("No commands provided to run")
+
+        w = resolve_window(self.xb, self.dpy, target_str, index=index)
+        iteration = 0
+        while not self.stop_requested:
+            iteration += 1
+            for cmd_line in raw_lines:
+                if self.stop_requested:
+                    break
+                toks = _split_tokens(cmd_line)
+                if not toks:
+                    continue
+                op = toks[0].lower()
+                args = toks[1:]
+                if op in ("sleep", "wait"):
+                    self.sleep_interruptible(float(args[0]))
+                elif op == "key":
+                    self.send_key(w.wid, args[0], hold_ms=float(args[1]) if len(args) > 1 else 45.0)
+                elif op == "hold":
+                    self.hold_keys(w.wid, args[0], float(args[1]))
+                elif op == "keydown":
+                    self.key_down(w.wid, args[0])
+                elif op == "keyup":
+                    self.key_up(w.wid, args[0])
+                elif op == "type":
+                    self.type_text(w.wid, args[0], enter=("--enter" in args))
+                elif op == "click":
+                    pos = [a for a in args if not a.startswith("--")]
+                    btn = 1
+                    for j, a in enumerate(args):
+                        if a == "--button" and j + 1 < len(args):
+                            btn = int(args[j + 1])
+                    # Re-read geometry lazily in case window moved slightly
+                    rx, ry, rw, rh, mapped = read_window_geometry(self.xb, self.dpy, self.root, w.wid)
+                    if rw > 0 and rh > 0:
+                        w.x, w.y, w.width, w.height, w.mapped = rx, ry, rw, rh, mapped
+                    x_tok = pos[0] if len(pos) >= 1 else None
+                    y_tok = pos[1] if len(pos) >= 2 else None
+                    self.click(w, x_tok, y_tok, button=btn, double=("--double" in args))
+                elif op == "move":
+                    self.move_pointer(w, args[0], args[1])
+                elif op == "moverel":
+                    self.move_pointer_relative(w, int(args[0]), int(args[1]))
+                elif op == "scroll":
+                    steps = int(args[1]) if len(args) > 1 else 3
+                    x_tok = args[2] if len(args) > 2 else None
+                    y_tok = args[3] if len(args) > 3 else None
+                    self.scroll(w, args[0], steps=steps, x_tok=x_tok, y_tok=y_tok)
+                else:
+                    raise ValueError(f"Unknown sequence command '{op}' in: {cmd_line}")
+            if loop_count is None:
+                break
+            if loop_count > 0 and iteration >= loop_count:
+                break
+
+
+def _split_tokens(line: str) -> list[str]:
+    import shlex
+    return shlex.split(line)
+
+
+# ---------------------------------------------------------------------------
+# CLI Parsing & Dispatch
+# ---------------------------------------------------------------------------
+
+EXAMPLES_TEXT = """# 1) List open windows and their XIDs/classes
+lunar-win list
+
+# 2) Roblox / Sober AFK grind script (run from Antigravity while coding!)
+cat <<'EOF' > /tmp/sober_afk.sh
+#!/usr/bin/env bash
+trap 'lunar-win cleanup; exit 0' INT TERM EXIT
+while true; do
+    lunar-win hold sober w 1.5
+    lunar-win click sober 50% 50%
+    lunar-win key sober space
+    lunar-win hold sober d 0.8
+    sleep 1
+done
+EOF
+chmod +x /tmp/sober_afk.sh && /tmp/sober_afk.sh
+
+# 3) Or run an inline single-connection macro loop cleanly:
+lunar-win run sober "hold w 1.5; click 50% 50%; key space; sleep 1" --loop
+
+# 4) Send a message in Discord without stealing focus from Antigravity
+lunar-win click discord 50% -40
+lunar-win type discord "Hello from lunar-win!" --enter
+
+# 5) Control Brave in the background (pause YouTube / scroll)
+lunar-win key brave space
+lunar-win scroll brave down 5
+"""
+
+
+def _usage() -> str:
+    return """Usage: lunar-win [GLOBAL_OPTIONS] <command> [ARGS...]
+
+Commands:
+  list [--json]                             List open X11 windows
+  find <target> [--index N]                 Print matching window XID
+  key <target> <combo> [--repeat N] [--delay MS] [--hold MS]
+  hold <target> <keys> <seconds>            Hold key(s) (e.g. w, w+d, w+shift)
+  keydown <target> <key>                    Press and leave key down
+  keyup <target> <key>                      Release held key
+  type <target> <text> [--delay MS] [--enter]
+  click <target> [x y] [--button B] [--double] [--hold MS]
+  move <target> <x> <y>                     Move virtual pointer inside window
+  moverel <target> <dx> <dy>                Relative pointer motion (3D camera look)
+  scroll <target> <up|down|left|right> [steps] [x y]
+  run <target> <cmds_or_file> [--loop [N]]  Run multi-step macro (loop optional)
+  diagnose <target> [--json]                Inspect game input masks, focus & occlusion
+  status                                    Show active lunar-win MPX seats
+  cleanup [--seat NAME | --all]             Remove MPX virtual seat(s) & cursor
+  examples                                  Print ready-to-use .sh examples
+
+Global options:
+  --mode <auto|mpx|gamepad|sendevent|focus> Input backend (default: auto)
+  --seat <name>                             Virtual seat name (default: lunar-vseat)
+  --display <display>                       X11 DISPLAY (default: $DISPLAY or :0)
+  --index <N>                               Pick Nth match if multiple windows exist
+  -v, --verbose                             Debug logging to stderr
+  -h, --help                                Show this help message
+"""
+
+
+def _extract_opts(argv: list[str]) -> tuple[dict[str, Any], list[str]]:
+    opts: dict[str, Any] = {
+        "mode": "auto",
+        "seat": "lunar-vseat",
+        "display": os.environ.get("DISPLAY") or ":0",
+        "index": 0,
+        "verbose": False,
+        "json": False,
+        "repeat": 1,
+        "delay": None,
+        "hold": None,
+        "enter": False,
+        "button": 1,
+        "double": False,
+        "loop": None,
+        "all": False,
+        "help": False,
+    }
+    pos: list[str] = []
+    i = 0
+    end_of_opts = False
+    while i < len(argv):
+        a = argv[i]
+        if end_of_opts:
+            pos.append(a)
+            i += 1
+            continue
+        if a == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        if a in ("-h", "--help"):
+            opts["help"] = True
+            i += 1
+        elif a in ("-v", "--verbose"):
+            opts["verbose"] = True
+            i += 1
+        elif a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a == "--enter":
+            opts["enter"] = True
+            i += 1
+        elif a == "--double":
+            opts["double"] = True
+            i += 1
+        elif a == "--all":
+            opts["all"] = True
+            i += 1
+        elif a == "--loop":
+            if i + 1 < len(argv) and argv[i + 1].isdigit():
+                opts["loop"] = int(argv[i + 1])
+                i += 2
+            else:
+                opts["loop"] = 0  # infinite
+                i += 1
+        elif a in ("--mode", "--seat", "--display") and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 2
+        elif a in ("--index", "--repeat", "--button") and i + 1 < len(argv):
+            try:
+                opts[a[2:]] = int(argv[i + 1])
+                i += 2
+            except ValueError:
+                pos.append(a)
+                i += 1
+        elif a in ("--delay", "--hold") and i + 1 < len(argv):
+            try:
+                opts[a[2:]] = float(argv[i + 1])
+                i += 2
+            except ValueError:
+                pos.append(a)
+                i += 1
+        elif a.startswith("--") and "=" in a:
+            k, v = a[2:].split("=", 1)
+            try:
+                if k in ("index", "repeat", "button", "loop"):
+                    opts[k] = int(v)
+                elif k in ("delay", "hold"):
+                    opts[k] = float(v)
+                elif k in opts:
+                    opts[k] = v
+                else:
+                    pos.append(a)
+            except ValueError:
+                pos.append(a)
+            i += 1
+        else:
+            pos.append(a)
+            i += 1
+    return opts, pos
+
+
+def _stop_seat_daemon(disp: str, seat_name: str) -> None:
+    sock_p = _seat_sock_path(disp, seat_name)
+    if not sock_p.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(str(sock_p))
+            s.sendall(b'{"cmd":"__quit__"}\n')
+            s.recv(128)
+    except Exception:
+        pass
+    try:
+        sock_p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _execute_driver_command(
+    driver: WindowInputDriver,
+    cmd: str,
+    target_str: str,
+    rest: list[str],
+    opts: dict[str, Any],
+) -> tuple[int, str]:
+    driver.mode = str(opts.get("mode", "auto")).lower()
+    driver.verbose = bool(opts.get("verbose", False))
+    w = resolve_window(driver.xb, driver.dpy, target_str, index=int(opts.get("index", 0)))
+    if cmd == "key":
+        if not rest:
+            return 2, "Usage: lunar-win key <target> <combo>"
+        delay_ms = 50.0 if opts.get("delay") is None else float(opts["delay"])
+        hold_ms = 45.0 if opts.get("hold") is None else float(opts["hold"])
+        driver.send_key(
+            w.wid, rest[0], repeat=int(opts.get("repeat", 1)), delay_ms=delay_ms, hold_ms=hold_ms
+        )
+    elif cmd == "hold":
+        if len(rest) < 2:
+            return 2, "Usage: lunar-win hold <target> <keys> <seconds>"
+        driver.hold_keys(w.wid, rest[0], float(rest[1]))
+    elif cmd == "keydown":
+        if not rest:
+            return 2, "Usage: lunar-win keydown <target> <key>"
+        driver.key_down(w.wid, rest[0])
+    elif cmd == "keyup":
+        if not rest:
+            return 2, "Usage: lunar-win keyup <target> <key>"
+        driver.key_up(w.wid, rest[0])
+    elif cmd == "type":
+        if not rest:
+            return 2, "Usage: lunar-win type <target> <text>"
+        delay_ms = 12.0 if opts.get("delay") is None else float(opts["delay"])
+        driver.type_text(w.wid, rest[0], delay_ms=delay_ms, enter=bool(opts.get("enter", False)))
+    elif cmd == "click":
+        x_tok = rest[0] if len(rest) >= 1 else None
+        y_tok = rest[1] if len(rest) >= 2 else None
+        hold_ms = 35.0 if opts.get("hold") is None else float(opts["hold"])
+        driver.click(
+            w, x_tok, y_tok,
+            button=int(opts.get("button", 1)), double=bool(opts.get("double", False)), hold_ms=hold_ms,
+        )
+    elif cmd == "move":
+        if len(rest) < 2:
+            return 2, "Usage: lunar-win move <target> <x> <y>"
+        driver.move_pointer(w, rest[0], rest[1])
+    elif cmd == "moverel":
+        if len(rest) < 2:
+            return 2, "Usage: lunar-win moverel <target> <dx> <dy>"
+        driver.move_pointer_relative(w, int(rest[0]), int(rest[1]))
+    elif cmd == "scroll":
+        if not rest:
+            return 2, "Usage: lunar-win scroll <target> <up|down|left|right> [steps] [x y]"
+        steps = int(rest[1]) if len(rest) > 1 else 3
+        x_tok = rest[2] if len(rest) > 2 else None
+        y_tok = rest[3] if len(rest) > 3 else None
+        driver.scroll(w, rest[0], steps=steps, x_tok=x_tok, y_tok=y_tok)
+    elif cmd == "run":
+        if not rest:
+            return 2, "Usage: lunar-win run <target> <commands_or_file> [--loop [N]]"
+        driver.run_sequence(
+            target_str, rest[0], index=int(opts.get("index", 0)), loop_count=opts.get("loop")
+        )
+    else:
+        return 2, f"lunar-win: unknown command '{cmd}'\n{_usage()}"
+    return 0, ""
+
+
+def _run_seat_daemon(xb: X11Bindings, disp: str, seat_name: str) -> int:
+    sock_p = _seat_sock_path(disp, seat_name)
+    try:
+        sock_p.unlink(missing_ok=True)
+    except Exception:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_p))
+    os.chmod(sock_p, 0o600)
+    srv.listen(8)
+    srv.settimeout(300.0)
+
+    driver = WindowInputDriver(xb, disp, mode="auto", seat_name=seat_name, verbose=False)
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        driver.stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    try:
+        while not driver.stop_requested:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(60.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf:
+                    continue
+                try:
+                    req = json.loads(buf.decode("utf-8", errors="ignore").strip())
+                except Exception as exc:
+                    conn.sendall((json.dumps({"rc": 1, "err": str(exc)}) + "\n").encode("utf-8"))
+                    continue
+                rcmd = str(req.get("cmd", ""))
+                if rcmd == "__quit__":
+                    conn.sendall(b'{"rc":0,"err":""}\n')
+                    break
+                if rcmd == "__ping__":
+                    conn.sendall(b'{"rc":0,"err":"pong"}\n')
+                    continue
+                try:
+                    with SeatLock(disp, seat_name):
+                        rc, err = _execute_driver_command(
+                            driver,
+                            rcmd,
+                            str(req.get("target", "")),
+                            list(req.get("rest", [])),
+                            dict(req.get("opts", {})),
+                        )
+                except (LookupError, ValueError, RuntimeError) as exc:
+                    rc, err = 1, f"lunar-win: {exc}"
+                except Exception as exc:
+                    rc, err = 1, f"lunar-win: {exc}"
+                resp = json.dumps({"rc": rc, "err": err}) + "\n"
+                try:
+                    conn.sendall(resp.encode("utf-8"))
+                except Exception:
+                    pass
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+        try:
+            sock_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        driver.close()
+    return 0
+
+
+def _compute_daemon_timeout(cmd: str, rest: list[str], opts: dict[str, Any]) -> float:
+    base = 30.0
+    try:
+        if cmd == "hold" and len(rest) >= 2:
+            base = max(base, float(rest[1]) + 20.0)
+        elif cmd == "key":
+            rep = max(1, int(opts.get("repeat", 1)))
+            hold_s = (45.0 if opts.get("hold") is None else float(opts["hold"])) / 1000.0
+            delay_s = (50.0 if opts.get("delay") is None else float(opts["delay"])) / 1000.0
+            base = max(base, rep * (hold_s + delay_s) + 20.0)
+        elif cmd == "type" and rest:
+            delay_s = (12.0 if opts.get("delay") is None else float(opts["delay"])) / 1000.0
+            base = max(base, len(rest[0]) * (delay_s + 0.03) + 20.0)
+    except Exception:
+        pass
+    return base
+
+
+def _try_send_via_daemon(
+    disp: str,
+    seat_name: str,
+    cmd: str,
+    target_str: str,
+    rest: list[str],
+    opts: dict[str, Any],
+) -> int | None:
+    if cmd == "run" or opts.get("verbose"):
+        return None
+    sock_p = _seat_sock_path(disp, seat_name)
+    req_timeout = _compute_daemon_timeout(cmd, rest, opts)
+
+    def _connect_and_send() -> int | None:
+        if not sock_p.exists():
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(req_timeout)
+                s.connect(str(sock_p))
+                payload = json.dumps({
+                    "cmd": cmd,
+                    "target": target_str,
+                    "rest": rest,
+                    "opts": opts,
+                }) + "\n"
+                s.sendall(payload.encode("utf-8"))
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf:
+                    return None
+                resp = json.loads(buf.decode("utf-8", errors="ignore").strip())
+                err = str(resp.get("err", ""))
+                if err:
+                    print(err, file=sys.stderr)
+                return int(resp.get("rc", 0))
+        except (ConnectionRefusedError, FileNotFoundError):
+            try:
+                sock_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return None
+        except Exception:
+            return None
+
+    res = _connect_and_send()
+    if res is not None:
+        return res
+
+    # Auto-spawn persistent seat daemon in background so subsequent calls & hold grabs stay alive
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--display", disp, "--seat", seat_name, "__daemon__"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if sock_p.exists():
+                res = _connect_and_send()
+                if res is not None:
+                    return res
+            time.sleep(0.015)
+    except Exception:
+        pass
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    opts, pos = _extract_opts(raw)
+    if opts["help"] or not pos:
+        print(_usage(), end="")
+        return 0
+
+    cmd = pos[0].lower()
+    args = pos[1:]
+
+    if cmd == "examples":
+        print(EXAMPLES_TEXT, end="")
+        return 0
+
+    xb = X11Bindings()
+    disp = str(opts["display"])
+    mode = str(opts["mode"]).lower()
+    if mode not in ("auto", "mpx", "gamepad", "sendevent", "focus"):
+        print(f"lunar-win: invalid mode '{mode}'", file=sys.stderr)
+        return 2
+
+    if cmd == "__daemon__":
+        return _run_seat_daemon(xb, disp, str(opts["seat"]))
+
+    if cmd == "list":
+        dpy = xb.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            print(f"lunar-win: cannot open display '{disp}'", file=sys.stderr)
+            return 1
+        try:
+            wins, cur_d, act = list_managed_windows(xb, dpy)
+            if opts["json"]:
+                print(json.dumps({
+                    "display": disp,
+                    "current_desktop": cur_d,
+                    "active_window": hex(act) if act else None,
+                    "windows": [w.to_dict() for w in wins],
+                }, indent=2))
+            else:
+                for w in wins:
+                    mark = "*" if w.wid == act else " "
+                    st = "FS" if w.fullscreen else ("MIN" if w.minimized else ("VIS" if w.mapped else "UNM"))
+                    cls = w.wm_instance or w.wm_class or w.comm or "?"
+                    print(
+                        f"{mark} {hex(w.wid):>10s}  {w.width:4d}x{w.height:<4d}+{w.x:<+5d}{w.y:<+5d}  "
+                        f"D{w.desktop} {st:3s}  [{cls}]  {w.title}"
+                    )
+        finally:
+            xb.x11.XCloseDisplay(dpy)
+        return 0
+
+    if cmd == "find":
+        if not args:
+            print("Usage: lunar-win find <target>", file=sys.stderr)
+            return 2
+        dpy = xb.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return 1
+        try:
+            w = resolve_window(xb, dpy, args[0], index=int(opts["index"]))
+            if opts["json"]:
+                print(json.dumps(w.to_dict(), indent=2))
+            else:
+                print(hex(w.wid))
+            return 0
+        except LookupError as exc:
+            print(f"lunar-win: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            xb.x11.XCloseDisplay(dpy)
+
+    if cmd == "diagnose":
+        if not args:
+            print("Usage: lunar-win diagnose <target> [--json]", file=sys.stderr)
+            return 2
+        dpy = xb.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return 1
+        try:
+            root = int(xb.x11.XDefaultRootWindow(dpy))
+            w = resolve_window(xb, dpy, args[0], index=int(opts["index"]))
+            attr = XWindowAttributes()
+            xb.x11.XGetWindowAttributes(dpy, w.wid, ctypes.byref(attr))
+            cx, cy = w.x + w.width // 2, w.y + w.height // 2
+            occ = is_point_occluded(xb, dpy, root, w.wid, cx, cy)
+            cp = ctypes.c_int(0)
+            has_cp = bool(xb.xi.XIGetClientPointer(dpy, w.wid, ctypes.byref(cp)))
+            _, fmt_bg, raw_bg = _get_prop(xb, dpy, w.wid, "_LUNAR_BG_INPUT", XA_CARDINAL)
+            bg_vals = _unpack_ulongs(raw_bg, fmt_bg)
+            bg_active = bool(bg_vals and bg_vals[0] != 0)
+            _, fmt_gen, raw_gen = _get_prop(xb, dpy, w.wid, "_LUNAR_BG_FOCUS_GEN", XA_CARDINAL)
+            gen_vals = _unpack_ulongs(raw_gen, fmt_gen)
+            bg_focus_gen = gen_vals[0] if gen_vals else 0
+
+            # Note: XIGetSelectedEvents only returns masks selected by the calling connection,
+            # not other clients. Infer XInput2 pointer/keyboard usage from core masks + toolkit pattern.
+            core_kp = bool(attr.all_event_masks & KEY_PRESS_MASK)
+            core_bp = bool(attr.all_event_masks & BUTTON_PRESS_MASK)
+            core_mot = bool(attr.all_event_masks & POINTER_MOTION_MASK)
+            core_foc = bool(attr.all_event_masks & FOCUS_CHANGE_MASK)
+            uses_xi2_pointer = (not core_bp) and (not core_mot)
+            uses_xi2_keys = (not core_kp) and core_foc
+
+            seat_bindings: list[str] = []
+            for s in list_all_lunar_seats(xb, dpy):
+                sf = ctypes.c_ulong(0)
+                xb.xi.XIGetFocus(dpy, s.master_kbd, ctypes.byref(sf))
+                if int(sf.value) == w.wid or (has_cp and int(cp.value) == s.master_ptr):
+                    seat_bindings.append(
+                        f"{s.name}(ptr={s.master_ptr},kbd={s.master_kbd},focus={hex(int(sf.value))})"
+                    )
+
+            _, fmt_a, raw_a = _get_prop(xb, dpy, root, "_NET_ACTIVE_WINDOW", XA_WINDOW)
+            act_vals = _unpack_ulongs(raw_a, fmt_a)
+            act_wid = act_vals[0] if act_vals else 0
+            rec_mode = "auto" if not occ else ("auto (keys) / focus (occluded XI2 clicks)" if uses_xi2_pointer else "auto")
+            info = {
+                "window": w.to_dict(),
+                "is_active": (w.wid == act_wid),
+                "center_occluded": occ,
+                "client_pointer_id": int(cp.value) if has_cp else None,
+                "bg_input_active": bg_active,
+                "bg_focus_gen": bg_focus_gen,
+                "seat_bindings": seat_bindings,
+                "core_masks": {
+                    "raw": hex(attr.all_event_masks),
+                    "key_press": core_kp,
+                    "button_press": core_bp,
+                    "pointer_motion": core_mot,
+                    "focus_change": core_foc,
+                },
+                "xi2_inferred": {
+                    "xi2_pointer": uses_xi2_pointer,
+                    "xi2_keyboard": uses_xi2_keys,
+                },
+                "recommended_mode": rec_mode,
+            }
+            if opts["json"]:
+                print(json.dumps(info, indent=2))
+            else:
+                print(f"Window: {hex(w.wid)} [{w.wm_instance or w.wm_class}] '{w.title}' {w.width}x{w.height}+{w.x}+{w.y}")
+                print(f"State : mapped={w.mapped} minimized={w.minimized} active={info['is_active']} center_occluded={occ}")
+                print(f"Masks : KeyPress={core_kp} ButtonPress={core_bp} Motion={core_mot} Focus={core_foc}")
+                print(f"XI2   : inferred_xi2_pointer={uses_xi2_pointer} inferred_xi2_keyboard={uses_xi2_keys}")
+                print(f"MPX   : ClientPointer={info['client_pointer_id']} (2=core, >2=virtual seat) bg_input={bg_active} focus_gen={bg_focus_gen} seats={seat_bindings or ['none']}")
+                print(f"Tip   : Recommended mode: {info['recommended_mode']} (if game ignores unfocused MPX, use --mode focus)")
+            return 0
+        except LookupError as exc:
+            print(f"lunar-win: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            xb.x11.XCloseDisplay(dpy)
+
+    if cmd == "status":
+        dpy = xb.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return 1
+        try:
+            seats = list_all_lunar_seats(xb, dpy)
+            if not seats:
+                print("No active lunar-win MPX seats.")
+            else:
+                for s in seats:
+                    cur = ctypes.c_ulong(0)
+                    xb.xi.XIGetFocus(dpy, s.master_kbd, ctypes.byref(cur))
+                    print(
+                        f"seat={s.name} master_ptr={s.master_ptr} master_kbd={s.master_kbd} "
+                        f"xtest_ptr={s.xtest_ptr} xtest_kbd={s.xtest_kbd} focus={hex(int(cur.value))}"
+                    )
+        finally:
+            xb.x11.XCloseDisplay(dpy)
+        return 0
+
+    if cmd == "cleanup":
+        dpy = xb.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return 1
+        try:
+            if opts["all"]:
+                removed = 0
+                for s in list_all_lunar_seats(xb, dpy):
+                    _stop_seat_daemon(disp, s.name)
+                    if remove_virtual_seat(xb, disp.encode("utf-8"), dpy, s.name):
+                        removed += 1
+                print(f"Removed {removed} virtual seat(s).")
+            else:
+                _stop_seat_daemon(disp, str(opts["seat"]))
+                ok = remove_virtual_seat(xb, disp.encode("utf-8"), dpy, str(opts["seat"]))
+                if opts["verbose"]:
+                    print(f"cleanup seat={opts['seat']} removed={ok}")
+        finally:
+            xb.x11.XCloseDisplay(dpy)
+        return 0
+
+    if not args:
+        print(f"lunar-win: missing <target> for command '{cmd}'", file=sys.stderr)
+        return 2
+
+    target_str = args[0]
+    rest = args[1:]
+
+    daemon_rc = _try_send_via_daemon(disp, str(opts["seat"]), cmd, target_str, rest, opts)
+    if daemon_rc is not None:
+        return daemon_rc
+
+    with SeatLock(disp, str(opts["seat"])):
+        driver = WindowInputDriver(
+            xb, disp, mode=mode, seat_name=str(opts["seat"]), verbose=bool(opts["verbose"])
+        )
+        driver.release_on_close = (cmd != "keydown")
+
+        def _sig_handler(_signum: int, _frame: Any) -> None:
+            driver.stop_requested = True
+
+        prev_int = signal.signal(signal.SIGINT, _sig_handler)
+        prev_term = signal.signal(signal.SIGTERM, _sig_handler)
+        try:
+            rc, err = _execute_driver_command(driver, cmd, target_str, rest, opts)
+            if err:
+                print(err, file=sys.stderr)
+            return rc
+        except (LookupError, ValueError, RuntimeError) as exc:
+            print(f"lunar-win: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+            driver.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
