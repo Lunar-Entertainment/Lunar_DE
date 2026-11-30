@@ -1211,6 +1211,13 @@ void AppRegistry::launch_app(const DesktopApp& app) {
         }
     }
 
+    // GNOME Settings (gnome-control-center) refuses to start unless XDG_CURRENT_DESKTOP is GNOME
+    if (cmd.find("gnome-control-center") != std::string::npos ||
+        app.id == "org.gnome.Settings.desktop" ||
+        app.id == "gnome-control-center.desktop") {
+        cmd = "env XDG_CURRENT_DESKTOP=GNOME " + cmd;
+    }
+
     const pid_t pid = fork();
     if (pid == 0) {
         std::signal(SIGPIPE, SIG_DFL);

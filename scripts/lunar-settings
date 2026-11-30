@@ -1841,7 +1841,7 @@ class LunarSettingsWindow(Gtk.Window):
             "Per-App Window Rules",
             "Automatically place matching apps on a workspace, borderless, fullscreen, maximized, or custom opacity.",
         )
-        rules_path = CONFIG_DIR / "window_rules.ini"
+        rules_path = config_dir() / "window_rules.ini"
         rules_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         card_rules.pack_start(rules_list_box, False, False, 4)
 
@@ -1870,7 +1870,7 @@ class LunarSettingsWindow(Gtk.Window):
             return out
 
         def save_rules_lines(items: list[dict[str, str]]) -> None:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            config_dir().mkdir(parents=True, exist_ok=True)
             lines = ["# match|desktop(0-3 or -1)|borderless(0/1)|fullscreen(0/1)|maximized(0/1)|opacity(0 or 20-100)"]
             for it in items:
                 lines.append(

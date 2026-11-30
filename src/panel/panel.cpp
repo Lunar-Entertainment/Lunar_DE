@@ -3120,7 +3120,7 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
         if (x >= kTileX1 && x <= kTileX1 + kTileW) {
             if (button == XCB_BUTTON_INDEX_3) {
                 close_popup();
-                spawn_command("gnome-control-center wifi");
+                spawn_command("env XDG_CURRENT_DESKTOP=GNOME gnome-control-center wifi");
             } else {
                 toggle_wifi();
             }
