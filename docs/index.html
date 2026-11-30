@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.0.32 — Modular C++20 X11 Desktop Environment &amp; Luna Shell</title>
-<meta name="description" content="Lunar DE v1.0.32: Modular C++20 libxcb X11 desktop environment with Luna C++20 shell, true unfocused per-window scripting (lunar-win MPX), Alt+F2 Command Palette Help, 4 EWMH virtual workspaces, glassmorphism Alt+Tab switcher, D-Bus lunar-notify & Notification Center, 40 WebGL/HiDPI live wallpapers, and Lunar DE Connect Android companion.">
+<title>Lunar DE v1.0.33 — Modular C++20 X11 Desktop Environment &amp; Luna Shell</title>
+<meta name="description" content="Lunar DE v1.0.33: Modular C++20 libxcb X11 desktop environment with Luna C++20 shell, true unfocused per-window scripting (lunar-win MPX), Alt+F2 Command Palette Help, 4 EWMH virtual workspaces, glassmorphism Alt+Tab switcher, D-Bus lunar-notify & Notification Center, 40 WebGL/HiDPI live wallpapers, and Lunar DE Connect Android companion.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.0.32</span>
+      <span class="version-pill">v1.0.33</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.32 • C++20 LIBXCB • LUNA SHELL • WEBGL2 LIVE ENGINE</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.33 • C++20 LIBXCB • LUNA SHELL • WEBGL2 LIVE ENGINE</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.0.33</strong></td><td>Full 10-service bug audit &amp; hardening sweep across every Lunar DE daemon: fixed offscreen-parked restart leaks, withdrawn-window XI2 ungrabs, and RandR monitor-unplug window re-clamping in <code>lunar-wm</code>; unmap-before-resize picom safety, RandR primary-monitor tracking, and panel atom ownership checks in <code>lunar-panel</code>; D-Bus <code>rowstride</code> bounds validation, socket inode ownership, dead-client pruning, and <code>floating-top</code> toast offset in <code>lunar-notify</code>; picom-first reload order and clean PID-list resets in <code>lunar-restart-update</code>; non-fatal <code>XSetErrorHandler</code> guards across <code>lunar-live-wallpaper</code>, <code>lunar-connect</code>, <code>lunar_live.py</code>, <code>lunar-settings</code>, <code>lunar-desktop-action</code>, <code>lunar-sandbox</code>, and <code>lunar_mcp.py</code>; plus fixes for zombie audio reaping, stale daemon PID stopping, shifted key fast-path, recording indicator refresh, and leaked log FDs.</td></tr>
           <tr><td><strong>v1.0.32</strong></td><td>Fixed all unfocused per-window background scripting bugs in <code>lunar-wm</code> and <code>lunar-win</code>: immediate MPX virtual keyboard focus re-bounce (<code>xcb_input_xi_set_focus</code> + <code>_LUNAR_BG_FOCUS_GEN</code>) strictly after core focus leaves a background-scripted window (across focus switches, minimize, and workspace changes) so games and XI2 apps (Sober/SDL3, Unity, GLFW, GTK3, Chromium) stay genuinely focused in the background without stealing active focus; removed <code>WM_TAKE_FOCUS</code> spam; synchronized slave/master MPX pointer warps for accurate multi-monitor &amp; partially-occluded clicks; fixed daemon stale-seat recovery, long-hold timeouts, cleanup tracking, and <code>diagnose</code> reporting.</td></tr>
           <tr><td><strong>v1.0.31</strong></td><td>Detached all background daemons with <code>setsid</code> inside <code>lunar-restart-update</code> (preventing <code>lunar-notify</code>, <code>lunar-panel</code>, <code>picom</code>, and <code>lunar-connect</code> from exiting on SIGHUP after scripted reloads) and deduplicated reload triggers during <code>update_lunar.sh</code> upgrades.</td></tr>
           <tr><td><strong>v1.0.30</strong></td><td>Stability &amp; bugfix sweep: fixed <code>picom</code> v10 <code>win_bind_mask</code> crashes on popup/toast resizes (unmap-before-resize + <code>glx-no-rebind-pixmap = true</code>), fixed logout daemon cleanup PID path in <code>lunar-wm</code>, fixed <code>lunar-restart-update</code> duplicate-panel prevention &amp; <code>lunar-notify</code> hot-restart, fixed bottom-dock context menu flip under TopBar, routed desktop "Open Terminal Here" through <code>lunar-terminal</code> (Luna), and cleaned up GTK deprecation warnings &amp; <code>Live (40+)</code> picker labels.</td></tr>
@@ -1238,7 +1239,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.0.32 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.0.33 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1298,7 +1299,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.0.32 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Notify: lunar-notify',
+      'OS: Lunar DE v1.0.33 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Notify: lunar-notify',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1400,7 +1401,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.0.32 • Workspace ${state.ws}/4 • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.0.33 • Workspace ${state.ws}/4 • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();

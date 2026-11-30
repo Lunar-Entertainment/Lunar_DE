@@ -1,23 +1,23 @@
 Architectures: amd64
 Codename: noble
 Components: main
-Date: Mon, 30 Nov 2026 19:56:22 +0000
+Date: Mon, 30 Nov 2026 20:28:39 +0000
 Label: Lunar DE
 Origin: Lunar DE
 Suite: noble
 MD5Sum:
- 1f51f5078450c0fa0dbac3ea1916344c              138 Release
- db5d12c6cf5e076f03d9b213e4101372            40091 main/binary-amd64/Packages
- 072b4ae227492cf3ab9911c2a6e769d9             4911 main/binary-amd64/Packages.gz
+ a2d519b8ea59fed2e7c6200a93df2546              138 Release
+ 243562ea4a8e160666df720a154f885a            42223 main/binary-amd64/Packages
+ fba0f4ea9bfabc8933383da94210cd80             5029 main/binary-amd64/Packages.gz
 SHA1:
- 07edd1600651e04055f78105707f7cd3046a36c8              138 Release
- 48b08c3238a317c98c7de290795a15f6d249279f            40091 main/binary-amd64/Packages
- 3566a5d358a45d46e712befb4a6c971eee54d152             4911 main/binary-amd64/Packages.gz
+ e0707fd3ece43aff23c2cc6b74a51ca3c9732482              138 Release
+ e99cfaa524bfcb6406a35b1f7bf70be9137d0261            42223 main/binary-amd64/Packages
+ d91658355c974817e48fbed6c99f79277f1a82c3             5029 main/binary-amd64/Packages.gz
 SHA256:
- 09acd9e4d04ec055584f035537e034854afbd197a649cdf7d9511f2c1346b3ca              138 Release
- e913b6a3c8d042a1310d593d06c5d015b93528999061af1e38b54f65f9f8e24c            40091 main/binary-amd64/Packages
- 42192e5a7a6b4bd1c36ed4317829e43464eae2af6390bee829d79349ede2e7e0             4911 main/binary-amd64/Packages.gz
+ 0b57f78a4cc4b5f51a9cd4a534fe6723f69b5335545c390f5e1553dab4d7ff78              138 Release
+ 57beb3ab689e0d0a474acebb47069af6550da2b156b1889bb7c3772fd637f8c8            42223 main/binary-amd64/Packages
+ e0e414cd1756b5a900f06be24eb43fc70d8633dfc96e30314e50f5ab66e38c6d             5029 main/binary-amd64/Packages.gz
 SHA512:
- 910aa6103412710750e21828bdf87e915a600e2c1b4bd034aff1e2a925b0c8e6ce25dada16d76b87f2971cd782cee3916be50ead0a76aa1c37642917cf45c64f              138 Release
- add72cdcdce4da5cf97215966894550fbcf0ff11cc6249af43a492b6c87df56ca8100951e75d31961613f127b03b0a180298167622746f8900cd09bede9289d0            40091 main/binary-amd64/Packages
- 684fcad92695b69f5f8a3c61d4f601757fecd21597b2f004990986de49f68e2eb9f9b0af1ef5278c1cffcfd95ca246e47ccff1f8c9b52f13f147b033de849f8a             4911 main/binary-amd64/Packages.gz
+ ee9d9f3440c0146820cf2fba27dfa0c72c1157eab76ba7e4774a8b6502fc5d93a9d17b19989e275eeadf21339d7c7d8a771dbf3a6956566c2228337ec58a97b9              138 Release
+ d60e1fbe7fe27b01d3d22e122ec218e7a7ddb9bc65c852b33948ac6d296726f4982c5eda50f6527a7dc4ceaae19dfb9b386b63d899ef906872d8ab5b5f2612bf            42223 main/binary-amd64/Packages
+ 21d19240e1daee249e718d2d55bb4d0ca0b2ebfec79366a5e865436d56e75c5eb28e5b52370450e4c9fa31d5e696207ab081c9c868c8b14557c214efe62c5abc             5029 main/binary-amd64/Packages.gz
