@@ -640,6 +640,37 @@ Description: Minimal modular C++20 X11 Desktop Environment
  layouts, 48 bundled wallpapers with smooth cross-fades, Gemini Live voice
  integration, and boot auto-updates.
 
+Package: lunar-de
+Version: 1.1.0
+Architecture: amd64
+Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
+Installed-Size: 5712
+Depends: libc6, libstdc++6, libdbus-1-3, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= 1.0.12), lunar-de-wallpapers-2 (>= 1.0.12), lunar-de-wallpapers-3 (>= 1.0.12)
+Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr
+Filename: pool/main/lunar-de_1.1.0_amd64.deb
+Size: 2410312
+MD5sum: 934d90f770d978204a9a5a6feff8ebe6
+SHA1: ba7f6a87dce6a3f4ff504bfb0d30b1ed000e23b2
+SHA256: f323cbef292774c618f7413110ba4df8866037d86a4dd00ce57e8039f65eded3
+Section: x11
+Priority: optional
+Homepage: https://lunar-entertainment.github.io/Lunar_DE/
+Description: Minimal modular C++20 X11 Desktop Environment
+ Lunar DE is built from scratch in C++20 directly on libxcb and libdbus-1,
+ featuring multi-monitor RandR support, Aero Snap, 6 panel & dock layouts
+ with merged draggable taskbar icons, native D-Bus notification daemon
+ (lunar-notify) with glassmorphism toasts & slide-out Notification Center
+ with Do Not Disturb, translucent live-wallpaper taskbar & Frosted App
+ Grid, Allow Apps Over Taskbar mode with edge reveal, Background Apps viewer
+ & quick closer, Lunar Settings with Testing Sandbox VM (Xephyr), toggleable
+ window borders & titlebars, configurable shortcuts, Alt+F2 Command Palette
+ with area screenshot & screen recording, targeted background window
+ automation (lunar-win), custom skinned Lunar Terminal (5 themes), Lunar DE
+ Connect Android companion daemon with notification mirroring, 60 Hz UDP
+ touchpad & opt-in screen viewer, 48 lossless 2K PNG wallpapers, 32
+ stabilized live wallpapers with per-monitor fullscreen pause, Gemini Live
+ voice integration (Super+Shift+G), and boot auto-updates.
+
 Package: lunar-de-wallpapers-1
 Version: 1.0.12
 Architecture: all
