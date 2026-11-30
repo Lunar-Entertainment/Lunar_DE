@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.0.29 — Modular C++20 X11 Desktop Environment &amp; Luna Shell</title>
-<meta name="description" content="Lunar DE v1.0.29: Modular C++20 libxcb X11 desktop environment with Luna C++20 shell, Alt+F2 Command Palette Help, 4 EWMH virtual workspaces, glassmorphism Alt+Tab switcher, D-Bus lunar-notify & Notification Center, 40 WebGL/HiDPI live wallpapers, and Lunar DE Connect Android companion.">
+<title>Lunar DE v1.0.30 — Modular C++20 X11 Desktop Environment &amp; Luna Shell</title>
+<meta name="description" content="Lunar DE v1.0.30: Modular C++20 libxcb X11 desktop environment with Luna C++20 shell, Alt+F2 Command Palette Help, 4 EWMH virtual workspaces, glassmorphism Alt+Tab switcher, D-Bus lunar-notify & Notification Center, 40 WebGL/HiDPI live wallpapers, and Lunar DE Connect Android companion.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.0.29</span>
+      <span class="version-pill">v1.0.30</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.29 • C++20 LIBXCB • LUNA SHELL • WEBGL2 LIVE ENGINE</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.0.30 • C++20 LIBXCB • LUNA SHELL • WEBGL2 LIVE ENGINE</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.0.30</strong></td><td>Stability &amp; bugfix sweep: fixed <code>picom</code> v10 <code>win_bind_mask</code> crashes on popup/toast resizes (unmap-before-resize + <code>glx-no-rebind-pixmap = true</code>), fixed logout daemon cleanup PID path in <code>lunar-wm</code>, fixed <code>lunar-restart-update</code> duplicate-panel prevention &amp; <code>lunar-notify</code> hot-restart, fixed bottom-dock context menu flip under TopBar, routed desktop "Open Terminal Here" through <code>lunar-terminal</code> (Luna), and cleaned up GTK deprecation warnings &amp; <code>Live (40+)</code> picker labels.</td></tr>
           <tr><td><strong>v1.0.29</strong></td><td>Added a scrollable <strong>Alt+F2 Command Palette Help</strong> popup (type <code>help</code> or click <code>? Help</code> inside <code>Alt+F2</code>) listing all special prefixes (<code>=math</code>, <code>?web</code>, <code>/path</code>, <code>&lt;app&gt;</code>) and all 28 built-in commands with descriptions and click-to-run support.</td></tr>
           <tr><td><strong>v1.0.28</strong></td><td>Pressing <code>Super</code> over fullscreen windows now reveals <code>lunar-panel</code> alongside the App Menu, the fullscreen App Grid dock now displays open apps, added the <em>Show Open Apps Separately (Unpinned Style)</em> toggle in <code>lunar-settings</code>, and added a 3-action right-click context menu over taskbar apps (<em>Start</em>, <em>Pin/Unpin</em>, <em>Close All Windows</em>).</td></tr>
           <tr><td><strong>v1.0.27</strong></td><td>Integrated <strong>Luna</strong> (native C++20 shell with XCB IPC, truecolor prompt, syntax highlighting, autosuggestions, and <code>z</code> frecency jumper) as the standard <code>lunar-terminal</code> environment, with automatic skin theme sync (<code>shell_theme</code>), OSC 0/7 tab CWD inheritance, and <code>-i</code>/<code>-l</code> login flag support.</td></tr>
@@ -1235,7 +1236,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.0.29 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.0.30 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1295,7 +1296,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.0.29 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Notify: lunar-notify',
+      'OS: Lunar DE v1.0.30 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Notify: lunar-notify',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1397,7 +1398,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.0.29 • Workspace ${state.ws}/4 • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.0.30 • Workspace ${state.ws}/4 • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();
