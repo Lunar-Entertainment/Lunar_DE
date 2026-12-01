@@ -2003,11 +2003,15 @@ void WindowManager::update_client_click_grab(xcb_window_t win) {
         const uint32_t xi_mask = (1u << kXiEvButtonPress);
         for (uint32_t btn : {1u, 3u}) {
             if (want_grab) {
-                xi.passive_grab(conn_, XCB_CURRENT_TIME, win, XCB_CURSOR_NONE,
-                                btn, kCorePointerDeviceId,
-                                static_cast<uint16_t>(mods.size()), 1,
-                                kXiGrabTypeButton, kXiGrabModeSync,
-                                kXiGrabModeAsync, 0, &xi_mask, mods.data());
+                const uint32_t grab_seq = xi.passive_grab(
+                    conn_, XCB_CURRENT_TIME, win, XCB_CURSOR_NONE,
+                    btn, kCorePointerDeviceId,
+                    static_cast<uint16_t>(mods.size()), 1,
+                    kXiGrabTypeButton, kXiGrabModeSync,
+                    kXiGrabModeAsync, 0, &xi_mask, mods.data());
+                if (grab_seq != 0) {
+                    xcb_discard_reply(conn_, grab_seq);
+                }
             } else {
                 xi.passive_ungrab(conn_, win, btn, kCorePointerDeviceId,
                                   static_cast<uint16_t>(mods.size()),

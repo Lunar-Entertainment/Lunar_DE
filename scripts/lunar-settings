@@ -2613,7 +2613,7 @@ class LunarSettingsWindow(Gtk.Window):
 
         card_presets, _ = self._make_card(
             "One-Click Background Script Presets",
-            "Run per-window macros in the background via Lunar MPX seats without stealing your keyboard or mouse focus.",
+            "Run per-window macros in the background via kernel virtual gamepad (/dev/uinput for Sober/games) or XSendEvent — zero focus stealing, zero ghost cursors, and zero mouse/keyboard lockups.",
         )
         preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for preset_key, label in [
@@ -2671,6 +2671,7 @@ class LunarSettingsWindow(Gtk.Window):
                 name = str(it.get("name", sid))
                 target = str(it.get("target", ""))
                 kind = str(it.get("kind", "macro"))
+                mode = str(it.get("mode", "auto"))
                 running = bool(it.get("running", False))
                 pid = it.get("pid")
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2678,7 +2679,7 @@ class LunarSettingsWindow(Gtk.Window):
                 status_txt = f"RUNNING (PID {pid})" if running else "STOPPED"
                 title_lbl = Gtk.Label(label=f"{name}  [{status_txt}]", xalign=0)
                 sub_lbl = Gtk.Label(
-                    label=f"Target: {target}  ·  {kind}  ·  {str(it.get('script', ''))[:72]}",
+                    label=f"Target: {target}  ·  {kind} ({mode})  ·  {str(it.get('script', ''))[:72]}",
                     xalign=0,
                 )
                 sub_lbl.get_style_context().add_class("lunar-subtitle")
@@ -2713,19 +2714,26 @@ class LunarSettingsWindow(Gtk.Window):
 
         card_new, _ = self._make_card(
             "Add Custom Per-Window Script",
-            "Macro syntax uses lunar-win steps separated by ';' (e.g. hold space 150; sleep 20000).",
+            "Macro syntax uses lunar-win steps in seconds separated by ';' (e.g. hold w 0.2; sleep 1.5; key space; sleep 4.0).",
         )
         grid = Gtk.Grid(column_spacing=10, row_spacing=8)
         e_name = Gtk.Entry()
-        e_name.set_placeholder_text("Script Name (e.g. My Farm Macro)")
+        e_name.set_placeholder_text("Script Name (e.g. Sober Farm Macro)")
         e_target = Gtk.Entry()
-        e_target.set_placeholder_text("Target Window (e.g. sober, minecraft, firefox)")
+        e_target.set_placeholder_text("Target Window (e.g. sober, minecraft, discord)")
         e_script = Gtk.Entry()
-        e_script.set_placeholder_text("hold space 120; sleep 25000")
+        e_script.set_placeholder_text("hold w 0.2; sleep 1.5; key space; sleep 4.0")
         c_kind = Gtk.ComboBoxText()
         c_kind.append("macro", "Window Macro (lunar-win)")
         c_kind.append("shell", "Shell Command")
         c_kind.set_active_id("macro")
+        c_mode = Gtk.ComboBoxText()
+        c_mode.append("auto", "Auto (Gamepad / XSendEvent)")
+        c_mode.append("gamepad", "Virtual Gamepad (/dev/uinput)")
+        c_mode.append("sendevent", "XSendEvent (Zero Focus Steal)")
+        c_mode.append("focus", "Quick Focus-Restore")
+        c_mode.append("mpx", "Legacy MPX Seat")
+        c_mode.set_active_id("auto")
         cb_loop = Gtk.CheckButton(label="Loop continuously")
         cb_loop.set_active(True)
         add_btn = Gtk.Button(label="Create Script")
@@ -2742,6 +2750,7 @@ class LunarSettingsWindow(Gtk.Window):
                 "--name", nm,
                 "--target", tg,
                 "--kind", c_kind.get_active_id() or "macro",
+                "--mode", c_mode.get_active_id() or "auto",
                 "--script", sc,
             ]
             if not cb_loop.get_active():
@@ -2754,14 +2763,15 @@ class LunarSettingsWindow(Gtk.Window):
 
         add_btn.connect("clicked", _on_create)
         grid.attach(Gtk.Label(label="Name:", xalign=0), 0, 0, 1, 1)
-        grid.attach(e_name, 1, 0, 2, 1)
+        grid.attach(e_name, 1, 0, 3, 1)
         grid.attach(Gtk.Label(label="Target:", xalign=0), 0, 1, 1, 1)
-        grid.attach(e_target, 1, 1, 2, 1)
+        grid.attach(e_target, 1, 1, 3, 1)
         grid.attach(Gtk.Label(label="Script:", xalign=0), 0, 2, 1, 1)
-        grid.attach(e_script, 1, 2, 2, 1)
+        grid.attach(e_script, 1, 2, 3, 1)
         grid.attach(c_kind, 0, 3, 1, 1)
-        grid.attach(cb_loop, 1, 3, 1, 1)
-        grid.attach(add_btn, 2, 3, 1, 1)
+        grid.attach(c_mode, 1, 3, 1, 1)
+        grid.attach(cb_loop, 2, 3, 1, 1)
+        grid.attach(add_btn, 3, 3, 1, 1)
         e_name.set_hexpand(True)
         e_target.set_hexpand(True)
         e_script.set_hexpand(True)

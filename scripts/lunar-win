@@ -6,16 +6,21 @@ shell scripts, cron jobs, or AI assistants without interrupting what you are
 doing in your currently focused window (such as Antigravity).
 
 Backends:
-  - mpx (via auto): Creates/uses a secondary XInput2 virtual master seat
-    ("lunar-vseat") with an invisible pointer cursor and independent keyboard
-    focus (XISetFocus) + hardware-level XTestFakeDevice* events (send_event=0).
-    Your core mouse, core modifiers (Shift/Ctrl/Alt), and Antigravity focus
-    stay untouched.
-  - sendevent (automatic fallback for occluded clicks, or --mode sendevent):
-    Dispatches direct XSendEvent packets to the target XID so background windows
-    covered by another window never accidentally receive clicks meant for top.
+  - auto (default, zero-lockup): Never creates XInput2 MPX master seats (which
+    break Chromium/Electron keyboard & mouse input and spawn ghost cursors).
+    Automatically routes:
+      * Gamepad-capable games (Sober/Roblox, Steam/Proton, emulators) -> kernel
+        /dev/uinput virtual Xbox 360 controller (works unfocused/occluded/other
+        workspaces with zero desktop mouse/keyboard interference).
+      * Standard X11 / GLFW / SDL / GTK / Qt / Terminal windows -> enhanced
+        XSendEvent with FocusIn & offscreen WM viewability (zero focus steal).
+      * Chromium / Electron windows -> XSendEvent for keepalive moves, or brief
+        atomic focus-inject-restore for keys/clicks.
+  - gamepad (--mode gamepad): Kernel /dev/uinput virtual Xbox 360 controller.
+  - sendevent (--mode sendevent): Direct XSendEvent packets (zero focus steal).
   - focus (--mode focus): Briefly activates target, sends core XTest input,
     then restores prior active window and cursor position.
+  - mpx (--mode mpx, opt-in legacy): Secondary XInput2 virtual master seat.
 """
 
 from __future__ import annotations
@@ -1318,8 +1323,67 @@ def _notify_wm_bg_input(
     )
 
 
+GAMEPAD_TARGET_HINTS = (
+    "sober", "org.vinegarhq.sober", "roblox",
+    "steam_app_", "proton", "lutris", "heroic",
+    "retroarch", "dolphin-emu", "pcsx2", "rpcs3", "yuzu", "ryujinx", "cemu", "ppsspp",
+)
+
+CHROMIUM_TARGET_HINTS = (
+    "chromium", "google-chrome", "chrome", "brave", "discord", "vesktop",
+    "antigravity", "code", "electron", "obsidian", "spotify", "slack",
+)
+
+
+def uinput_available() -> bool:
+    return os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+
+
+def _window_selects_core_mask(xb: X11Bindings, dpy: int, wid: int, mask_bit: int) -> bool:
+    attr = XWindowAttributes()
+    if xb.x11.XGetWindowAttributes(dpy, wid, ctypes.byref(attr)) != 0:
+        if attr.all_event_masks & mask_bit:
+            return True
+    return False
+
+
+def classify_target_backend(
+    w: WindowInfo,
+    op: str = "key",
+    xb: X11Bindings | None = None,
+    dpy: int = 0,
+) -> str:
+    """Choose the safest, zero-lockup background input backend for a window in --mode auto.
+
+    Never auto-creates XInput2 MPX master seats (which break Chromium/Electron keyboard & mouse
+    routing via DeviceDataManagerX11 and spawn ghost cursors).
+    """
+    haystack = " ".join((w.wm_instance, w.wm_class, w.comm, w.title, w.cmdline)).lower()
+    if any(h in haystack for h in GAMEPAD_TARGET_HINTS):
+        if uinput_available() and op != "type":
+            return "gamepad"
+        return "sendevent"
+    if any(h in haystack for h in CHROMIUM_TARGET_HINTS):
+        return "sendevent" if op == "move" else "focus"
+    if op == "move":
+        return "sendevent"
+    if xb is not None and dpy:
+        need_mask = BUTTON_PRESS_MASK if op in ("click", "scroll") else KEY_PRESS_MASK
+        if not _window_selects_core_mask(xb, dpy, w.wid, need_mask):
+            # XI2-only toolkit (e.g. GTK3) ignores core XSendEvent KeyPress/ButtonPress;
+            # use brief atomic focus-restore without creating any MPX master device.
+            return "focus"
+    return "sendevent"
+
+
 class UInputGamepad:
-    """Kernel-level /dev/uinput virtual Xbox 360 gamepad for zero-focus background game input."""
+    """Kernel-level /dev/uinput virtual Xbox 360 gamepad for zero-focus background game input.
+
+    Matches the canonical Linux xpad Xbox 360 Controller descriptor (045e:028e) so udev
+    tags ID_INPUT_JOYSTICK=1 + uaccess ACL and SDL2/SDL3 games (including Flatpak Sober
+    with SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1) receive events while completely unfocused,
+    with ZERO X11 MPX master devices and ZERO impact on the user's real mouse or keyboard.
+    """
 
     EV_SYN = 0x00
     EV_KEY = 0x01
@@ -1330,17 +1394,22 @@ class UInputGamepad:
     BTN_EAST = 0x131    # B
     BTN_NORTH = 0x133   # Y
     BTN_WEST = 0x134    # X (Interact)
-    BTN_TL = 0x136      # L1
-    BTN_TR = 0x137      # R1
-    BTN_SELECT = 0x13A
-    BTN_START = 0x13B
+    BTN_TL = 0x136      # LB
+    BTN_TR = 0x137      # RB
+    BTN_SELECT = 0x13A  # Back
+    BTN_START = 0x13B   # Start
+    BTN_MODE = 0x13C    # Guide
     BTN_THUMBL = 0x13D  # L3 (Sprint)
     BTN_THUMBR = 0x13E  # R3
 
-    ABS_X = 0x00
-    ABS_Y = 0x01
-    ABS_RX = 0x03
-    ABS_RY = 0x04
+    ABS_X = 0x00        # Left Stick X (-32768..32767)
+    ABS_Y = 0x01        # Left Stick Y (-32768..32767)
+    ABS_Z = 0x02        # Left Trigger (0..255)
+    ABS_RX = 0x03       # Right Stick X (-32768..32767)
+    ABS_RY = 0x04       # Right Stick Y (-32768..32767)
+    ABS_RZ = 0x05       # Right Trigger (0..255)
+    ABS_HAT0X = 0x10    # D-Pad X (-1..1)
+    ABS_HAT0Y = 0x11    # D-Pad Y (-1..1)
 
     UI_SET_EVBIT = 0x40045564
     UI_SET_KEYBIT = 0x40045565
@@ -1352,7 +1421,11 @@ class UInputGamepad:
 
     def __init__(self, seat_name: str = "lunar-vseat") -> None:
         self.fd: int | None = None
-        self.axes: dict[int, int] = {self.ABS_X: 0, self.ABS_Y: 0, self.ABS_RX: 0, self.ABS_RY: 0}
+        self.axes: dict[int, int] = {
+            self.ABS_X: 0, self.ABS_Y: 0, self.ABS_Z: 0,
+            self.ABS_RX: 0, self.ABS_RY: 0, self.ABS_RZ: 0,
+            self.ABS_HAT0X: 0, self.ABS_HAT0Y: 0,
+        }
         self.held_btns: set[int] = set()
         try:
             fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
@@ -1364,21 +1437,34 @@ class UInputGamepad:
             for btn in (
                 self.BTN_SOUTH, self.BTN_EAST, self.BTN_NORTH, self.BTN_WEST,
                 self.BTN_TL, self.BTN_TR, self.BTN_SELECT, self.BTN_START,
-                self.BTN_THUMBL, self.BTN_THUMBR,
+                self.BTN_MODE, self.BTN_THUMBL, self.BTN_THUMBR,
             ):
                 fcntl.ioctl(fd, self.UI_SET_KEYBIT, btn)
-            for axis in (self.ABS_X, self.ABS_Y, self.ABS_RX, self.ABS_RY):
+            for axis, lo, hi, fuzz, flat in (
+                (self.ABS_X, -32768, 32767, 16, 128),
+                (self.ABS_Y, -32768, 32767, 16, 128),
+                (self.ABS_Z, 0, 255, 0, 0),
+                (self.ABS_RX, -32768, 32767, 16, 128),
+                (self.ABS_RY, -32768, 32767, 16, 128),
+                (self.ABS_RZ, 0, 255, 0, 0),
+                (self.ABS_HAT0X, -1, 1, 0, 0),
+                (self.ABS_HAT0Y, -1, 1, 0, 0),
+            ):
                 fcntl.ioctl(fd, self.UI_SET_ABSBIT, axis)
                 # struct uinput_abs_setup: __u16 code, pad(2), struct input_absinfo (6 x __s32)
-                abs_setup = struct.pack("<Hxxiiiiii", axis, 0, -32768, 32767, 16, 128, 0)
+                abs_setup = struct.pack("<Hxxiiiiii", axis, 0, lo, hi, fuzz, flat, 0)
                 fcntl.ioctl(fd, self.UI_ABS_SETUP, abs_setup)
             # struct uinput_setup: struct input_id (4 x __u16), char name[80], __u32 ff_effects_max
-            dev_name = f"Microsoft X-Box 360 pad ({seat_name[:24]})".encode("ascii", "ignore")[:79]
+            dev_name = b"Microsoft X-Box 360 pad"
             dev_setup = struct.pack("<HHHH80sI", 0x03, 0x045E, 0x028E, 0x0110, dev_name, 0)
             fcntl.ioctl(fd, self.UI_DEV_SETUP, dev_setup)
             fcntl.ioctl(fd, self.UI_DEV_CREATE)
             self.fd = fd
-            time.sleep(0.08)
+            # Allow udev + libudev inside Flatpak games (e.g. Sober/SDL3) to enumerate & open /dev/input/eventN
+            time.sleep(0.45)
+            for axis in self.axes:
+                self._emit(self.EV_ABS, axis, 0)
+            self.sync()
         except Exception:
             os.close(fd)
             raise
@@ -1394,46 +1480,108 @@ class UInputGamepad:
     def sync(self) -> None:
         self._emit(self.EV_SYN, self.SYN_REPORT, 0)
 
+    def _set_axis(self, axis: int, val: int) -> None:
+        self.axes[axis] = int(val)
+        self._emit(self.EV_ABS, axis, int(val))
+
+    def _set_btn(self, btn: int, down: bool) -> None:
+        self._emit(self.EV_KEY, btn, 1 if down else 0)
+        if down:
+            self.held_btns.add(btn)
+        else:
+            self.held_btns.discard(btn)
+
     def apply_token(self, tok: str, down: bool) -> None:
         low = tok.strip().lower()
         if low in ("w", "up"):
-            self.axes[self.ABS_Y] = -32767 if down else 0
-            self._emit(self.EV_ABS, self.ABS_Y, self.axes[self.ABS_Y])
+            self._set_axis(self.ABS_Y, -32767 if down else 0)
         elif low in ("s", "down"):
-            self.axes[self.ABS_Y] = 32767 if down else 0
-            self._emit(self.EV_ABS, self.ABS_Y, self.axes[self.ABS_Y])
+            self._set_axis(self.ABS_Y, 32767 if down else 0)
         elif low in ("a", "left"):
-            self.axes[self.ABS_X] = -32767 if down else 0
-            self._emit(self.EV_ABS, self.ABS_X, self.axes[self.ABS_X])
+            self._set_axis(self.ABS_X, -32767 if down else 0)
         elif low in ("d", "right"):
-            self.axes[self.ABS_X] = 32767 if down else 0
-            self._emit(self.EV_ABS, self.ABS_X, self.axes[self.ABS_X])
+            self._set_axis(self.ABS_X, 32767 if down else 0)
+        elif low == "dpad_up":
+            self._set_axis(self.ABS_HAT0Y, -1 if down else 0)
+        elif low == "dpad_down":
+            self._set_axis(self.ABS_HAT0Y, 1 if down else 0)
+        elif low == "dpad_left":
+            self._set_axis(self.ABS_HAT0X, -1 if down else 0)
+        elif low == "dpad_right":
+            self._set_axis(self.ABS_HAT0X, 1 if down else 0)
+        elif low in ("rt", "r2", "lmb", "fire"):
+            self._set_axis(self.ABS_RZ, 255 if down else 0)
+        elif low in ("lt", "l2", "rmb", "aim"):
+            self._set_axis(self.ABS_Z, 255 if down else 0)
         else:
             btn_map = {
                 "space": self.BTN_SOUTH,
                 "spc": self.BTN_SOUTH,
                 "return": self.BTN_SOUTH,
                 "enter": self.BTN_SOUTH,
+                "a_btn": self.BTN_SOUTH,
                 "e": self.BTN_WEST,
+                "f": self.BTN_WEST,
+                "x_btn": self.BTN_WEST,
                 "q": self.BTN_EAST,
-                "esc": self.BTN_EAST,
-                "escape": self.BTN_EAST,
+                "c": self.BTN_EAST,
+                "b_btn": self.BTN_EAST,
                 "r": self.BTN_NORTH,
+                "y_btn": self.BTN_NORTH,
                 "shift": self.BTN_THUMBL,
                 "lshift": self.BTN_THUMBL,
+                "l3": self.BTN_THUMBL,
+                "ctrl": self.BTN_THUMBR,
+                "lctrl": self.BTN_THUMBR,
+                "r3": self.BTN_THUMBR,
+                "1": self.BTN_TL,
+                "lb": self.BTN_TL,
+                "l1": self.BTN_TL,
+                "2": self.BTN_TR,
+                "rb": self.BTN_TR,
+                "r1": self.BTN_TR,
+                "tab": self.BTN_SELECT,
+                "select": self.BTN_SELECT,
+                "esc": self.BTN_START,
+                "escape": self.BTN_START,
+                "start": self.BTN_START,
             }
             btn = btn_map.get(low, self.BTN_SOUTH)
-            self._emit(self.EV_KEY, btn, 1 if down else 0)
-            if down:
-                self.held_btns.add(btn)
-            else:
-                self.held_btns.discard(btn)
+            self._set_btn(btn, down)
+        self.sync()
+
+    def click_button(self, button: int, down: bool) -> None:
+        if button == 3:
+            self._set_axis(self.ABS_Z, 255 if down else 0)
+        elif button == 2:
+            self._set_btn(self.BTN_THUMBR, down)
+        else:
+            self._set_axis(self.ABS_RZ, 255 if down else 0)
+        self.sync()
+
+    def set_right_stick(self, dx: int, dy: int) -> None:
+        rx = max(-32767, min(32767, int(dx * 512)))
+        ry = max(-32767, min(32767, int(dy * 512)))
+        self._set_axis(self.ABS_RX, rx)
+        self._set_axis(self.ABS_RY, ry)
+        self.sync()
+
+    def scroll_step(self, direction: str, down: bool) -> None:
+        d = direction.strip().lower()
+        if d == "up":
+            self._set_axis(self.ABS_HAT0Y, -1 if down else 0)
+        elif d == "down":
+            self._set_axis(self.ABS_HAT0Y, 1 if down else 0)
+        elif d == "left":
+            self._set_axis(self.ABS_HAT0X, -1 if down else 0)
+        elif d == "right":
+            self._set_axis(self.ABS_HAT0X, 1 if down else 0)
         self.sync()
 
     def release_all(self) -> None:
         if self.fd is None:
             return
-        for axis in (self.ABS_X, self.ABS_Y, self.ABS_RX, self.ABS_RY):
+        for axis in list(self.axes.keys()):
             if self.axes.get(axis, 0) != 0:
                 self.axes[axis] = 0
                 self._emit(self.EV_ABS, axis, 0)
@@ -1664,6 +1812,7 @@ class WindowInputDriver:
         self._invis_cursor: int = 0
         self._cursor_hidden_wids: set[int] = set()
         self._last_prime_ts: dict[int, float] = {}
+        self._target_window_info: dict[int, WindowInfo] = {}
         self.release_on_close: bool = True
 
     def close(self) -> None:
@@ -1674,7 +1823,8 @@ class WindowInputDriver:
                 for bwid in list(self._active_bg_wids):
                     _LAST_X11_ERROR.clear()
                     _notify_wm_bg_input(self.xb, self.dpy, self.root, bwid, False, 0, 0, 0)
-                    self.xb.xi.XISetClientPointer(self.dpy, bwid, 2)
+                    if self.seat is not None:
+                        self.xb.xi.XISetClientPointer(self.dpy, bwid, 2)
                 self._active_bg_wids.clear()
                 self.xb.x11.XSync(self.dpy, 0)
         finally:
@@ -1690,6 +1840,35 @@ class WindowInputDriver:
             if self.dpy:
                 self.xb.x11.XCloseDisplay(self.dpy)
                 self.dpy = 0
+
+    def register_window_info(self, w: WindowInfo) -> None:
+        self._target_window_info[w.wid] = w
+
+    def _effective_mode(self, w_or_wid: WindowInfo | int, op: str = "key") -> str:
+        if self.mode != "auto":
+            return self.mode
+        w = w_or_wid if isinstance(w_or_wid, WindowInfo) else self._target_window_info.get(int(w_or_wid))
+        if w is not None:
+            return classify_target_backend(w, op=op, xb=self.xb, dpy=self.dpy)
+        return "sendevent"
+
+    def _prepare_bg_window(self, wid: int, send_focus_in: bool = False) -> int:
+        """Keep wid viewable & marked focused in lunar-wm WITHOUT creating an MPX seat or changing ClientPointer."""
+        key_wid = self._resolve_key_target(wid)
+        if wid not in self._active_bg_wids:
+            self._active_bg_wids.add(wid)
+            _notify_wm_bg_input(self.xb, self.dpy, self.root, wid, True, 0, 0, key_wid)
+            self.xb.x11.XSync(self.dpy, 0)
+        if send_focus_in:
+            active_wid = self._get_active_window()
+            if active_wid != wid:
+                now_t = time.monotonic()
+                if (now_t - self._last_prime_ts.get(key_wid, 0.0)) >= 0.50:
+                    self._send_synthetic_focus_in(key_wid)
+                    if key_wid != wid:
+                        self._send_synthetic_focus_in(wid)
+                    self._last_prime_ts[key_wid] = now_t
+        return key_wid
 
     def _ensure_gamepad(self) -> UInputGamepad:
         if self.gamepad is None:
@@ -2142,50 +2321,39 @@ class WindowInputDriver:
         self.xb.x11.XFlush(self.dpy)
 
     def _send_key_chord_impl(
-        self, wid: int, mod_kcs: list[int], main_kcs: list[int], hold_ms: float
+        self, wid: int, mod_kcs: list[int], main_kcs: list[int], hold_ms: float, eff_mode: str | None = None
     ) -> None:
-        if self.mode == "sendevent":
-            state = 0
-            shift_kc = self.keymap.modifier_keycode("Shift_L")
-            ctrl_kc = self.keymap.modifier_keycode("Control_L")
-            alt_kc = self.keymap.modifier_keycode("Alt_L")
-            sup_kc = self.keymap.modifier_keycode("Super_L")
+        eff = eff_mode or self._effective_mode(wid, "key")
+        if eff == "sendevent":
+            key_wid = self._prepare_bg_window(wid, send_focus_in=True)
+            state = self._mod_state_for_kcs(mod_kcs)
             for mkc in mod_kcs:
-                if mkc == shift_kc:
-                    state |= SHIFT_MASK
-                elif mkc == ctrl_kc:
-                    state |= CONTROL_MASK
-                elif mkc == alt_kc:
-                    state |= MOD1_MASK
-                elif mkc == sup_kc:
-                    state |= MOD4_MASK
-            for mkc in mod_kcs:
-                self._send_xkey(wid, KEY_PRESS, mkc, state)
-                self.pressed_send_ev.append((wid, mkc, state))
+                self._send_xkey(key_wid, KEY_PRESS, mkc, state)
+                self.pressed_send_ev.append((key_wid, mkc, state))
             for kc in main_kcs:
-                self._send_xkey(wid, KEY_PRESS, kc, state)
-                self.pressed_send_ev.append((wid, kc, state))
+                self._send_xkey(key_wid, KEY_PRESS, kc, state)
+                self.pressed_send_ev.append((key_wid, kc, state))
             self.xb.x11.XFlush(self.dpy)
             self.sleep_interruptible(hold_ms / 1000.0)
             for kc in reversed(main_kcs):
-                self._send_xkey(wid, KEY_RELEASE, kc, state)
-                if (wid, kc, state) in self.pressed_send_ev:
-                    self.pressed_send_ev.remove((wid, kc, state))
+                self._send_xkey(key_wid, KEY_RELEASE, kc, state)
+                if (key_wid, kc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((key_wid, kc, state))
             for mkc in reversed(mod_kcs):
-                self._send_xkey(wid, KEY_RELEASE, mkc, state)
-                if (wid, mkc, state) in self.pressed_send_ev:
-                    self.pressed_send_ev.remove((wid, mkc, state))
+                self._send_xkey(key_wid, KEY_RELEASE, mkc, state)
+                if (key_wid, mkc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((key_wid, mkc, state))
             self.xb.x11.XFlush(self.dpy)
             return
 
-        if self.mode == "focus":
+        if eff == "focus":
             self._save_core_focus_and_pointer()
             try:
                 self._log(f"focus -> {hex(wid)} (prev={hex(getattr(self, '_saved_active_wid', 0))}) kcs={mod_kcs + main_kcs} hold={hold_ms:.0f}ms")
                 self._send_net_active_window(wid)
                 self.xb.x11.XSetInputFocus(self.dpy, wid, 1, CURRENT_TIME)
                 self.xb.x11.XSync(self.dpy, 0)
-                self.sleep_interruptible(0.08)
+                self.sleep_interruptible(0.06)
                 for kc in mod_kcs + main_kcs:
                     self.xb.xtst.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
                     self.pressed_core_kcs.append(kc)
@@ -2200,7 +2368,7 @@ class WindowInputDriver:
                 self._restore_core_focus()
             return
 
-        # Default: auto / mpx
+        # Explicit legacy MPX mode (--mode mpx)
         self._ensure_mpx_focus(wid)
         for kc in mod_kcs + main_kcs:
             self.xb.xtst.XTestFakeDeviceKeyEvent(self.dpy, self.dev_sk, kc, 1, None, 0, 0)
@@ -2214,15 +2382,19 @@ class WindowInputDriver:
         self.xb.x11.XSync(self.dpy, 0)
 
     def send_key(self, wid: int, spec: str, repeat: int = 1, delay_ms: float = 50.0, hold_ms: float = 45.0) -> None:
-        if self.mode == "gamepad":
+        eff = self._effective_mode(wid, "key")
+        if eff == "gamepad":
+            self._prepare_bg_window(wid, send_focus_in=False)
             gp = self._ensure_gamepad()
             toks = [t.strip() for t in spec.split("+") if t.strip()]
+            eff_hold_s = max(0.065, hold_ms / 1000.0)
+            self._log(f"gamepad key {spec!r} -> {hex(wid)} hold={eff_hold_s*1000:.0f}ms")
             for i in range(max(1, repeat)):
                 if self.stop_requested:
                     break
                 for tok in toks:
                     gp.apply_token(tok, True)
-                self.sleep_interruptible(hold_ms / 1000.0)
+                self.sleep_interruptible(eff_hold_s)
                 for tok in reversed(toks):
                     gp.apply_token(tok, False)
                 if i + 1 < repeat:
@@ -2232,16 +2404,17 @@ class WindowInputDriver:
         for i in range(max(1, repeat)):
             if self.stop_requested:
                 break
-            self._send_key_chord_impl(wid, mod_kcs, main_kcs, hold_ms)
+            self._send_key_chord_impl(wid, mod_kcs, main_kcs, hold_ms, eff_mode=eff)
             if i + 1 < repeat:
                 self.sleep_interruptible(delay_ms / 1000.0)
 
     def hold_keys(self, wid: int, spec: str, seconds: float) -> None:
-        if self.mode == "gamepad":
-            self.send_key(wid, spec, repeat=1, hold_ms=max(0.0, seconds * 1000.0))
+        eff = self._effective_mode(wid, "hold")
+        if eff == "gamepad":
+            self.send_key(wid, spec, repeat=1, hold_ms=max(65.0, seconds * 1000.0))
             return
         mod_kcs, main_kcs = self._parse_key_sequence(spec)
-        self._send_key_chord_impl(wid, mod_kcs, main_kcs, max(0.0, seconds * 1000.0))
+        self._send_key_chord_impl(wid, mod_kcs, main_kcs, max(0.0, seconds * 1000.0), eff_mode=eff)
 
     def _mod_state_for_kcs(self, mod_kcs: list[int]) -> int:
         state = 0
@@ -2261,41 +2434,49 @@ class WindowInputDriver:
         return state
 
     def key_down(self, wid: int, spec: str) -> None:
-        if self.mode == "gamepad":
+        eff = self._effective_mode(wid, "keydown")
+        if eff == "gamepad":
+            self._prepare_bg_window(wid, send_focus_in=False)
             gp = self._ensure_gamepad()
             for tok in [t.strip() for t in spec.split("+") if t.strip()]:
                 gp.apply_token(tok, True)
             return
         mod_kcs, main_kcs = self._parse_key_sequence(spec)
-        if self.mode == "sendevent":
+        if eff in ("sendevent", "focus"):
+            key_wid = self._prepare_bg_window(wid, send_focus_in=True)
             state = self._mod_state_for_kcs(mod_kcs)
             for kc in mod_kcs + main_kcs:
-                self._send_xkey(wid, KEY_PRESS, kc, state)
-                self.pressed_send_ev.append((wid, kc, state))
+                self._send_xkey(key_wid, KEY_PRESS, kc, state)
+                self.pressed_send_ev.append((key_wid, kc, state))
             self.xb.x11.XFlush(self.dpy)
         else:
             for kc in mod_kcs + main_kcs:
                 self._mpx_key_down(wid, kc)
 
     def key_up(self, wid: int, spec: str) -> None:
-        if self.mode == "gamepad":
+        eff = self._effective_mode(wid, "keyup")
+        if eff == "gamepad":
             gp = self._ensure_gamepad()
             for tok in reversed([t.strip() for t in spec.split("+") if t.strip()]):
                 gp.apply_token(tok, False)
             return
         mod_kcs, main_kcs = self._parse_key_sequence(spec)
-        if self.mode == "sendevent":
+        if eff in ("sendevent", "focus"):
+            key_wid = self._resolve_key_target(wid)
             state = self._mod_state_for_kcs(mod_kcs)
             for kc in reversed(mod_kcs + main_kcs):
-                self._send_xkey(wid, KEY_RELEASE, kc, state)
-                if (wid, kc, state) in self.pressed_send_ev:
-                    self.pressed_send_ev.remove((wid, kc, state))
+                self._send_xkey(key_wid, KEY_RELEASE, kc, state)
+                if (key_wid, kc, state) in self.pressed_send_ev:
+                    self.pressed_send_ev.remove((key_wid, kc, state))
             self.xb.x11.XFlush(self.dpy)
         else:
             for kc in reversed(mod_kcs + main_kcs):
                 self._mpx_key_up(kc)
 
     def type_text(self, wid: int, text: str, delay_ms: float = 12.0, enter: bool = False) -> None:
+        eff = self._effective_mode(wid, "type")
+        if eff == "gamepad":
+            eff = "sendevent"
         shift_kc = self.keymap.modifier_keycode("Shift_L")
         altgr_kc = None
         for ch in text:
@@ -2313,11 +2494,12 @@ class WindowInputDriver:
                         altgr_kc = 0
                 if altgr_kc:
                     mods.append(altgr_kc)
-            self._send_key_chord_impl(wid, mods, [kc], hold_ms=10.0)
+            self._send_key_chord_impl(wid, mods, [kc], hold_ms=10.0, eff_mode=eff)
             if delay_ms > 0:
                 self.sleep_interruptible(delay_ms / 1000.0)
         if enter and not self.stop_requested:
-            self.send_key(wid, "Return", hold_ms=25.0)
+            mod_kcs, main_kcs = self._parse_key_sequence("Return")
+            self._send_key_chord_impl(wid, mod_kcs, main_kcs, hold_ms=25.0, eff_mode=eff)
 
     # ---- Pointer sending (occlusion-safe!) ----
 
@@ -2402,22 +2584,34 @@ class WindowInputDriver:
         self.xb.xtst.XTestFakeDeviceMotionEvent(self.dpy, self.dev_sp, 0, 0, axes, 2, 0)
 
     def move_pointer(self, w: WindowInfo, x_tok: str | None, y_tok: str | None) -> None:
+        self.register_window_info(w)
+        eff = self._effective_mode(w, "move")
+        if eff == "gamepad":
+            self._prepare_bg_window(w.wid, send_focus_in=False)
+            gp = self._ensure_gamepad()
+            # Keep-alive right-stick micro-nudge without touching desktop cursor or creating MPX seats
+            gp.set_right_stick(4, 0)
+            self.sleep_interruptible(0.05)
+            gp.set_right_stick(0, 0)
+            return
+
         rel_x, rel_y, abs_x, abs_y = parse_point(x_tok, y_tok, w)
         occluded = is_point_occluded(self.xb, self.dpy, self.root, w.wid, abs_x, abs_y)
-        if self.mode == "sendevent" or (self.mode in ("auto", "mpx") and occluded):
+        if eff == "sendevent" or (eff == "mpx" and occluded):
             self._log(f"move via XSendEvent (occluded={occluded}) -> {hex(w.wid)} rel=({rel_x},{rel_y})")
+            self._prepare_bg_window(w.wid, send_focus_in=True)
             target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
-            self._send_synthetic_focus_in(w.wid)
             self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
             self._send_xmotion(w.wid, rel_x, rel_y, abs_x, abs_y)
             self.xb.x11.XFlush(self.dpy)
             return
 
-        if self.mode == "focus":
+        if eff == "focus":
             self.xb.x11.XWarpPointer(self.dpy, 0, self.root, 0, 0, 0, 0, abs_x, abs_y)
             self.xb.x11.XFlush(self.dpy)
             return
 
+        # Explicit legacy MPX mode (--mode mpx)
         seat = self._ensure_mpx()
         hide_virtual_cursor_on_windows(
             self.xb, self.dpy, self.root, seat, self._invis_cursor,
@@ -2431,7 +2625,23 @@ class WindowInputDriver:
         self.xb.x11.XFlush(self.dpy)
 
     def move_pointer_relative(self, w: WindowInfo, dx: int, dy: int) -> None:
-        """Send relative XI_RawMotion delta on the virtual pointer (for 3D camera look)."""
+        """Send relative camera look delta (right stick in gamepad mode, or XSendEvent/MPX)."""
+        self.register_window_info(w)
+        eff = self._effective_mode(w, "moverel")
+        if eff == "gamepad":
+            self._prepare_bg_window(w.wid, send_focus_in=False)
+            gp = self._ensure_gamepad()
+            gp.set_right_stick(dx, dy)
+            self.sleep_interruptible(0.08)
+            gp.set_right_stick(0, 0)
+            return
+        if eff in ("sendevent", "focus"):
+            cx = max(1, min(w.width - 1, w.width // 2 + dx))
+            cy = max(1, min(w.height - 1, w.height // 2 + dy))
+            self._prepare_bg_window(w.wid, send_focus_in=True)
+            self._send_xmotion(w.wid, cx, cy, w.x + cx, w.y + cy)
+            self.xb.x11.XFlush(self.dpy)
+            return
         seat = self._ensure_mpx()
         self._ensure_mpx_focus(w.wid)
         axes = (ctypes.c_int * 2)(int(dx), int(dy))
@@ -2447,21 +2657,37 @@ class WindowInputDriver:
         double: bool = False,
         hold_ms: float = 35.0,
     ) -> None:
+        self.register_window_info(w)
+        eff = self._effective_mode(w, "click")
+        clicks = 2 if double else 1
+
+        if eff == "gamepad":
+            self._prepare_bg_window(w.wid, send_focus_in=False)
+            gp = self._ensure_gamepad()
+            eff_hold_s = max(0.065, hold_ms / 1000.0)
+            self._log(f"click via gamepad btn={button} -> {hex(w.wid)}")
+            for i in range(clicks):
+                if self.stop_requested:
+                    break
+                gp.click_button(button, True)
+                self.sleep_interruptible(eff_hold_s)
+                gp.click_button(button, False)
+                if i + 1 < clicks:
+                    self.sleep_interruptible(0.06)
+            return
+
         rel_x, rel_y, abs_x, abs_y = parse_point(x_tok, y_tok, w)
         occluded = is_point_occluded(self.xb, self.dpy, self.root, w.wid, abs_x, abs_y)
-        if occluded and x_tok is None and y_tok is None and self.mode in ("auto", "mpx"):
-            # For default (unspecified coordinate) clicks, prefer any unoccluded point on the
-            # window so XI2-only apps (Sober/SDL3, GTK3, Chromium) receive real hardware clicks.
+        if occluded and x_tok is None and y_tok is None and eff == "mpx":
             unocc = self._find_unoccluded_point(w.wid, w.x, w.y, w.width, w.height)
             if unocc is not None:
                 abs_x, abs_y = unocc
                 rel_x, rel_y = abs_x - w.x, abs_y - w.y
                 occluded = False
-        clicks = 2 if double else 1
 
-        if self.mode == "sendevent" or (self.mode in ("auto", "mpx") and occluded):
+        if eff == "sendevent" or (eff == "mpx" and occluded):
             self._log(f"click via XSendEvent (occluded={occluded}) -> {hex(w.wid)} rel=({rel_x},{rel_y}) btn={button}")
-            self._ensure_mpx_focus(w.wid)
+            self._prepare_bg_window(w.wid, send_focus_in=True)
             target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
             self._send_synthetic_enter(target_w, tx, ty, abs_x, abs_y)
             self._send_xmotion(w.wid, rel_x, rel_y, abs_x, abs_y)
@@ -2475,7 +2701,7 @@ class WindowInputDriver:
                     self.sleep_interruptible(0.06)
             return
 
-        if self.mode == "focus":
+        if eff == "focus":
             self._save_core_focus_and_pointer()
             try:
                 self._send_net_active_window(w.wid)
@@ -2499,7 +2725,7 @@ class WindowInputDriver:
                 self._restore_core_focus()
             return
 
-        # Default unoccluded MPX hardware click (virtual seat only, core mouse & focus untouched!)
+        # Explicit legacy MPX hardware click (--mode mpx)
         seat = self._ensure_mpx()
         self._ensure_mpx_focus(w.wid)
         target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
@@ -2525,10 +2751,22 @@ class WindowInputDriver:
         x_tok: str | None = None,
         y_tok: str | None = None,
     ) -> None:
+        self.register_window_info(w)
         d = direction.strip().lower()
         btn_map = {"up": 4, "down": 5, "left": 6, "right": 7}
         if d not in btn_map:
             raise ValueError(f"Invalid scroll direction '{direction}' (expected up|down|left|right)")
+        if self._effective_mode(w, "scroll") == "gamepad":
+            self._prepare_bg_window(w.wid, send_focus_in=False)
+            gp = self._ensure_gamepad()
+            for _ in range(max(1, steps)):
+                if self.stop_requested:
+                    break
+                gp.scroll_step(d, True)
+                self.sleep_interruptible(0.05)
+                gp.scroll_step(d, False)
+                self.sleep_interruptible(0.03)
+            return
         btn = btn_map[d]
         for _ in range(max(1, steps)):
             if self.stop_requested:
@@ -2557,6 +2795,14 @@ class WindowInputDriver:
             raise ValueError("No commands provided to run")
 
         w = resolve_window(self.xb, self.dpy, target_str, index=index)
+        self.register_window_info(w)
+        eff_preview = self._effective_mode(w, "key")
+        print(
+            f"[lunar-win] run target={hex(w.wid)} [{w.wm_instance or w.wm_class or w.title}] "
+            f"mode={self.mode}->{eff_preview} steps={len(raw_lines)} loop={loop_count}",
+            file=sys.stderr,
+            flush=True,
+        )
         iteration = 0
         while not self.stop_requested:
             iteration += 1
@@ -2566,12 +2812,14 @@ class WindowInputDriver:
                 if rw <= 0 or rh <= 0:
                     try:
                         w = resolve_window(self.xb, self.dpy, target_str, index=index)
+                        self.register_window_info(w)
                         self._primed_wids.clear()
                     except LookupError:
                         self.sleep_interruptible(0.5)
                         continue
                 else:
                     w.x, w.y, w.width, w.height, w.mapped = rx, ry, rw, rh, mapped
+                    self.register_window_info(w)
             for cmd_line in raw_lines:
                 if self.stop_requested:
                     break
@@ -2813,6 +3061,7 @@ def _execute_driver_command(
     driver.mode = str(opts.get("mode", "auto")).lower()
     driver.verbose = bool(opts.get("verbose", False))
     w = resolve_window(driver.xb, driver.dpy, target_str, index=int(opts.get("index", 0)))
+    driver.register_window_info(w)
     if cmd == "key":
         if not rest:
             return 2, "Usage: lunar-win key <target> <combo>"
@@ -3160,11 +3409,15 @@ def main(argv: list[str] | None = None) -> int:
             _, fmt_a, raw_a = _get_prop(xb, dpy, root, "_NET_ACTIVE_WINDOW", XA_WINDOW)
             act_vals = _unpack_ulongs(raw_a, fmt_a)
             act_wid = act_vals[0] if act_vals else 0
-            rec_mode = "auto" if not occ else ("auto (keys) / focus (occluded XI2 clicks)" if uses_xi2_pointer else "auto")
+            auto_backend = classify_target_backend(w, op="key", xb=xb, dpy=dpy)
+            has_uinput = uinput_available()
+            rec_mode = f"auto (-> {auto_backend})"
             info = {
                 "window": w.to_dict(),
                 "is_active": (w.wid == act_wid),
                 "center_occluded": occ,
+                "uinput_available": has_uinput,
+                "auto_backend": auto_backend,
                 "client_pointer_id": int(cp.value) if has_cp else None,
                 "bg_input_active": bg_active,
                 "bg_focus_gen": bg_focus_gen,
@@ -3188,9 +3441,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Window: {hex(w.wid)} [{w.wm_instance or w.wm_class}] '{w.title}' {w.width}x{w.height}+{w.x}+{w.y}")
                 print(f"State : mapped={w.mapped} minimized={w.minimized} active={info['is_active']} center_occluded={occ}")
                 print(f"Masks : KeyPress={core_kp} ButtonPress={core_bp} Motion={core_mot} Focus={core_foc}")
-                print(f"XI2   : inferred_xi2_pointer={uses_xi2_pointer} inferred_xi2_keyboard={uses_xi2_keys}")
-                print(f"MPX   : ClientPointer={info['client_pointer_id']} (2=core, >2=virtual seat) bg_input={bg_active} focus_gen={bg_focus_gen} seats={seat_bindings or ['none']}")
-                print(f"Tip   : Recommended mode: {info['recommended_mode']} (if game ignores unfocused MPX, use --mode focus)")
+                print(f"Input : uinput_writable={has_uinput} auto_backend={auto_backend} (zero MPX lockup)")
+                print(f"MPX   : ClientPointer={info['client_pointer_id']} (2=core, >2=virtual seat) bg_input={bg_active} seats={seat_bindings or ['none']}")
+                print(f"Tip   : Recommended mode: {info['recommended_mode']}")
             return 0
         except LookupError as exc:
             print(f"lunar-win: {exc}", file=sys.stderr)
