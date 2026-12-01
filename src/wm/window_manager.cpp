@@ -186,7 +186,7 @@ bool WindowManager::init(const char* display_name) {
 
     settings_ = load_lunar_settings();
     load_window_rules();
-    num_desktops_ = static_cast<uint32_t>(std::clamp(settings_.workspaces, 2, 4));
+    num_desktops_ = static_cast<uint32_t>(std::max(1, settings_.workspaces));
 
     xrootpmap_atom_ = intern_atom(conn_, "_XROOTPMAP_ID");
     esetroot_atom_ = intern_atom(conn_, "ESETROOT_PMAP_ID");
@@ -801,29 +801,34 @@ void WindowManager::load_window_rules() {
     }
 }
 
+void WindowManager::set_num_desktops(uint32_t next_desks) {
+    next_desks = std::max<uint32_t>(1u, next_desks);
+    if (next_desks == num_desktops_) return;
+    num_desktops_ = next_desks;
+    settings_.workspaces = static_cast<int>(num_desktops_);
+    for (auto& [w, cw] : clients_) {
+        if (cw.desktop != kStickyDesktop && cw.desktop >= num_desktops_) {
+            cw.desktop = num_desktops_ - 1;
+            if (ewmh_initialized_) {
+                xcb_ewmh_set_wm_desktop(&ewmh_, w, cw.desktop);
+            }
+        }
+    }
+    if (current_desktop_ >= num_desktops_) {
+        switch_desktop(num_desktops_ - 1);
+    }
+    if (ewmh_initialized_) {
+        xcb_ewmh_set_number_of_desktops(&ewmh_, screen_idx_, num_desktops_);
+        update_desktop_names();
+    }
+    xcb_flush(conn_);
+}
+
 void WindowManager::reload_settings() {
     settings_ = load_lunar_settings();
     load_window_rules();
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
-    const uint32_t next_desks = static_cast<uint32_t>(std::clamp(settings_.workspaces, 2, 4));
-    if (next_desks != num_desktops_) {
-        num_desktops_ = next_desks;
-        for (auto& [w, cw] : clients_) {
-            if (cw.desktop != kStickyDesktop && cw.desktop >= num_desktops_) {
-                cw.desktop = num_desktops_ - 1;
-                if (ewmh_initialized_) {
-                    xcb_ewmh_set_wm_desktop(&ewmh_, w, cw.desktop);
-                }
-            }
-        }
-        if (current_desktop_ >= num_desktops_) {
-            switch_desktop(num_desktops_ - 1);
-        }
-        if (ewmh_initialized_) {
-            xcb_ewmh_set_number_of_desktops(&ewmh_, screen_idx_, num_desktops_);
-            update_desktop_names();
-        }
-    }
+    set_num_desktops(static_cast<uint32_t>(std::max(1, settings_.workspaces)));
 
     const uint32_t focused_px = accent_primary_rgb(settings_.accent_color);
     const uint32_t unfocused_px = theme::kBorderUnfocused;
@@ -3948,6 +3953,12 @@ void WindowManager::on_xi_button_press(const xcb_ge_generic_event_t* ge) {
     has_last_super_tap_ = false;
     auto it = clients_.find(ev_win);
     if (it != clients_.end()) {
+        // Always restore ClientPointer -> Virtual core pointer (2) on real user clicks
+        // so the user's real keyboard & mouse are never blocked by a background script seat.
+        xi_set_client_pointer(ev_win, kCorePointerDeviceId);
+        if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != ev_win) {
+            xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
+        }
         send_panel_action(ipc::kPanelDismissPopups);
         focus_window(ev_win);
         if (!(ev_win == raised_window_ && it->second.fullscreen && !stacking_dirty_)) {
@@ -4625,6 +4636,12 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
         }
     } else if (ev->type == ewmh_._NET_CURRENT_DESKTOP) {
         switch_desktop(ev->data.data32[0]);
+    } else if (ev->type == ewmh_._NET_NUMBER_OF_DESKTOPS) {
+        const uint32_t req = ev->data.data32[0];
+        if (req >= 1) {
+            set_num_desktops(req);
+            save_lunar_settings(settings_);
+        }
     } else if (ev->type == ewmh_._NET_WM_DESKTOP && clients_.contains(ev->window)) {
         move_client_to_desktop(ev->window, ev->data.data32[0], false);
     } else if (ev->type == wm_change_state_atom_ && clients_.contains(ev->window)) {
@@ -5627,7 +5644,14 @@ void WindowManager::update_wm_state_property(xcb_window_t win, const ClientWindo
 void WindowManager::focus_window(xcb_window_t win) {
     auto it = clients_.find(win);
     if (it == clients_.end() || it->second.minimized) return;
-    if (win == focused_window_) return;
+    if (win == focused_window_) {
+        // Even if already focused, always ensure ClientPointer is restored to core pointer (2)
+        xi_set_client_pointer(win, kCorePointerDeviceId);
+        if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != win) {
+            xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
+        }
+        return;
+    }
 
     const xcb_window_t prev = focused_window_;
     bool prev_fs = false;
@@ -6057,6 +6081,12 @@ void WindowManager::finish_alt_tab(bool commit) {
             focus_window(chosen);
             raise_client(chosen);
             raise_docks();
+        }
+    }
+    // Alt+Tab grabbed the keyboard (emitting FocusOut to apps); reassert background script seats
+    for (auto& [w, cw] : clients_) {
+        if (cw.bg_input_active && w != focused_window_) {
+            reassert_bg_input_focus(w, cw);
         }
     }
     xcb_flush(conn_);

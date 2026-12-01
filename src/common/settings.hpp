@@ -34,7 +34,7 @@ struct LunarSettings {
     bool windows_cover_taskbar = false;    // allow non-fullscreen windows to cover taskbar
     bool separate_open_windows = false;    // show all open windows separately next to pinned apps
     bool window_animations = true;
-    int workspaces = 4;                    // 2..4
+    int workspaces = 4;                    // 1..unlimited (dynamic)
     bool super_opens_fullscreen_grid = false;
     bool live_wallpaper_enabled = false;
     std::string live_wallpaper_source;     // preset id or file/URL
@@ -396,7 +396,7 @@ inline LunarSettings load_lunar_settings() {
             } else if (k == "window_animations") {
                 s.window_animations = detail::parse_bool_val(v, s.window_animations);
             } else if (k == "workspaces") {
-                s.workspaces = detail::parse_int_val(v, s.workspaces, 2, 4);
+                s.workspaces = detail::parse_int_val(v, s.workspaces, 1, 1000000);
             } else if (k == "super_opens_fullscreen_grid") {
                 s.super_opens_fullscreen_grid = detail::parse_bool_val(v, s.super_opens_fullscreen_grid);
             } else if (k == "live_wallpaper_enabled") {
@@ -455,7 +455,7 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
     s.wallpaper_cycle_seconds = std::clamp(s.wallpaper_cycle_seconds, 5, 3600);
     s.wallpaper_fade_ms = std::clamp(s.wallpaper_fade_ms, 0, 2000);
     s.window_border_width = std::clamp(s.window_border_width, 1, 4);
-    s.workspaces = std::clamp(s.workspaces, 2, 4);
+    s.workspaces = std::max(1, s.workspaces);
     s.live_wallpaper_engine = normalize_live_engine(s.live_wallpaper_engine);
     s.terminal_theme = normalize_terminal_theme(s.terminal_theme);
     s.terminal_opacity = std::clamp(s.terminal_opacity, 55, 100);

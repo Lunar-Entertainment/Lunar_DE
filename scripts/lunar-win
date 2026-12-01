@@ -1082,25 +1082,37 @@ def list_all_lunar_seats(xb: X11Bindings, dpy: int) -> list[VirtualSeat]:
     return out
 
 
-def ensure_invisible_cursor(xb: X11Bindings, disp_b: bytes, dpy: int, seat: VirtualSeat) -> None:
-    """Define a permanent 1x1 invisible cursor on seat.master_ptr so it never flickers onscreen."""
+def _seat_hidcur_prop_name(seat_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", seat_name)
+    return f"_LUNAR_VSEAT_HIDCUR_{clean}"
+
+
+def ensure_invisible_cursor(xb: X11Bindings, disp_b: bytes, dpy: int, seat: VirtualSeat) -> int:
+    """Define a permanent 1x1 invisible cursor on seat.master_ptr and return its Cursor XID."""
     root = int(xb.x11.XDefaultRootWindow(dpy))
     prop = _seat_prop_name(seat.name)
     _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
-    if _unpack_ulongs(raw, fmt):
-        return
+    vals = _unpack_ulongs(raw, fmt)
+    if vals and vals[0]:
+        invis = int(vals[0])
+        _LAST_X11_ERROR.clear()
+        xb.xi.XIDefineCursor(dpy, seat.master_ptr, root, invis)
+        xb.x11.XSync(dpy, 0)
+        if not _LAST_X11_ERROR:
+            return invis
 
     cur_dpy = xb.x11.XOpenDisplay(disp_b)
     if not cur_dpy:
-        return
+        return 0
+    invis = 0
     try:
         xb.x11.XSetCloseDownMode(cur_dpy, RETAIN_PERMANENT)
         c_root = int(xb.x11.XDefaultRootWindow(cur_dpy))
         pm = xb.x11.XCreateBitmapFromData(cur_dpy, c_root, b"\x00", 1, 1)
         col = XColor()
-        invis = xb.x11.XCreatePixmapCursor(
+        invis = int(xb.x11.XCreatePixmapCursor(
             cur_dpy, pm, pm, ctypes.byref(col), ctypes.byref(col), 0, 0
-        )
+        ))
         xb.x11.XFreePixmap(cur_dpy, pm)
         xb.xi.XIDefineCursor(cur_dpy, seat.master_ptr, c_root, invis)
 
@@ -1112,15 +1124,108 @@ def ensure_invisible_cursor(xb: X11Bindings, disp_b: bytes, dpy: int, seat: Virt
         xb.x11.XSync(cur_dpy, 0)
     finally:
         xb.x11.XCloseDisplay(cur_dpy)
+    return invis
+
+
+def hide_virtual_cursor_on_windows(
+    xb: X11Bindings,
+    dpy: int,
+    root: int,
+    seat: VirtualSeat,
+    invis: int,
+    target_wid: int = 0,
+    already_hidden: set[int] | None = None,
+) -> None:
+    """Apply per-device XIDefineCursor(seat.master_ptr, invis) on root, mapped top-level windows,
+    and target_wid's frame + descendants so seat.master_ptr NEVER renders a visible ghost cursor
+    (while leaving the user's real Virtual core pointer cursor 100% untouched)."""
+    if not invis or seat.master_ptr <= 2:
+        return
+    to_hide: list[int] = [root]
+
+    # Include all viewable top-level children of root
+    r_ret, p_ret = ctypes.c_ulong(0), ctypes.c_ulong(0)
+    ch_ptr = ctypes.POINTER(ctypes.c_ulong)()
+    ch_len = ctypes.c_uint(0)
+    if xb.x11.XQueryTree(
+        dpy, root, ctypes.byref(r_ret), ctypes.byref(p_ret),
+        ctypes.byref(ch_ptr), ctypes.byref(ch_len),
+    ) != 0 and ch_len.value:
+        try:
+            for i in range(ch_len.value):
+                to_hide.append(int(ch_ptr[i]))
+        finally:
+            xb.x11.XFree(ch_ptr)
+
+    # Include target_wid, its ancestor WM frame, and its viewable descendants
+    if target_wid:
+        to_hide.append(target_wid)
+        for anc in _root_ancestor_chain(xb, dpy, root, target_wid):
+            to_hide.append(anc)
+        queue: list[tuple[int, int]] = [(target_wid, 0)]
+        visited = 0
+        while queue and visited < 64:
+            cw, depth = queue.pop(0)
+            if depth >= 4:
+                continue
+            rr, pr = ctypes.c_ulong(0), ctypes.c_ulong(0)
+            cp = ctypes.POINTER(ctypes.c_ulong)()
+            cl = ctypes.c_uint(0)
+            if xb.x11.XQueryTree(
+                dpy, cw, ctypes.byref(rr), ctypes.byref(pr), ctypes.byref(cp), ctypes.byref(cl)
+            ) == 0 or not cl.value:
+                continue
+            try:
+                kids = [int(cp[i]) for i in range(cl.value)]
+            finally:
+                xb.x11.XFree(cp)
+            for k in kids:
+                visited += 1
+                if visited > 64:
+                    break
+                to_hide.append(k)
+                if depth + 1 < 4:
+                    queue.append((k, depth + 1))
+
+    newly_hidden: list[int] = []
+    seen_local: set[int] = set()
+    for w in to_hide:
+        if not w or w in seen_local:
+            continue
+        seen_local.add(w)
+        if already_hidden is not None and w in already_hidden:
+            continue
+        xb.xi.XIDefineCursor(dpy, seat.master_ptr, w, invis)
+        newly_hidden.append(w)
+        if already_hidden is not None:
+            already_hidden.add(w)
+
+    if newly_hidden:
+        hprop = _seat_hidcur_prop_name(seat.name)
+        _, hfmt, hraw = _get_prop(xb, dpy, root, hprop, XA_WINDOW)
+        existing = _unpack_ulongs(hraw, hfmt)
+        ex_set = set(existing)
+        for w in newly_hidden:
+            if w != root and w not in ex_set:
+                existing.append(w)
+                ex_set.add(w)
+        existing = existing[-128:]
+        if existing:
+            arr = (ctypes.c_ulong * len(existing))(*existing)
+            hatom = int(xb.x11.XInternAtom(dpy, hprop.encode("ascii"), 0))
+            xb.x11.XChangeProperty(
+                dpy, root, hatom, XA_WINDOW, 32, PROP_MODE_REPLACE, arr, len(existing)
+            )
+        xb.x11.XFlush(dpy)
 
 
 def ensure_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> VirtualSeat:
     major, minor = ctypes.c_int(2), ctypes.c_int(2)
     xb.xi.XIQueryVersion(dpy, ctypes.byref(major), ctypes.byref(minor))
+    root = int(xb.x11.XDefaultRootWindow(dpy))
 
     seat = find_virtual_seat(xb, dpy, seat_name)
     if seat is None:
-        root = int(xb.x11.XDefaultRootWindow(dpy))
         r_w, c_w = ctypes.c_ulong(0), ctypes.c_ulong(0)
         orig_x, orig_y = ctypes.c_int(0), ctypes.c_int(0)
         wx, wy = ctypes.c_int(0), ctypes.c_int(0)
@@ -1138,7 +1243,6 @@ def ensure_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str
         rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
         xb.x11.XSync(dpy, 0)
         if rc != 0:
-            # Fallback to xinput CLI if available
             subprocess.run(
                 ["xinput", "create-master", seat_name],
                 env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
@@ -1147,13 +1251,13 @@ def ensure_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str
         seat = find_virtual_seat(xb, dpy, seat_name)
         if seat is None:
             raise RuntimeError(f"Failed to create MPX virtual seat '{seat_name}' (XInput2 required)")
-        # Park the virtual master pointer at (0, 0) so it never sits over the active window
-        xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
+        # XI_ADD_MASTER may recenter core pointer to screen center; restore core pointer immediately.
         if have_pos:
             xb.x11.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, orig_x.value, orig_y.value)
-        xb.x11.XSync(dpy, 0)
+            xb.x11.XSync(dpy, 0)
 
-    ensure_invisible_cursor(xb, disp_b, dpy, seat)
+    invis = ensure_invisible_cursor(xb, disp_b, dpy, seat)
+    hide_virtual_cursor_on_windows(xb, dpy, root, seat, invis)
     return seat
 
 
@@ -1381,6 +1485,19 @@ def remove_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str
         xb.x11.XDeleteProperty(dpy, root, catom)
         xb.x11.XSync(dpy, 0)
 
+    hprop = _seat_hidcur_prop_name(seat_name)
+    _, hfmt, hraw = _get_prop(xb, dpy, root, hprop, XA_WINDOW)
+    hid_wids = _unpack_ulongs(hraw, hfmt)
+    if seat is not None and hid_wids:
+        for hw in hid_wids:
+            _LAST_X11_ERROR.clear()
+            xb.xi.XIUndefineCursor(dpy, seat.master_ptr, hw)
+        _LAST_X11_ERROR.clear()
+        xb.xi.XIUndefineCursor(dpy, seat.master_ptr, root)
+    hatom = int(xb.x11.XInternAtom(dpy, hprop.encode("ascii"), 0))
+    if hatom:
+        xb.x11.XDeleteProperty(dpy, root, hatom)
+
     prop = _seat_prop_name(seat_name)
     _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
     vals = _unpack_ulongs(raw, fmt)
@@ -1394,7 +1511,6 @@ def remove_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str
     if seat is None:
         return False
 
-    xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
     xb.x11.XSync(dpy, 0)
 
     info = XIAnyHierarchyChangeInfo()
@@ -1522,6 +1638,8 @@ class WindowInputDriver:
         self.dpy = xb.x11.XOpenDisplay(self.disp_b)
         if not self.dpy:
             raise RuntimeError(f"Cannot open X11 display '{disp}'")
+        major, minor = ctypes.c_int(2), ctypes.c_int(2)
+        xb.xi.XIQueryVersion(self.dpy, ctypes.byref(major), ctypes.byref(minor))
         self.root = int(xb.x11.XDefaultRootWindow(self.dpy))
         self.keymap = KeymapResolver(xb, self.dpy)
 
@@ -1542,12 +1660,23 @@ class WindowInputDriver:
         self._primed_wids: set[int] = set()
         self._last_active_wid: int = 0
         self._wid_focus_gen: dict[int, int] = {}
+        self._active_bg_wids: set[int] = set()
+        self._invis_cursor: int = 0
+        self._cursor_hidden_wids: set[int] = set()
+        self._last_prime_ts: dict[int, float] = {}
         self.release_on_close: bool = True
 
     def close(self) -> None:
         try:
             if self.release_on_close:
                 self.release_all_keys()
+            if self.dpy and self._active_bg_wids:
+                for bwid in list(self._active_bg_wids):
+                    _LAST_X11_ERROR.clear()
+                    _notify_wm_bg_input(self.xb, self.dpy, self.root, bwid, False, 0, 0, 0)
+                    self.xb.xi.XISetClientPointer(self.dpy, bwid, 2)
+                self._active_bg_wids.clear()
+                self.xb.x11.XSync(self.dpy, 0)
         finally:
             if self.gamepad is not None:
                 self.gamepad.close()
@@ -1587,6 +1716,12 @@ class WindowInputDriver:
                 self._focused_mpx_wid = 0
         if self.seat is None:
             self.seat = ensure_virtual_seat(self.xb, self.disp_b, self.dpy, self.seat_name)
+            self._invis_cursor = ensure_invisible_cursor(self.xb, self.disp_b, self.dpy, self.seat)
+            self._cursor_hidden_wids.clear()
+        elif not self._invis_cursor:
+            self._invis_cursor = ensure_invisible_cursor(self.xb, self.disp_b, self.dpy, self.seat)
+        if self.seat.master_ptr <= 2 or self.seat.master_kbd <= 3 or self.seat.xtest_kbd <= 5:
+            raise RuntimeError(f"Refusing unsafe MPX seat device IDs: {self.seat}")
         if not self.dev_sk:
             self.dev_sk = self.xb.xi.XOpenDevice(self.dpy, self.seat.xtest_kbd)
         if not self.dev_sp:
@@ -1769,6 +1904,34 @@ class WindowInputDriver:
     def _ensure_mpx_focus(self, wid: int) -> None:
         seat = self._ensure_mpx()
         key_wid = self._resolve_key_target(wid)
+        self._active_bg_wids.add(wid)
+
+        # Keep seat.master_ptr 100% invisible on root, all mapped windows, wid, frame, and children
+        hide_virtual_cursor_on_windows(
+            self.xb, self.dpy, self.root, seat, self._invis_cursor,
+            target_wid=wid, already_hidden=self._cursor_hidden_wids,
+        )
+
+        active_wid = self._get_active_window()
+        is_active = (active_wid == wid)
+
+        if is_active:
+            # While the user actively focuses wid, ALWAYS keep ClientPointer on Virtual core pointer (2)
+            # so the user's real keyboard and mouse never lose control, and never bounce focus!
+            self.xb.xi.XISetClientPointer(self.dpy, wid, 2)
+            if key_wid != wid:
+                self.xb.xi.XISetClientPointer(self.dpy, key_wid, 2)
+            rx, ry, rw, rh, viewable = read_window_geometry(self.xb, self.dpy, self.root, wid)
+            cur = ctypes.c_ulong(0)
+            self.xb.xi.XIGetFocus(self.dpy, seat.master_kbd, ctypes.byref(cur))
+            if int(cur.value) != key_wid and viewable:
+                self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
+            self.xb.x11.XSync(self.dpy, 0)
+            self._primed_wids.discard(key_wid)
+            self._last_active_wid = active_wid
+            self._wid_focus_gen[wid] = self._get_wm_bg_focus_gen(wid)
+            self._focused_mpx_wid = key_wid
+            return
 
         # Notify lunar-wm to assert _NET_WM_STATE_FOCUSED, track seat_ptr + seat_kbd + key_wid,
         # and park offscreen if minimized/off-workspace so the window stays viewable for MPX input.
@@ -1792,13 +1955,11 @@ class WindowInputDriver:
                 )
                 self.xb.x11.XSync(self.dpy, 0)
 
-        active_wid = self._get_active_window()
-        is_active = (active_wid == wid)
         wm_gen = self._get_wm_bg_focus_gen(wid)
 
         cur_cp = ctypes.c_int(0)
         has_cp = bool(self.xb.xi.XIGetClientPointer(self.dpy, wid, ctypes.byref(cur_cp)))
-        cp_was_reclaimed = (not is_active) and ((not has_cp) or int(cur_cp.value) != seat.master_ptr)
+        cp_was_reclaimed = (not has_cp) or (int(cur_cp.value) != seat.master_ptr)
 
         self._bind_client_pointer(wid, seat)
         if key_wid != wid:
@@ -1808,19 +1969,8 @@ class WindowInputDriver:
         self.xb.xi.XIGetFocus(self.dpy, seat.master_kbd, ctypes.byref(cur))
         need_xisetfocus = (int(cur.value) != key_wid)
 
-        if is_active:
-            # While the user actively focuses wid, keep seat.master_kbd pointing to key_wid
-            # without stealing ClientPointer, and clear primed state so we immediately re-prime
-            # once the user focuses another window.
-            if need_xisetfocus and viewable:
-                self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
-                self.xb.x11.XSync(self.dpy, 0)
-            self._primed_wids.discard(key_wid)
-            self._last_active_wid = active_wid
-            self._wid_focus_gen[wid] = wm_gen
-            self._focused_mpx_wid = key_wid
-            return
-
+        now_t = time.monotonic()
+        stale_focus = (now_t - self._last_prime_ts.get(key_wid, 0.0)) >= 0.75
         active_left_target = (self._last_active_wid == wid)
         wm_gen_changed = (wm_gen != 0 and wm_gen != self._wid_focus_gen.get(wid, 0))
         need_prime = (
@@ -1832,38 +1982,33 @@ class WindowInputDriver:
         )
 
         if need_prime:
-            # Position invisible virtual pointer inside an unoccluded region of wid if onscreen.
-            # When occluded/offscreen, do not warp onto (0,0) to avoid poking top-left panels/apps.
-            unocc = self._find_unoccluded_point(wid, rx, ry, rw, rh)
-            if unocc is not None:
-                self._warp_virtual_pointer(seat, unocc[0], unocc[1])
-
+            # NOTE: Never warp seat.master_ptr into wid during keyboard focus priming —
+            # warping spawns ghost cursors and triggers mouse-lock/hover inside games.
             if viewable:
                 if need_xisetfocus:
                     self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
                     self._log(f"XISetFocus master_kbd={seat.master_kbd} -> {hex(key_wid)}")
                 else:
-                    # Bounce virtual master_kbd focus (None -> key_wid) because XISetFocus to the
-                    # already-focused window is a no-op in Xorg; bouncing emits genuine server-side
-                    # CoreFocusIn + XI_FocusIn (send_event=0) after any core FocusOut without
-                    # disturbing the user's active foreground window.
                     self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, 0, CURRENT_TIME)
                     self.xb.x11.XSync(self.dpy, 0)
                     self.xb.xi.XISetFocus(self.dpy, seat.master_kbd, key_wid, CURRENT_TIME)
                     self._log(f"XISetFocus bounce master_kbd={seat.master_kbd} -> {hex(key_wid)}")
 
-            cx = max(1, rw // 2)
-            cy = max(1, rh // 2)
-            self._send_synthetic_enter(key_wid, cx, cy, rx + cx, ry + cy)
             self._send_synthetic_focus_in(key_wid)
             if key_wid != wid:
                 self._send_synthetic_focus_in(wid)
 
             self.xb.x11.XSync(self.dpy, 0)
             self._primed_wids.add(key_wid)
-            # Allow multi-threaded engines (e.g. Sober SDL -> Roblox DataModel thread) to process
-            # WindowFocused before the first KeyPress arrives.
-            self.sleep_interruptible(0.022)
+            self._last_prime_ts[key_wid] = now_t
+            self.sleep_interruptible(0.020)
+        elif stale_focus and viewable:
+            # Lightweight FocusIn refresh in case Alt+Tab or a panel popup grab emitted FocusOut
+            self._send_synthetic_focus_in(key_wid)
+            if key_wid != wid:
+                self._send_synthetic_focus_in(wid)
+            self.xb.x11.XFlush(self.dpy)
+            self._last_prime_ts[key_wid] = now_t
 
         self._last_active_wid = active_wid
         self._wid_focus_gen[wid] = wm_gen
@@ -2252,12 +2397,9 @@ class WindowInputDriver:
         self.xb.x11.XSendEvent(self.dpy, target_w, 1, POINTER_MOTION_MASK, ctypes.byref(ev))
 
     def _warp_virtual_pointer(self, seat: VirtualSeat, abs_x: int, abs_y: int) -> None:
-        """Synchronize both XTEST slave pointer valuators (dev_sp) and virtual master pointer."""
+        """Move ONLY the virtual seat's XTEST slave pointer (never XIWarpPointer, which warps core mouse)."""
         axes = (ctypes.c_int * 2)(int(abs_x), int(abs_y))
         self.xb.xtst.XTestFakeDeviceMotionEvent(self.dpy, self.dev_sp, 0, 0, axes, 2, 0)
-        self.xb.xi.XIWarpPointer(
-            self.dpy, seat.master_ptr, 0, self.root, 0.0, 0.0, 0, 0, float(abs_x), float(abs_y)
-        )
 
     def move_pointer(self, w: WindowInfo, x_tok: str | None, y_tok: str | None) -> None:
         rel_x, rel_y, abs_x, abs_y = parse_point(x_tok, y_tok, w)
@@ -2277,6 +2419,10 @@ class WindowInputDriver:
             return
 
         seat = self._ensure_mpx()
+        hide_virtual_cursor_on_windows(
+            self.xb, self.dpy, self.root, seat, self._invis_cursor,
+            target_wid=w.wid, already_hidden=self._cursor_hidden_wids,
+        )
         self._bind_client_pointer(w.wid, seat)
         target_w, tx, ty = self._resolve_deepest_child(w.wid, rel_x, rel_y)
         self._send_synthetic_focus_in(w.wid)
@@ -2414,6 +2560,18 @@ class WindowInputDriver:
         iteration = 0
         while not self.stop_requested:
             iteration += 1
+            # Re-verify target window is still alive; re-resolve if app recreated its window
+            if iteration > 1:
+                rx, ry, rw, rh, mapped = read_window_geometry(self.xb, self.dpy, self.root, w.wid)
+                if rw <= 0 or rh <= 0:
+                    try:
+                        w = resolve_window(self.xb, self.dpy, target_str, index=index)
+                        self._primed_wids.clear()
+                    except LookupError:
+                        self.sleep_interruptible(0.5)
+                        continue
+                else:
+                    w.x, w.y, w.width, w.height, w.mapped = rx, ry, rw, rh, mapped
             for cmd_line in raw_lines:
                 if self.stop_requested:
                     break

@@ -50,7 +50,8 @@ private:
         Appearance,
         RunDialog,
         RunHelp,
-        PowerMenu
+        PowerMenu,
+        SystemTray
     };
     enum class BarLayout { TopBar, Taskbar, TaskbarTop, FloatingDock, ClassicBottom, CompactBottom };
     enum class TaskDragKind { None, Pinned, Task };
@@ -136,6 +137,7 @@ private:
         std::string id;
         std::string title;
         std::string icon;
+        std::string icon_path;
         int16_t x1 = 0;
         int16_t x2 = 0;
     };
@@ -238,6 +240,7 @@ private:
     void draw_run_dialog();
     void draw_run_help();
     void draw_power_menu();
+    void draw_system_tray();
 
     void handle_popup_button_press(const xcb_button_press_event_t* ev);
     void handle_app_menu_click(int16_t x, int16_t y, uint8_t button);
@@ -253,7 +256,9 @@ private:
     void handle_run_dialog_click(int16_t x, int16_t y, uint8_t button);
     void handle_run_help_click(int16_t x, int16_t y, uint8_t button);
     void handle_power_menu_click(int16_t x, int16_t y, uint8_t button);
+    void handle_system_tray_click(int16_t x, int16_t y, uint8_t button, int16_t root_x, int16_t root_y);
     bool refresh_tray_items();
+    void send_set_num_desktops(uint32_t count);
 
     void connect_notify_daemon();
     bool poll_notify_ipc();
@@ -305,7 +310,11 @@ private:
     void build_context_menu_items();
     bool refresh_recording_status();
     int status_left_edge() const noexcept {
-        return (recording_active_ && rec_hit_min_x_ > 0) ? rec_hit_min_x_ : bg_hit_min_x_;
+        int left = (recording_active_ && rec_hit_min_x_ > 0) ? rec_hit_min_x_ : bg_hit_min_x_;
+        if (sni_arrow_max_x_ >= sni_arrow_min_x_ && sni_arrow_min_x_ > 0) {
+            left = std::min<int>(left, sni_arrow_min_x_);
+        }
+        return left;
     }
     std::string format_clock() const;
 
@@ -465,6 +474,10 @@ private:
     int16_t apps_hit_max_x_ = 38;
     int16_t ws_hit_min_x_ = 39;
     int16_t ws_hit_max_x_ = 96;
+    int16_t ws_add_min_x_ = 0;
+    int16_t ws_add_max_x_ = -1;
+    int16_t sni_arrow_min_x_ = 0;
+    int16_t sni_arrow_max_x_ = -1;
     int16_t rec_hit_min_x_ = 0;
     int16_t rec_hit_max_x_ = -1;
     int16_t bg_hit_min_x_ = 1076;
@@ -515,8 +528,8 @@ private:
 
     uint32_t current_desktop_ = 0;
     uint32_t num_desktops_ = 4;
-    std::array<int, 4> ws_window_counts_{};
-    std::array<bool, 4> ws_urgent_{};
+    std::vector<int> ws_window_counts_;
+    std::vector<bool> ws_urgent_;
     std::vector<WsPillHit> ws_pill_hits_;
     xcb_window_t active_window_ = XCB_WINDOW_NONE;
     std::string active_title_;

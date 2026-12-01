@@ -1,32 +1,173 @@
 #!/usr/bin/env python3
-"""lunar-tray-watcher — Lightweight D-Bus StatusNotifierWatcher daemon for Lunar DE's panel system tray."""
+"""lunar-tray-watcher — D-Bus StatusNotifierWatcher daemon with real icon extraction for Lunar DE."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import signal
+import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
 
-def tray_state_path() -> Path:
+def runtime_dir() -> Path:
     rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if rt and os.path.isdir(rt):
-        return Path(rt) / "lunar-tray.json"
+        return Path(rt)
     d = Path(f"/tmp/lunar-de-{os.getuid()}")
     d.mkdir(parents=True, exist_ok=True)
-    return d / "lunar-tray.json"
+    return d
 
 
-def cmd_activate(service: str, obj_path: str, x: int, y: int) -> int:
+def tray_state_path() -> Path:
+    return runtime_dir() / "lunar-tray.json"
+
+
+def tray_icon_dir() -> Path:
+    d = runtime_dir() / "lunar-tray-icons"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _write_rgba_png(path: Path, width: int, height: int, rgba: bytes) -> bool:
+    """Minimal dependency-free RGBA PNG writer."""
+    if width <= 0 or height <= 0 or len(rgba) < width * height * 4:
+        return False
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    stride = width * 4
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type 0
+        start = y * stride
+        raw.extend(rgba[start : start + stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + _chunk(b"IEND", b"")
+    )
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(png)
+    os.replace(tmp, path)
+    return True
+
+
+def _save_sni_pixmap(pixmaps: Any, out_path: Path) -> str:
+    """Convert StatusNotifierItem IconPixmap a(iiay) (ARGB32 network order) to PNG."""
+    try:
+        best = None
+        best_area = 0
+        for entry in pixmaps:
+            if len(entry) < 3:
+                continue
+            w, h, raw_arr = int(entry[0]), int(entry[1]), bytes(entry[2])
+            if w <= 0 or h <= 0 or len(raw_arr) < w * h * 4:
+                continue
+            area = w * h
+            if area > best_area:
+                best_area = area
+                best = (w, h, raw_arr)
+        if best is None:
+            return ""
+        w, h, argb = best
+        # ARGB big-endian -> RGBA
+        rgba = bytearray(w * h * 4)
+        rgba[0::4] = argb[1::4]
+        rgba[1::4] = argb[2::4]
+        rgba[2::4] = argb[3::4]
+        rgba[3::4] = argb[0::4]
+        if _write_rgba_png(out_path, w, h, bytes(rgba)):
+            return str(out_path)
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_icon_name(icon_name: str, theme_path: str = "") -> str:
+    name = icon_name.strip()
+    if not name:
+        return ""
+    if os.path.isabs(name) and os.path.isfile(name):
+        return name
+
+    search_dirs: list[Path] = []
+    if theme_path and os.path.isdir(theme_path):
+        search_dirs.append(Path(theme_path))
+
+    # Try GTK icon theme lookup first for best PNG/SVG match (prefer raster PNG for C++ loader)
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+        theme = Gtk.IconTheme.get_default()
+        if theme is not None:
+            if theme_path and os.path.isdir(theme_path):
+                theme.append_search_path(theme_path)
+            for sz in (32, 48, 24, 64, 22):
+                info = theme.lookup_icon(name, sz, Gtk.IconLookupFlags.FORCE_SIZE)
+                if info is not None:
+                    fn = info.get_filename()
+                    if fn and os.path.isfile(fn) and fn.lower().endswith(".png"):
+                        return fn
+            info = theme.lookup_icon(name, 32, 0)
+            if info is not None:
+                fn = info.get_filename()
+                if fn and os.path.isfile(fn):
+                    return fn
+    except Exception:
+        pass
+
+    search_dirs.extend([
+        Path("/usr/share/pixmaps"),
+        Path("/usr/share/icons/hicolor/48x48/apps"),
+        Path("/usr/share/icons/hicolor/32x32/apps"),
+        Path("/usr/share/icons/hicolor/64x64/apps"),
+        Path("/usr/share/icons/hicolor/128x128/apps"),
+        Path("/usr/share/icons/hicolor/256x256/apps"),
+        Path.home() / ".local/share/icons/hicolor/48x48/apps",
+        Path("/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps"),
+        Path("/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps"),
+    ])
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for ext in (".png", ".jpg", ".jpeg", ""):
+            cand = d / f"{name}{ext}"
+            if cand.is_file():
+                return str(cand)
+    return ""
+
+
+def _prettify_title(title: str, item_id: str) -> str:
+    raw = (title or item_id or "Tray App").strip()
+    cleaned = re.sub(r"_status_icon(_\d+)?$", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[_-]+", " ", cleaned).strip()
+    if cleaned and cleaned.islower():
+        cleaned = cleaned.title()
+    return cleaned or raw
+
+
+def cmd_action(action: str, service: str, obj_path: str, x: int, y: int) -> int:
     try:
         import dbus
         bus = dbus.SessionBus()
         proxy = bus.get_object(service, obj_path)
         iface = dbus.Interface(proxy, "org.kde.StatusNotifierItem")
-        iface.Activate(dbus.Int32(x), dbus.Int32(y))
+        if action == "context":
+            iface.ContextMenu(dbus.Int32(x), dbus.Int32(y))
+        else:
+            iface.Activate(dbus.Int32(x), dbus.Int32(y))
         return 0
     except Exception:
         return 1
@@ -44,7 +185,9 @@ def run_daemon() -> int:
 
     class StatusNotifierWatcher(dbus.service.Object):
         def __init__(self, conn: Any) -> None:
-            bus_name = dbus.service.BusName("org.kde.StatusNotifierWatcher", conn, replace_existing=True, do_not_queue=True)
+            bus_name = dbus.service.BusName(
+                "org.kde.StatusNotifierWatcher", conn, replace_existing=True, do_not_queue=True
+            )
             super().__init__(bus_name, "/StatusNotifierWatcher")
             self.bus = conn
             self.items: dict[str, dict[str, str]] = {}
@@ -53,10 +196,33 @@ def run_daemon() -> int:
                 signal_name="NameOwnerChanged",
                 dbus_interface="org.freedesktop.DBus",
             )
+            self.bus.add_signal_receiver(
+                self._on_item_changed,
+                signal_name="NewIcon",
+                dbus_interface="org.kde.StatusNotifierItem",
+                sender_keyword="sender",
+                path_keyword="path",
+            )
+            self.bus.add_signal_receiver(
+                self._on_item_changed,
+                signal_name="NewTitle",
+                dbus_interface="org.kde.StatusNotifierItem",
+                sender_keyword="sender",
+                path_keyword="path",
+            )
             self._write_state()
 
         def _query_item_meta(self, service: str, obj_path: str) -> dict[str, str]:
-            meta = {"service": service, "path": obj_path, "id": service, "title": "", "icon": ""}
+            meta = {
+                "service": service,
+                "path": obj_path,
+                "id": service,
+                "title": "",
+                "icon": "",
+                "icon_path": "",
+            }
+            theme_path = ""
+            pixmaps: Any = None
             try:
                 proxy = self.bus.get_object(service, obj_path)
                 props = dbus.Interface(proxy, "org.freedesktop.DBus.Properties")
@@ -67,11 +233,41 @@ def run_daemon() -> int:
                             meta[field] = str(val)
                     except Exception:
                         pass
+                try:
+                    tp = props.Get("org.kde.StatusNotifierItem", "IconThemePath")
+                    if tp:
+                        theme_path = str(tp)
+                except Exception:
+                    pass
+                try:
+                    pixmaps = props.Get("org.kde.StatusNotifierItem", "IconPixmap")
+                except Exception:
+                    pass
             except Exception:
                 pass
-            if not meta["title"]:
-                meta["title"] = meta["id"]
+
+            key_hash = hashlib.sha1(f"{service}{obj_path}".encode("utf-8")).hexdigest()[:12]
+            out_png = tray_icon_dir() / f"sni_{key_hash}.png"
+
+            icon_path = ""
+            if pixmaps:
+                icon_path = _save_sni_pixmap(pixmaps, out_png)
+            if not icon_path and meta["icon"]:
+                icon_path = _resolve_icon_name(meta["icon"], theme_path)
+            if not icon_path:
+                # Try resolving from cleaned id/title (e.g. discord_status_icon_1 -> discord)
+                base_guess = re.sub(r"_status_icon(_\d+)?$", "", meta["id"], flags=re.IGNORECASE).strip()
+                if base_guess:
+                    icon_path = _resolve_icon_name(base_guess.lower(), theme_path)
+            meta["icon_path"] = icon_path
+            meta["title"] = _prettify_title(meta["title"], meta["id"])
             return meta
+
+        def _on_item_changed(self, sender: str = "", path: str = "") -> None:
+            key = f"{sender}{path}"
+            if key in self.items:
+                self.items[key] = self._query_item_meta(str(sender), str(path))
+                self._write_state()
 
         def _write_state(self) -> None:
             p = tray_state_path()
@@ -86,14 +282,19 @@ def run_daemon() -> int:
         def _on_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
             if new_owner:
                 return
-            removed = [k for k, v in self.items.items() if v["service"] == str(name) or k.startswith(str(name) + "/")]
+            removed = [
+                k for k, v in self.items.items()
+                if v["service"] == str(name) or k.startswith(str(name) + "/")
+            ]
             if removed:
                 for k in removed:
                     self.items.pop(k, None)
                     self.StatusNotifierItemUnregistered(k)
                 self._write_state()
 
-        @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="", sender_keyword="sender")
+        @dbus.service.method(
+            "org.kde.StatusNotifierWatcher", in_signature="s", out_signature="", sender_keyword="sender"
+        )
         def RegisterStatusNotifierItem(self, service: str, sender: str = "") -> None:
             svc = str(service).strip()
             if svc.startswith("/"):
@@ -166,10 +367,10 @@ def run_daemon() -> int:
 
 
 def main() -> int:
-    if len(sys.argv) >= 4 and sys.argv[1] == "activate":
+    if len(sys.argv) >= 4 and sys.argv[1] in ("activate", "context"):
         x = int(sys.argv[4]) if len(sys.argv) > 4 else 0
         y = int(sys.argv[5]) if len(sys.argv) > 5 else 0
-        return cmd_activate(sys.argv[2], sys.argv[3], x, y)
+        return cmd_action(sys.argv[1], sys.argv[2], sys.argv[3], x, y)
     return run_daemon()
 
 

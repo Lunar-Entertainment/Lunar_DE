@@ -1325,6 +1325,12 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
 
     // RMB anywhere else on panel opens panel context menu (clear any stale desktop/taskbar hint)
     if (ev->detail == XCB_BUTTON_INDEX_3) {
+        if (ws_add_max_x_ >= ws_add_min_x_ &&
+            ev->event_x >= ws_add_min_x_ && ev->event_x <= ws_add_max_x_ && num_desktops_ > 1) {
+            close_popup();
+            send_set_num_desktops(num_desktops_ - 1);
+            return;
+        }
         taskbar_ctx_target_ = TaskbarCtxTarget{};
         if (ev->event_x >= tray_hit_min_x_) {
             open_popup(popup_kind_ == PopupKind::QuickSettings
@@ -1361,6 +1367,12 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
         last_apps_btn_click_time_ = now;
         open_popup(dbl ? PopupKind::GnomeAppGrid
                        : (popup_kind_ == PopupKind::AppMenu ? PopupKind::None : PopupKind::AppMenu));
+    } else if (ws_add_max_x_ >= ws_add_min_x_ &&
+               ev->event_x >= ws_add_min_x_ && ev->event_x <= ws_add_max_x_) {
+        close_popup();
+        const uint32_t next_idx = num_desktops_;
+        send_set_num_desktops(num_desktops_ + 1);
+        send_switch_desktop(next_idx);
     } else if (ev->event_x >= ws_hit_min_x_ && ev->event_x <= ws_hit_max_x_) {
         close_popup();
         bool switched = false;
@@ -1373,6 +1385,15 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
         }
         if (!switched) {
             send_switch_desktop((current_desktop_ + 1) % num_desktops_);
+        }
+    } else if (sni_arrow_max_x_ >= sni_arrow_min_x_ &&
+               ev->event_x >= sni_arrow_min_x_ && ev->event_x <= sni_arrow_max_x_) {
+        if (popup_kind_ == PopupKind::SystemTray) {
+            close_popup();
+        } else {
+            refresh_tray_items();
+            const int16_t anchor_x = static_cast<int16_t>(panel_x_ + (sni_arrow_min_x_ + sni_arrow_max_x_) / 2);
+            open_popup(PopupKind::SystemTray, anchor_x, panel_y_);
         }
     } else if (recording_active_ && ev->event_x >= rec_hit_min_x_ && ev->event_x <= rec_hit_max_x_) {
         close_popup();
@@ -1400,25 +1421,7 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
                        ? PopupKind::None
                        : PopupKind::QuickSettings);
     } else {
-        bool hit_sni = false;
-        for (const auto& ti : tray_items_) {
-            if (ev->event_x >= ti.x1 && ev->event_x <= ti.x2) {
-                close_popup();
-                const std::string tool = resolve_lunar_tool("lunar-tray-watcher");
-                if (!tool.empty()) {
-                    const std::string cmd = shell_single_quote(tool) + " activate " +
-                        shell_single_quote(ti.service) + " " +
-                        shell_single_quote(ti.path) + " " +
-                        std::to_string(ev->root_x) + " " + std::to_string(ev->root_y);
-                    spawn_command(cmd.c_str());
-                }
-                hit_sni = true;
-                break;
-            }
-        }
-        if (!hit_sni) {
-            close_popup();
-        }
+        close_popup();
     }
 }
 
@@ -2228,6 +2231,20 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         }
         return 0;
     }
+    if (popup_kind_ == PopupKind::SystemTray) {
+        if (y >= 42 && !tray_items_.empty()) {
+            const int cols = std::min<int>(4, std::max<int>(1, static_cast<int>(tray_items_.size())));
+            const int col = (x - 12) / 68;
+            const int row = (y - 42) / 64;
+            if (col >= 0 && col < cols && row >= 0) {
+                const int idx = row * cols + col;
+                if (idx >= 0 && static_cast<size_t>(idx) < tray_items_.size()) {
+                    return 20 + idx;
+                }
+            }
+        }
+        return 0;
+    }
     if (popup_kind_ == PopupKind::Appearance) {
         if (x >= popup_w_ - 36 && y <= 36) return 10;
         if (y >= 56 && y < 344) {
@@ -2481,6 +2498,20 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
         py = static_cast<int16_t>(primary_mon_rect_.y + std::max<int>(is_bottom ? 24 : height_ + 20,
                                                                       (static_cast<int>(screen_height_) - popup_h_) / 2));
         set_popup_wm_name("lunar-popup");
+    } else if (kind == PopupKind::SystemTray) {
+        const int n = static_cast<int>(tray_items_.size());
+        const int cols = std::clamp(n, 1, 4);
+        const int rows = n > 0 ? ((n + cols - 1) / cols) : 0;
+        popup_w_ = static_cast<uint16_t>(n > 0 ? std::max(180, 24 + cols * 68) : 210);
+        popup_h_ = static_cast<uint16_t>(n > 0 ? (54 + rows * 64) : 84);
+        const int min_x = primary_mon_rect_.x + 8;
+        const int max_x = std::max(min_x, primary_mon_rect_.x + mon_w - static_cast<int>(popup_w_) - 8);
+        const int desired_x = (anchor_x > 0) ? (static_cast<int>(anchor_x) - static_cast<int>(popup_w_) / 2) : max_x;
+        px = static_cast<int16_t>(std::clamp(desired_x, min_x, max_x));
+        py = is_bottom
+                 ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                 : static_cast<int16_t>(panel_y_ + height_ + gap_y);
+        set_popup_wm_name("lunar-popup");
     }
 
     if (popup_backbuf_ == XCB_PIXMAP_NONE || popup_backbuf_w_ != popup_w_ || popup_backbuf_h_ != popup_h_) {
@@ -2655,6 +2686,8 @@ void Panel::handle_popup_button_press(const xcb_button_press_event_t* ev) {
         handle_run_help_click(ev->event_x, ev->event_y, ev->detail);
     } else if (popup_kind_ == PopupKind::PowerMenu) {
         handle_power_menu_click(ev->event_x, ev->event_y, ev->detail);
+    } else if (popup_kind_ == PopupKind::SystemTray) {
+        handle_system_tray_click(ev->event_x, ev->event_y, ev->detail, ev->root_x, ev->root_y);
     }
     if (popup_kind_ != PopupKind::None) {
         popup_dirty_ = true;
@@ -3580,6 +3613,8 @@ void Panel::redraw_popup() {
             draw_run_help();
         } else if (popup_kind_ == PopupKind::PowerMenu) {
             draw_power_menu();
+        } else if (popup_kind_ == PopupKind::SystemTray) {
+            draw_system_tray();
         }
 
         stroke_rounded_rect_aa(popup_canvas_, 0.5f, 0.5f,
@@ -3922,8 +3957,12 @@ void Panel::draw_gnome_app_grid() {
     fill_rect_alpha(popup_canvas_, 0, 0, popup_w_, gl.top_bar_h, 0x050811, 0.48f);
     fill_rect_alpha(popup_canvas_, 0, gl.top_bar_h - 1, popup_w_, 1, 0xffffff, 0.09f);
     {
-        for (uint32_t i = 0; i < num_desktops_; ++i) {
-            const int px = 16 + static_cast<int>(i) * 28;
+        const uint32_t max_top_ws = 10u;
+        const uint32_t ws_start = (num_desktops_ > max_top_ws && current_desktop_ >= max_top_ws)
+            ? (current_desktop_ - max_top_ws + 1) : 0u;
+        const uint32_t ws_end = std::min<uint32_t>(num_desktops_, ws_start + max_top_ws);
+        for (uint32_t i = ws_start; i < ws_end; ++i) {
+            const int px = 16 + static_cast<int>(i - ws_start) * 28;
             const int py = (gl.top_bar_h - 20) / 2;
             const bool active = (i == current_desktop_);
             fill_rounded_rect_aa(popup_canvas_, static_cast<float>(px), static_cast<float>(py),
@@ -3931,7 +3970,7 @@ void Panel::draw_gnome_app_grid() {
                                  active ? acc_fill : 0xffffff, active ? 0.94f : 0.12f);
             const std::string ws_lbl = std::to_string(i + 1);
             const int wsw = f_bold.measure_text(ws_lbl, 10);
-            f_bold.draw_text(popup_canvas_, px + (24 - wsw) / 2, py + 14,
+            f_bold.draw_text(popup_canvas_, px + std::max(2, (24 - wsw) / 2), py + 14,
                              ws_lbl, 10, active ? 0xffffff : 0xdbeafe);
         }
 
@@ -4522,6 +4561,7 @@ bool Panel::refresh_tray_items() {
         ti.id = extract_str(obj, "id");
         ti.title = extract_str(obj, "title");
         ti.icon = extract_str(obj, "icon");
+        ti.icon_path = extract_str(obj, "icon_path");
         if (!ti.service.empty()) {
             next.push_back(std::move(ti));
         }
@@ -4530,6 +4570,79 @@ bool Panel::refresh_tray_items() {
 
     tray_items_ = std::move(next);
     return true;
+}
+
+void Panel::draw_system_tray() {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+
+    const std::string hdr = tray_items_.empty()
+        ? "System Tray"
+        : ("System Tray (" + std::to_string(tray_items_.size()) + ")");
+    f_bold.draw_text(popup_canvas_, 14, 28, hdr, 12, 0xf8fafc);
+    fill_rect_alpha(popup_canvas_, 12, 36, popup_w_ - 24, 1, 0xffffff, 0.08f);
+
+    if (tray_items_.empty()) {
+        f_reg.draw_text(popup_canvas_, 14, 62, "No background tray icons", 11, 0x94a3b8);
+        return;
+    }
+
+    const int cols = std::clamp(static_cast<int>(tray_items_.size()), 1, 4);
+    for (size_t i = 0; i < tray_items_.size(); ++i) {
+        const auto& ti = tray_items_[i];
+        const int col = static_cast<int>(i) % cols;
+        const int row = static_cast<int>(i) / cols;
+        const int tx = 12 + col * 68;
+        const int ty = 44 + row * 64;
+        const int tw = 62;
+        const int th = 58;
+        const bool hov = (last_popup_hover_id_ == 20 + static_cast<int>(i));
+
+        fill_rounded_rect_aa(popup_canvas_, static_cast<float>(tx), static_cast<float>(ty),
+                             static_cast<float>(tw), static_cast<float>(th),
+                             10.0f, hov ? 0x2a3346 : 0x1e2432, 1.0f);
+        if (hov) {
+            stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(tx) + 0.5f,
+                                   static_cast<float>(ty) + 0.5f,
+                                   static_cast<float>(tw - 1), static_cast<float>(th - 1),
+                                   9.5f, 1.0f, acc, 0.78f);
+        }
+
+        DesktopApp tmp;
+        tmp.id = "sni:" + ti.id + ":" + ti.icon_path;
+        tmp.name = !ti.title.empty() ? ti.title : (!ti.id.empty() ? ti.id : ti.service);
+        tmp.icon_name = !ti.icon_path.empty() ? ti.icon_path : (!ti.icon.empty() ? ti.icon : ti.id);
+        app_registry_.draw_app_icon(popup_canvas_, tmp, tx + (tw - 28) / 2, ty + 7, 28, f_bold);
+
+        const std::string lbl = ellipsize(f_reg, tmp.name, 10, tw - 8);
+        const int lw = f_reg.measure_text(lbl, 10);
+        f_reg.draw_text(popup_canvas_, tx + std::max(4, (tw - lw) / 2), ty + 50, lbl, 10,
+                        hov ? 0xffffff : 0xcbd5e1);
+    }
+}
+
+void Panel::handle_system_tray_click(int16_t x, int16_t y, uint8_t button, int16_t root_x, int16_t root_y) {
+    if (button != XCB_BUTTON_INDEX_1 && button != XCB_BUTTON_INDEX_3) return;
+    if (tray_items_.empty() || y < 44) return;
+    const int cols = std::clamp(static_cast<int>(tray_items_.size()), 1, 4);
+    const int col = (x - 12) / 68;
+    const int row = (y - 44) / 64;
+    if (col < 0 || col >= cols || row < 0) return;
+    const int idx = row * cols + col;
+    if (idx < 0 || static_cast<size_t>(idx) >= tray_items_.size()) return;
+
+    const TrayItem ti = tray_items_[static_cast<size_t>(idx)];
+    close_popup();
+    const std::string tool = resolve_lunar_tool("lunar-tray-watcher");
+    if (!tool.empty()) {
+        const std::string sub = (button == XCB_BUTTON_INDEX_3) ? " context " : " activate ";
+        const std::string cmd = shell_single_quote(tool) + sub +
+            shell_single_quote(ti.service) + " " +
+            shell_single_quote(ti.path) + " " +
+            std::to_string(root_x) + " " + std::to_string(root_y);
+        spawn_command(cmd.c_str());
+    }
 }
 
 void Panel::draw_context_menu() {
@@ -4905,10 +5018,10 @@ void Panel::draw_wallpaper_picker() {
 
 void Panel::refresh_current_desktop() {
     if (!ewmh_initialized_) return;
-    uint32_t num = 2;
+    uint32_t num = 4;
     if (xcb_ewmh_get_number_of_desktops_reply(
             &ewmh_, xcb_ewmh_get_number_of_desktops(&ewmh_, screen_idx_), &num, nullptr)) {
-        num_desktops_ = std::max<uint32_t>(1, std::min<uint32_t>(4, num));
+        num_desktops_ = std::max<uint32_t>(1u, num);
     }
     uint32_t cur = 0;
     if (xcb_ewmh_get_current_desktop_reply(
@@ -4920,6 +5033,21 @@ void Panel::refresh_current_desktop() {
 void Panel::send_switch_desktop(uint32_t target) {
     if (!ewmh_initialized_) return;
     xcb_ewmh_request_change_current_desktop(&ewmh_, screen_idx_, target, XCB_CURRENT_TIME);
+    xcb_flush(conn_);
+}
+
+void Panel::send_set_num_desktops(uint32_t count) {
+    if (!ewmh_initialized_) return;
+    count = std::max<uint32_t>(1u, count);
+    xcb_client_message_event_t msg{};
+    msg.response_type = XCB_CLIENT_MESSAGE;
+    msg.format = 32;
+    msg.window = screen_->root;
+    msg.type = ewmh_._NET_NUMBER_OF_DESKTOPS;
+    msg.data.data32[0] = count;
+    xcb_send_event(conn_, 0, screen_->root,
+                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                   reinterpret_cast<const char*>(&msg));
     xcb_flush(conn_);
 }
 
@@ -5000,8 +5128,8 @@ void Panel::send_close_window(xcb_window_t win) {
 
 void Panel::refresh_client_list() {
     task_items_.clear();
-    ws_window_counts_.fill(0);
-    ws_urgent_.fill(false);
+    ws_window_counts_.assign(num_desktops_, 0);
+    ws_urgent_.assign(num_desktops_, false);
     if (!ewmh_initialized_) return;
 
     xcb_ewmh_get_windows_reply_t list{};
@@ -5052,11 +5180,11 @@ void Panel::refresh_client_list() {
         }
 
         if (win_desk == 0xFFFFFFFFu) {
-            for (uint32_t d = 0; d < std::min<uint32_t>(num_desktops_, 4); ++d) {
+            for (uint32_t d = 0; d < num_desktops_ && d < ws_window_counts_.size(); ++d) {
                 ws_window_counts_[d] += 1;
                 if (is_urgent) ws_urgent_[d] = true;
             }
-        } else if (win_desk < 4) {
+        } else if (win_desk < ws_window_counts_.size()) {
             ws_window_counts_[win_desk] += 1;
             if (is_urgent) ws_urgent_[win_desk] = true;
         }
@@ -5627,41 +5755,47 @@ void Panel::draw_status_icons(int right_edge_x) {
         f_bold.draw_text(canvas_, rec_x + 17, rec_y + rec_h / 2 + 4, rec_lbl, 10, 0xffffff);
     }
 
-    // 8. System Tray (StatusNotifierItem) compact pills just left of REC / Background Apps
-    if (!tray_items_.empty()) {
-        const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
-        int right_x = (recording_active_ && rec_hit_min_x_ > 8) ? (rec_hit_min_x_ - 6) : (bg_hit_min_x_ - 6);
-        const int pill_sz = std::min<int>(20, static_cast<int>(height_) - 6);
-        const float pill_y = (static_cast<float>(height_) - static_cast<float>(pill_sz)) * 0.5f;
-        size_t drawn = 0;
-        for (auto& ti : tray_items_) {
-            ti.x1 = 0;
-            ti.x2 = -1;
-            if (drawn >= 5 || right_x - pill_sz < 160) continue;
-            const int x1 = right_x - pill_sz;
+    // 8. Collapsible System Tray chevron button (^ / v) just left of REC / Background Apps
+    sni_arrow_min_x_ = 0;
+    sni_arrow_max_x_ = -1;
+    {
+        const int right_x = (recording_active_ && rec_hit_min_x_ > 8) ? (rec_hit_min_x_ - 6) : (bg_hit_min_x_ - 6);
+        const int btn_w = 22;
+        const int btn_h = std::min<int>(20, static_cast<int>(height_) - 6);
+        if (right_x - btn_w > 120) {
+            const int x1 = right_x - btn_w;
             const int x2 = right_x;
-            ti.x1 = static_cast<int16_t>(x1);
-            ti.x2 = static_cast<int16_t>(x2);
-            right_x = x1 - 4;
-            ++drawn;
+            const float by = (static_cast<float>(height_) - static_cast<float>(btn_h)) * 0.5f;
+            const bool tray_open = (popup_kind_ == PopupKind::SystemTray);
+            const bool has_items = !tray_items_.empty();
 
-            fill_rounded_rect_aa(canvas_, static_cast<float>(x1), pill_y,
-                                 static_cast<float>(pill_sz), static_cast<float>(pill_sz),
-                                 6.0f, 0xffffff, 0.12f);
-            stroke_rounded_rect_aa(canvas_, static_cast<float>(x1) + 0.5f, pill_y + 0.5f,
-                                   static_cast<float>(pill_sz - 1), static_cast<float>(pill_sz - 1),
-                                   5.5f, 1.0f, acc, 0.45f);
-            const std::string& src = !ti.title.empty() ? ti.title : (!ti.id.empty() ? ti.id : ti.service);
-            char letter = 'T';
-            for (unsigned char c : src) {
-                if (std::isalnum(c)) {
-                    letter = static_cast<char>(std::toupper(c));
-                    break;
-                }
+            sni_arrow_min_x_ = static_cast<int16_t>(x1);
+            sni_arrow_max_x_ = static_cast<int16_t>(x2);
+
+            fill_rounded_rect_aa(canvas_, static_cast<float>(x1), by,
+                                 static_cast<float>(btn_w), static_cast<float>(btn_h),
+                                 6.0f, tray_open ? acc_fill : 0xffffff,
+                                 tray_open ? 0.62f : (has_items ? 0.12f : 0.06f));
+            if (tray_open || has_items) {
+                stroke_rounded_rect_aa(canvas_, static_cast<float>(x1) + 0.5f, by + 0.5f,
+                                       static_cast<float>(btn_w - 1), static_cast<float>(btn_h - 1),
+                                       5.5f, 1.0f, tray_open ? acc : 0x64748b,
+                                       tray_open ? 0.85f : 0.42f);
             }
-            const std::string lbl(1, letter);
-            const int lw = f_bold.measure_text(lbl, 10);
-            f_bold.draw_text(canvas_, x1 + (pill_sz - lw) / 2, static_cast<int>(cy) + 4, lbl, 10, 0xf1f5f9);
+
+            // Crisp chevron arrow (^ when bottom bar & closed, flips when open or top bar)
+            const float cx = static_cast<float>(x1) + static_cast<float>(btn_w) * 0.5f;
+            const bool point_up = is_bottom_bar() ? !tray_open : tray_open;
+            const float tip_y = point_up ? (cy - 2.6f) : (cy + 2.6f);
+            const float leg_y = point_up ? (cy + 2.2f) : (cy - 2.2f);
+            const uint32_t chev_col = tray_open ? 0xffffff : (has_items ? 0xf1f5f9 : 0x94a3b8);
+            draw_line_aa(canvas_, cx - 4.2f, leg_y, cx, tip_y, 1.6f, chev_col, 0.95f);
+            draw_line_aa(canvas_, cx, tip_y, cx + 4.2f, leg_y, 1.6f, chev_col, 0.95f);
+
+            // Subtle accent dot in top-right corner when tray items are present
+            if (has_items && !tray_open) {
+                fill_circle_aa(canvas_, static_cast<float>(x2) - 4.0f, by + 4.0f, 2.0f, acc, 0.95f);
+            }
         }
     }
 }
@@ -5693,16 +5827,35 @@ void Panel::redraw() {
 
     auto draw_workspace_dots = [&](float start_x) -> float {
         float wx = start_x;
-        const float pill_w = 22.0f;
         const float pill_h = std::min<float>(20.0f, static_cast<float>(height_) - 6.0f);
         const float pill_y = (static_cast<float>(height_) - pill_h) * 0.5f;
         const float gap = 4.0f;
         const FontRenderer& wf = has_bold_font_ ? font_bold_ : font_regular_;
 
-        for (uint32_t i = 0; i < num_desktops_; ++i) {
+        // Show up to 8 pills in a sliding window centered on current_desktop_ so unlimited
+        // workspaces (10, 50, 100+) stay compact and never overflow the taskbar.
+        const uint32_t max_vis = 8;
+        uint32_t win_start = 0;
+        uint32_t win_end = num_desktops_;
+        if (num_desktops_ > max_vis) {
+            const uint32_t half = max_vis / 2;
+            if (current_desktop_ <= half) {
+                win_start = 0;
+            } else if (current_desktop_ + (max_vis - half) >= num_desktops_) {
+                win_start = num_desktops_ - max_vis;
+            } else {
+                win_start = current_desktop_ - half;
+            }
+            win_end = win_start + max_vis;
+        }
+
+        for (uint32_t i = win_start; i < win_end; ++i) {
             const bool active = (i == current_desktop_);
-            const bool occupied = (i < 4 && ws_window_counts_[i] > 0);
-            const bool urgent = (i < 4 && ws_urgent_[i] && !active);
+            const bool occupied = (i < ws_window_counts_.size() && ws_window_counts_[i] > 0);
+            const bool urgent = (i < ws_urgent_.size() && ws_urgent_[i] && !active);
+            const std::string num_s = std::to_string(i + 1);
+            const int tw = wf.measure_text(num_s, 10);
+            const float pill_w = static_cast<float>(std::max(22, tw + 10));
 
             const uint32_t fill_col = active
                                           ? acc_fill
@@ -5720,13 +5873,10 @@ void Panel::redraw() {
                                        border_col, border_a);
             }
 
-            const std::string num_s = std::to_string(i + 1);
-            const int tw = wf.measure_text(num_s, 10);
             const uint32_t txt_col = active ? 0xffffff : (urgent ? 0xfecaca : (occupied ? 0xe2e8f0 : 0x94a3b8));
             wf.draw_text(canvas_, static_cast<int>(wx) + std::max(3, (static_cast<int>(pill_w) - tw) / 2),
                          static_cast<int>(cy) + 3, num_s, 10, txt_col);
 
-            // Occupied indicator dot or urgent dot at bottom center of pill
             if (urgent) {
                 fill_circle_aa(canvas_, wx + pill_w * 0.5f, pill_y + pill_h - 2.3f, 1.7f, 0xfca5a5, 0.98f);
             } else if (occupied && !active) {
@@ -5740,6 +5890,19 @@ void Panel::redraw() {
             });
             wx += pill_w + gap;
         }
+
+        // "+" button pill to dynamically add unlimited workspaces (RMB removes trailing workspace)
+        const float add_w = 20.0f;
+        fill_rounded_rect_aa(canvas_, wx, pill_y, add_w, pill_h, 6.0f, 0xffffff, 0.08f);
+        stroke_rounded_rect_aa(canvas_, wx + 0.5f, pill_y + 0.5f,
+                               add_w - 1.0f, pill_h - 1.0f, 5.5f, 1.0f, 0x64748b, 0.42f);
+        const float pcx = wx + add_w * 0.5f;
+        draw_line_aa(canvas_, pcx - 3.6f, cy, pcx + 3.6f, cy, 1.4f, 0xe2e8f0, 0.92f);
+        draw_line_aa(canvas_, pcx, cy - 3.6f, pcx, cy + 3.6f, 1.4f, 0xe2e8f0, 0.92f);
+        ws_add_min_x_ = static_cast<int16_t>(wx);
+        ws_add_max_x_ = static_cast<int16_t>(wx + add_w);
+        wx += add_w + gap;
+
         return wx;
     };
 
@@ -5965,7 +6128,7 @@ void Panel::redraw() {
         draw_status_icons(clock_x - 10);
 
         const int right_bound = status_left_edge();
-        const int ws_span = static_cast<int>(num_desktops_) * 26;
+        const int ws_span = static_cast<int>(std::min<uint32_t>(num_desktops_, 8u)) * 28 + 26;
         const int ws_x0 = std::max<int>(apps_hit_max_x_ + 20, right_bound - ws_span - 18);
         ws_hit_min_x_ = static_cast<int16_t>(ws_x0 - 6);
         const float ws_end = draw_workspace_dots(static_cast<float>(ws_x0));
@@ -7060,7 +7223,7 @@ void Panel::load_bar_layout() {
     else if (n == "compact-bottom") bar_layout_ = BarLayout::CompactBottom;
     else bar_layout_ = BarLayout::TopBar;
 
-    num_desktops_ = static_cast<uint32_t>(std::clamp(settings_.workspaces, 2, 4));
+    num_desktops_ = static_cast<uint32_t>(std::max(1, settings_.workspaces));
     compute_bar_geometry(primary_mon_rect_, bar_layout_, panel_x_, panel_y_, width_, height_);
 }
 

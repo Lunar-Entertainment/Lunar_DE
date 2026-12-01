@@ -320,6 +320,7 @@ private:
         return cw.desktop == kStickyDesktop || cw.desktop == desk;
     }
     void update_desktop_names();
+    void set_num_desktops(uint32_t next_desks);
     void move_client_to_desktop(xcb_window_t win, uint32_t target, bool follow = true);
     void update_wm_state_property(xcb_window_t win, const ClientWindow& cw);
     void set_icccm_wm_state(xcb_window_t win, uint32_t state);

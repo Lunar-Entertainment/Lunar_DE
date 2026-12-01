@@ -141,7 +141,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "windows_cover_taskbar": False,
     "separate_open_windows": False,
     "window_animations": True,
-    "workspaces": 2,
+    "workspaces": 4,
     "super_opens_fullscreen_grid": False,
     "live_wallpaper_enabled": False,
     "live_wallpaper_source": "",
@@ -345,7 +345,7 @@ def load_settings() -> dict[str, Any]:
                 elif k == "window_animations":
                     s["window_animations"] = _parse_bool(v, s["window_animations"])
                 elif k == "workspaces":
-                    s["workspaces"] = _parse_int(v, s["workspaces"], 2, 4)
+                    s["workspaces"] = _parse_int(v, s["workspaces"], 1, 1000000)
                 elif k == "super_opens_fullscreen_grid":
                     s["super_opens_fullscreen_grid"] = _parse_bool(v, s["super_opens_fullscreen_grid"])
                 elif k == "live_wallpaper_enabled":
@@ -893,7 +893,9 @@ class LunarSettingsWindow(Gtk.Window):
             else:
                 ctx.remove_class("active-choice")
 
-        cur_ws = int(self.settings["workspaces"])
+        cur_ws = max(1, int(self.settings["workspaces"]))
+        if getattr(self, "ws_spin", None) is not None and int(self.ws_spin.get_value()) != cur_ws:
+            self.ws_spin.set_value(cur_ws)
         for n, btn in self.ws_buttons.items():
             ctx = btn.get_style_context()
             if n == cur_ws:
@@ -1827,12 +1829,26 @@ class LunarSettingsWindow(Gtk.Window):
         card_wm.pack_start(sep_row, False, False, 0)
 
         ws_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        ws_row.pack_start(Gtk.Label(label="Virtual Workspaces (Super+1..4)", xalign=0), True, True, 0)
-        for n in (2, 3, 4):
-            btn = Gtk.Button(label=f"{n} Workspaces")
-            btn.connect("clicked", self._on_ws_clicked, n)
-            self.ws_buttons[n] = btn
-            ws_row.pack_end(btn, False, False, 0)
+        ws_row.pack_start(
+            Gtk.Label(label="Virtual Workspaces (Unlimited · + button on bar)", xalign=0),
+            True, True, 0,
+        )
+        ws_adj = Gtk.Adjustment(value=max(1, int(self.settings["workspaces"])), lower=1, upper=1000000, step_increment=1, page_increment=4)
+        self.ws_spin = Gtk.SpinButton(adjustment=ws_adj, digits=0)
+        self.ws_spin.set_numeric(True)
+        self.ws_spin.set_width_chars(5)
+
+        def _on_ws_spin_changed(sb: Gtk.SpinButton) -> None:
+            if self.syncing_ui:
+                return
+            self.settings["workspaces"] = max(1, int(sb.get_value()))
+            self._apply_change(reload_wm=True, reload_panel=True)
+
+        self.ws_spin.connect("value-changed", _on_ws_spin_changed)
+        ws_add_btn = Gtk.Button(label="+ Add Workspace")
+        ws_add_btn.connect("clicked", lambda _b: self.ws_spin.set_value(self.ws_spin.get_value() + 1))
+        ws_row.pack_end(ws_add_btn, False, False, 0)
+        ws_row.pack_end(self.ws_spin, False, False, 0)
         card_wm.pack_start(ws_row, False, False, 4)
         wrap.pack_start(card_wm, False, False, 0)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lunar-overview — 4-Workspace Visual Overview & Window Organizer (Super+W) for Lunar DE."""
+"""lunar-overview — Dynamic Unlimited-Workspace Visual Overview & Window Organizer (Super+W) for Lunar DE."""
 
 from __future__ import annotations
 
@@ -32,25 +32,37 @@ class _XEv(ctypes.Union):
 _X11_ERR_CB: Any = None
 
 
-def _send_ewmh_msg(win: int, atom_name: str, l0: int = 0, l1: int = 0, l2: int = 0) -> None:
+def _get_x11() -> Any:
     global _X11_ERR_CB
+    x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+    if _X11_ERR_CB is None:
+        cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X11_ERR_CB = cb_t(lambda _d, _e: 0)
+        x11.XSetErrorHandler.argtypes = [cb_t]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSetErrorHandler(_X11_ERR_CB)
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+        ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XGetWindowProperty.restype = ctypes.c_int
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    return x11
+
+
+def _send_ewmh_msg(win: int, atom_name: str, l0: int = 0, l1: int = 0, l2: int = 0) -> None:
     try:
-        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
-        if _X11_ERR_CB is None:
-            cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-            _X11_ERR_CB = cb_t(lambda _d, _e: 0)
-            x11.XSetErrorHandler.argtypes = [cb_t]
-            x11.XSetErrorHandler.restype = ctypes.c_void_p
-            x11.XSetErrorHandler(_X11_ERR_CB)
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-        x11.XInternAtom.restype = ctypes.c_ulong
-        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
-        x11.XFlush.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11 = _get_x11()
         dpy = x11.XOpenDisplay((os.environ.get("DISPLAY") or ":0").encode("utf-8"))
         if not dpy:
             return
@@ -75,6 +87,38 @@ def _send_ewmh_msg(win: int, atom_name: str, l0: int = 0, l1: int = 0, l2: int =
         pass
 
 
+def _query_num_desktops() -> int:
+    try:
+        x11 = _get_x11()
+        dpy = x11.XOpenDisplay((os.environ.get("DISPLAY") or ":0").encode("utf-8"))
+        if not dpy:
+            return 4
+        try:
+            root = int(x11.XDefaultRootWindow(dpy))
+            atom = int(x11.XInternAtom(dpy, b"_NET_NUMBER_OF_DESKTOPS", 0))
+            atype = ctypes.c_ulong(0)
+            afmt = ctypes.c_int(0)
+            nitems = ctypes.c_ulong(0)
+            bafter = ctypes.c_ulong(0)
+            data = ctypes.c_void_p(0)
+            rc = x11.XGetWindowProperty(
+                dpy, root, atom, 0, 1, 0, 6,  # XA_CARDINAL
+                ctypes.byref(atype), ctypes.byref(afmt),
+                ctypes.byref(nitems), ctypes.byref(bafter), ctypes.byref(data),
+            )
+            if rc == 0 and data.value and nitems.value >= 1:
+                try:
+                    val = ctypes.cast(data.value, ctypes.POINTER(ctypes.c_ulong))[0]
+                    return max(1, int(val))
+                finally:
+                    x11.XFree(data)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+    return 4
+
+
 def _resolve_lunar_win() -> str:
     here = Path(__file__).resolve().parent / "lunar-win"
     if here.is_file() and os.access(here, os.X_OK):
@@ -83,20 +127,23 @@ def _resolve_lunar_win() -> str:
 
 
 def query_state() -> dict[str, Any]:
+    num_d = _query_num_desktops()
     try:
         r = subprocess.run([_resolve_lunar_win(), "list", "--json"], capture_output=True, text=True, timeout=2.0)
         if r.returncode == 0 and r.stdout.strip():
-            return json.loads(r.stdout)
+            st = json.loads(r.stdout)
+            st["num_desktops"] = num_d
+            return st
     except Exception:
         pass
-    return {"current_desktop": 0, "active_window": None, "windows": []}
+    return {"num_desktops": num_d, "current_desktop": 0, "active_window": None, "windows": []}
 
 
 def main() -> int:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, Gtk
+    from gi.repository import Gdk, GLib, Gtk
 
     css = Gtk.CssProvider()
     css.load_from_data(b"""
@@ -108,8 +155,10 @@ def main() -> int:
         .ws-hdr { font-size: 14px; font-weight: 700; color: #e2e8f0; }
         .win-row { background-color: #192234; border: 1px solid #2b3850; border-radius: 9px; padding: 6px 8px; }
         .win-row:hover { background-color: #21304a; border-color: #38bdf8; }
-        button { background-image: none; background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 7px; padding: 3px 8px; font-size: 11px; }
+        button { background-image: none; background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 7px; padding: 4px 9px; font-size: 11px; }
         button:hover { background-color: #2c3c56; }
+        .add-ws-btn { background-color: #0284c7; color: #ffffff; border-color: #38bdf8; font-weight: 700; }
+        .add-ws-btn:hover { background-color: #0ea5e9; }
         .close-btn:hover { background-color: #ef4444; color: #ffffff; border-color: #f87171; }
     """)
     Gtk.StyleContext.add_provider_for_screen(
@@ -126,7 +175,7 @@ def main() -> int:
     win.set_decorated(False)
     win.set_keep_above(True)
     win.set_skip_taskbar_hint(True)
-    win.set_default_size(min(1280, max(760, geo.width - 120)), min(760, max(480, geo.height - 100)))
+    win.set_default_size(min(1320, max(780, geo.width - 100)), min(800, max(500, geo.height - 90)))
     win.set_position(Gtk.WindowPosition.CENTER)
 
     root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -139,32 +188,63 @@ def main() -> int:
     top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     hdr = Gtk.Label(label="Workspaces Overview", xalign=0)
     hdr.get_style_context().add_class("ov-title")
-    sub = Gtk.Label(label="Click any window to focus  •  Keys 1–4 switch workspace  •  Esc to close", xalign=0)
+    sub = Gtk.Label(label="Click any window to focus  •  + adds unlimited workspaces  •  Keys 1–9 switch  •  Esc closes", xalign=0)
     sub.get_style_context().add_class("ov-sub")
+    add_ws_btn = Gtk.Button(label="+ Add Workspace")
+    add_ws_btn.get_style_context().add_class("add-ws-btn")
+    rem_ws_btn = Gtk.Button(label="- Remove Last")
     close_ov = Gtk.Button(label="Close (Esc)")
     close_ov.connect("clicked", lambda *_: Gtk.main_quit())
     top.pack_start(hdr, False, False, 0)
     top.pack_start(sub, True, True, 12)
     top.pack_end(close_ov, False, False, 0)
+    top.pack_end(rem_ws_btn, False, False, 0)
+    top.pack_end(add_ws_btn, False, False, 0)
     root_box.pack_start(top, False, False, 0)
 
+    outer_sc = Gtk.ScrolledWindow()
+    outer_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     grid = Gtk.Grid()
     grid.set_row_spacing(14)
     grid.set_column_spacing(14)
-    grid.set_row_homogeneous(True)
     grid.set_column_homogeneous(True)
-    root_box.pack_start(grid, True, True, 0)
+    outer_sc.add(grid)
+    root_box.pack_start(outer_sc, True, True, 0)
+
+    state_ref: dict[str, int] = {"num_desktops": 4}
+
+    def schedule_rebuild() -> None:
+        GLib.timeout_add(70, lambda: (rebuild(), False)[1])
+
+    def add_workspace(*_args: Any) -> None:
+        nxt = state_ref["num_desktops"] + 1
+        _send_ewmh_msg(0, "_NET_NUMBER_OF_DESKTOPS", nxt)
+        schedule_rebuild()
+
+    def remove_workspace(*_args: Any) -> None:
+        if state_ref["num_desktops"] > 1:
+            _send_ewmh_msg(0, "_NET_NUMBER_OF_DESKTOPS", state_ref["num_desktops"] - 1)
+            schedule_rebuild()
+
+    add_ws_btn.connect("clicked", add_workspace)
+    rem_ws_btn.connect("clicked", remove_workspace)
 
     def rebuild() -> None:
         for ch in grid.get_children():
             grid.remove(ch)
         st = query_state()
-        cur_d = int(st.get("current_desktop", 0))
+        num_d = max(1, int(st.get("num_desktops", 4)))
+        state_ref["num_desktops"] = num_d
+        cur_d = int(st.get("current_desktop", 0)) % num_d
         act_xid = st.get("active_window")
         all_wins = [w for w in st.get("windows", []) if w.get("title") != "Lunar Workspace Overview"]
+        hdr.set_text(f"Workspaces Overview ({num_d})")
+        rem_ws_btn.set_sensitive(num_d > 1)
 
-        for ws in range(4):
+        cols = 2 if num_d <= 4 else 3
+        for ws in range(num_d):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            card.set_size_request(-1, 220)
             card.get_style_context().add_class("ws-card-active" if ws == cur_d else "ws-card")
 
             ws_wins = [w for w in all_wins if int(w.get("desktop", 0)) in (ws, 0xFFFFFFFF)]
@@ -190,12 +270,12 @@ def main() -> int:
             else:
                 for w in ws_wins:
                     wid = int(w["wid"])
-                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                     row.get_style_context().add_class("win-row")
                     cls = w.get("instance") or w.get("class") or "app"
                     ttl = w.get("title") or cls
-                    if len(ttl) > 38:
-                        ttl = ttl[:37] + "…"
+                    if len(ttl) > 32:
+                        ttl = ttl[:31] + "…"
                     tag = "★ " if int(w.get("desktop", 0)) == 0xFFFFFFFF else ("• " if w.get("xid") == act_xid else "")
                     fbtn = Gtk.Button(label=f"{tag}[{cls}] {ttl}")
                     fbtn.set_relief(Gtk.ReliefStyle.NONE)
@@ -206,41 +286,58 @@ def main() -> int:
                     ))
                     row.pack_start(fbtn, True, True, 0)
 
-                    for dst in range(4):
-                        if dst == ws:
-                            continue
-                        mb = Gtk.Button(label=str(dst + 1))
-                        mb.set_tooltip_text(f"Move to Workspace {dst + 1}")
-                        mb.connect("clicked", lambda _b, tw=wid, d=dst: (_send_ewmh_msg(tw, "_NET_WM_DESKTOP", d, 2), rebuild()))
-                        row.pack_start(mb, False, False, 0)
+                    if num_d <= 6:
+                        for dst in range(num_d):
+                            if dst == ws:
+                                continue
+                            mb = Gtk.Button(label=str(dst + 1))
+                            mb.set_tooltip_text(f"Move to Workspace {dst + 1}")
+                            mb.connect("clicked", lambda _b, tw=wid, d=dst: (_send_ewmh_msg(tw, "_NET_WM_DESKTOP", d, 2), schedule_rebuild()))
+                            row.pack_start(mb, False, False, 0)
+                    else:
+                        prev_d = (ws - 1 + num_d) % num_d
+                        next_d = (ws + 1) % num_d
+                        mb_l = Gtk.Button(label="◀")
+                        mb_l.set_tooltip_text(f"Move to Workspace {prev_d + 1}")
+                        mb_l.connect("clicked", lambda _b, tw=wid, d=prev_d: (_send_ewmh_msg(tw, "_NET_WM_DESKTOP", d, 2), schedule_rebuild()))
+                        mb_r = Gtk.Button(label="▶")
+                        mb_r.set_tooltip_text(f"Move to Workspace {next_d + 1}")
+                        mb_r.connect("clicked", lambda _b, tw=wid, d=next_d: (_send_ewmh_msg(tw, "_NET_WM_DESKTOP", d, 2), schedule_rebuild()))
+                        row.pack_start(mb_l, False, False, 0)
+                        row.pack_start(mb_r, False, False, 0)
 
                     sb = Gtk.Button(label="★")
                     sb.set_tooltip_text("Toggle Sticky (all workspaces)")
                     is_sticky = int(w.get("desktop", 0)) == 0xFFFFFFFF
                     sb.connect("clicked", lambda _b, tw=wid, stk=is_sticky, cur=ws: (
                         _send_ewmh_msg(tw, "_NET_WM_DESKTOP", cur if stk else 0xFFFFFFFF, 2),
-                        rebuild(),
+                        schedule_rebuild(),
                     ))
                     row.pack_start(sb, False, False, 0)
 
                     cb = Gtk.Button(label="✕")
                     cb.get_style_context().add_class("close-btn")
-                    cb.connect("clicked", lambda _b, tw=wid: (_send_ewmh_msg(tw, "_NET_CLOSE_WINDOW", 0, 2), rebuild()))
+                    cb.connect("clicked", lambda _b, tw=wid: (_send_ewmh_msg(tw, "_NET_CLOSE_WINDOW", 0, 2), schedule_rebuild()))
                     row.pack_start(cb, False, False, 0)
 
                     wlist.pack_start(row, False, False, 0)
 
-            grid.attach(card, ws % 2, ws // 2, 1, 1)
+            grid.attach(card, ws % cols, ws // cols, 1, 1)
         grid.show_all()
 
     def on_key(_w: Any, ev: Any) -> bool:
         if ev.keyval == Gdk.KEY_Escape:
             Gtk.main_quit()
             return True
-        if ev.keyval in (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3, Gdk.KEY_4):
-            _send_ewmh_msg(0, "_NET_CURRENT_DESKTOP", ev.keyval - Gdk.KEY_1)
-            Gtk.main_quit()
+        if ev.keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            add_workspace()
             return True
+        if Gdk.KEY_1 <= ev.keyval <= Gdk.KEY_9:
+            target = ev.keyval - Gdk.KEY_1
+            if target < state_ref["num_desktops"]:
+                _send_ewmh_msg(0, "_NET_CURRENT_DESKTOP", target)
+                Gtk.main_quit()
+                return True
         return False
 
     win.connect("key-press-event", on_key)
