@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.1.2 — Modular C++20 X11 Desktop Environment &amp; Luna Shell</title>
-<meta name="description" content="Lunar DE v1.1.2: Modular C++20 libxcb X11 desktop environment with Unlimited Dynamic Workspaces, Collapsible System Tray with real app icons, rock-solid unfocused MPX per-window scripting, MPRIS Media Player, Glassmorphism Lock Screen & Power Menu, Hardware OSD Pills, Clipboard History, and Luna Shell.">
+<title>Lunar DE v1.1.3 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.1.3: Modular C++20 libxcb X11 desktop environment with optional Lunar Greeter (GTK3 + Cairo LightDM login screen with categorized DE picker), Unlimited Workspaces, Collapsible System Tray, MPX per-window scripting, and Luna Shell.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.1.2</span>
+      <span class="version-pill">v1.1.3</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.2 • C++20 LIBXCB • LUNA SHELL • UNLIMITED WORKSPACES</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.3 • C++20 LIBXCB • LUNAR GREETER • UNLIMITED WORKSPACES</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.1.3</strong></td><td><strong>Lunar Greeter (Optional LightDM Login Screen Package)</strong>: added standalone <code>lunar-greeter</code> package (<code>sudo apt install lunar-greeter</code>) published in the APT repository without forcibly replacing <code>gdm3</code>. Built with fast native GTK3 + Cairo dark glassmorphism matching <code>lunar-lock</code>: multi-monitor blurred wallpaper backdrops, all local user accounts with circular avatars &amp; active indicators, clickable current-DE pill directly beneath the password input opening an extensible categorized DE picker (<strong>Lunar</strong> / <strong>Zorin</strong> / <strong>Custom</strong> + <code>X-Lunar-Category</code> &amp; <code>/etc/lunar-de/greeter-categories.ini</code> + <code>unknown_de_mode=auto|custom</code>), top bar with clock/date, Caps Lock badge, keyboard layout switcher, and Sleep/Restart/Shut Down power menu, customizable via <code>/etc/lunar-de/greeter.conf</code>, with safe <code>--test</code> preview mode and Preview button in <code>lunar-settings</code>.</td></tr>
           <tr><td><strong>v1.1.2</strong></td><td><strong>MPX Background Scripting Fixes</strong>: eliminated core mouse hijacking by removing <code>XIWarpPointer</code> in favor of slave-only <code>XTestFakeDeviceMotionEvent</code>, hid virtual seat cursors across all mapped windows &amp; target frames/descendants via per-device <code>XIDefineCursor</code> (no more ghost cursor), guaranteed immediate <code>ClientPointer</code> restoration on user clicks/focus &amp; script exit, added automatic window re-resolution and post-Alt+Tab/periodic <code>FocusIn</code> recovery. <strong>Collapsible System Tray with Real Icons</strong>: <code>lunar-tray-watcher</code> now extracts real <code>IconPixmap</code> PNGs &amp; theme icons, and <code>lunar-panel</code> replaces inline letters with a compact chevron arrow (<code>^</code>/<code>v</code>) opening a floating tray icon grid popup above the bar. <strong>Unlimited Dynamic Workspaces</strong>: removed the 4-workspace cap across <code>lunar-wm</code>, <code>lunar-panel</code> (sliding pill strip + live <code>+</code> add / RMB remove button), <code>lunar-overview</code>, and <code>lunar-settings</code>.</td></tr>
           <tr><td><strong>v1.1.1</strong></td><td>Hotfix: fixed <code>NameError: CONFIG_DIR</code> crash on startup in <code>lunar-settings</code> (Window Rules card now uses <code>config_dir()</code>) and ensured <code>gnome-control-center</code> always launches with <code>XDG_CURRENT_DESKTOP=GNOME</code> from App Menu and Quick Settings.</td></tr>
           <tr><td><strong>v1.1.0</strong></td><td>Major 6-feature desktop milestone: <strong>Per-Window Script &amp; Macro Manager</strong> (<code>lunar-scripts</code> CLI + dedicated Scripts page in <code>lunar-settings</code> + taskbar right-click entry with Sober/Minecraft/Discord presets), <strong>MPRIS Media Player &amp; System Tray</strong> (Quick Settings Now Playing card with Prev/Play-Pause/Next via <code>playerctl</code> + compact StatusNotifierItem tray pills backed by <code>lunar-tray-watcher</code>), <strong>Native Glassmorphism Lock Screen &amp; Unified Power Menu</strong> (<code>lunar-lock</code> with PAM auth on <code>Super+L</code> + 5-action Power Menu popup for Lock/Sleep/Log Out/Restart/Shut Down), <strong>Hardware OSD Pills</strong> (floating ARGB glass OSD in <code>lunar-notify</code> + <code>lunar-osd-action</code> bound to <code>XF86Audio*</code> &amp; <code>XF86MonBrightness*</code>), <strong>Clipboard History</strong> (<code>lunar-clip</code> daemon + searchable <code>Super+V</code> popup with pin/delete/one-click paste), and <strong>4-Workspace Visual Overview &amp; Per-App Window Rules</strong> (<code>lunar-overview</code> on <code>Super+W</code> + live <code>window_rules.ini</code> editor in Settings).</td></tr>
@@ -1242,7 +1243,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.1.2 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.1.3 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1302,7 +1303,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.1.2 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Notify: lunar-notify',
+      'OS: Lunar DE v1.1.3 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1404,7 +1405,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.2 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.3 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();
