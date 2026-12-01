@@ -1,0 +1,1737 @@
+#!/usr/bin/env python3
+"""lunar-greeter — Fast native dark glassmorphism GTK3 + Cairo LightDM greeter for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import dataclasses
+import getpass
+import hashlib
+import json
+import math
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Constants & Configuration
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONF_PATHS = (
+    Path("/etc/lunar-de/greeter.conf"),
+    Path(__file__).resolve().parent.parent / "config" / "lunar-greeter.conf",
+)
+DEFAULT_CAT_PATHS = (
+    Path("/etc/lunar-de/greeter-categories.ini"),
+    Path(__file__).resolve().parent.parent / "config" / "greeter-categories.ini",
+)
+
+ACCENT_PRESETS: dict[str, str] = {
+    "sky": "#38bdf8",
+    "blue": "#3b82f6",
+    "indigo": "#818cf8",
+    "violet": "#a78bfa",
+    "emerald": "#34d399",
+    "rose": "#fb7185",
+    "amber": "#fbbf24",
+    "cyan": "#22d3ee",
+}
+
+ZORIN_BUILTIN_KEYS = {
+    "zorin", "zorin-xorg", "zorin-wayland",
+    "ubuntu", "ubuntu-xorg", "ubuntu-wayland",
+    "gnome", "gnome-xorg", "gnome-wayland", "gnome-classic", "gnome-classic-xorg",
+}
+
+
+@dataclasses.dataclass
+class GreeterConfig:
+    wallpaper: str = "sync"
+    accent_color: str = "#38bdf8"
+    blur_radius: int = 14
+    dim_opacity: float = 0.46
+    card_opacity: float = 0.84
+    clock_format: str = "24h"
+    unknown_de_mode: str = "custom"  # custom | auto
+    allow_power_actions: bool = True
+
+
+@dataclasses.dataclass
+class UserAccount:
+    username: str
+    display_name: str
+    avatar_path: str = ""
+    last_session: str = ""
+    logged_in: bool = False
+    home_dir: str = ""
+
+
+@dataclasses.dataclass
+class SessionEntry:
+    key: str
+    name: str
+    comment: str
+    session_type: str  # "x11" or "wayland"
+    desktop_names: list[str]
+    explicit_category: str
+    category: str = "Custom"
+    source_path: str = ""
+
+
+def _parse_bool(val: str, default: bool) -> bool:
+    v = val.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_float(val: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(val.strip())))
+    except Exception:
+        return default
+
+
+def _parse_int(val: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(float(val.strip()))))
+    except Exception:
+        return default
+
+
+def _resolve_accent_hex(raw: str) -> str:
+    s = raw.strip().lower()
+    if s in ACCENT_PRESETS:
+        return ACCENT_PRESETS[s]
+    if re.fullmatch(r"#[0-9a-f]{6}", s):
+        return s
+    return "#38bdf8"
+
+
+def _hex_to_rgb_floats(hex_col: str) -> tuple[float, float, float]:
+    h = hex_col.lstrip("#")
+    if len(h) != 6:
+        return (0.22, 0.74, 0.97)
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+
+def load_greeter_config(explicit_path: str | None = None) -> GreeterConfig:
+    cfg = GreeterConfig()
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    candidates.extend(DEFAULT_CONF_PATHS)
+
+    chosen: Path | None = next((p for p in candidates if p.is_file()), None)
+    if chosen is None:
+        return cfg
+
+    kv: dict[str, str] = {}
+    try:
+        for raw in chosen.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";", "[")):
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip().lower()] = v.strip()
+    except OSError:
+        return cfg
+
+    if "wallpaper" in kv:
+        cfg.wallpaper = kv["wallpaper"] or "sync"
+    if "accent_color" in kv:
+        cfg.accent_color = _resolve_accent_hex(kv["accent_color"])
+    if "blur_radius" in kv:
+        cfg.blur_radius = _parse_int(kv["blur_radius"], 14, 0, 48)
+    if "dim_opacity" in kv:
+        cfg.dim_opacity = _parse_float(kv["dim_opacity"], 0.46, 0.0, 0.90)
+    if "card_opacity" in kv:
+        cfg.card_opacity = _parse_float(kv["card_opacity"], 0.84, 0.35, 0.98)
+    if "clock_format" in kv:
+        cf = kv["clock_format"].strip().lower()
+        cfg.clock_format = "12h" if cf in ("12", "12h") else "24h"
+    if "unknown_de_mode" in kv:
+        um = kv["unknown_de_mode"].strip().lower()
+        cfg.unknown_de_mode = "auto" if um == "auto" else "custom"
+    if "allow_power_actions" in kv:
+        cfg.allow_power_actions = _parse_bool(kv["allow_power_actions"], True)
+    return cfg
+
+
+def load_category_overrides(explicit_path: str | None = None) -> dict[str, str]:
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    candidates.extend(DEFAULT_CAT_PATHS)
+
+    chosen: Path | None = next((p for p in candidates if p.is_file()), None)
+    overrides: dict[str, str] = {}
+    if chosen is None:
+        return overrides
+
+    try:
+        for raw in chosen.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";", "[")):
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                ks = k.strip().lower()
+                vs = v.strip()
+                if ks and vs:
+                    overrides[ks] = vs
+    except OSError:
+        pass
+    return overrides
+
+
+# ---------------------------------------------------------------------------
+# User Account Discovery (LightDM -> /etc/passwd + AccountsService fallback)
+# ---------------------------------------------------------------------------
+
+def _read_accountsservice_user(username: str) -> dict[str, str]:
+    info: dict[str, str] = {}
+    p = Path("/var/lib/AccountsService/users") / username
+    try:
+        if not p.is_file():
+            return info
+        for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if "=" in line and not line.startswith(("#", "[")):
+                k, v = line.split("=", 1)
+                info[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return info
+
+
+def _read_dmrc_session(home_dir: str) -> str:
+    if not home_dir:
+        return ""
+    dmrc = Path(home_dir) / ".dmrc"
+    try:
+        if not dmrc.is_file():
+            return ""
+        for raw in dmrc.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if "=" in line and line.split("=", 1)[0].strip().lower() == "session":
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _resolve_user_avatar(username: str, home_dir: str, ldm_img: str = "") -> str:
+    candidates = []
+    if ldm_img:
+        candidates.append(Path(ldm_img))
+    as_info = _read_accountsservice_user(username)
+    if as_info.get("Icon"):
+        candidates.append(Path(as_info["Icon"]))
+    candidates.append(Path("/var/lib/AccountsService/icons") / username)
+    if home_dir:
+        candidates.append(Path(home_dir) / ".face")
+        candidates.append(Path(home_dir) / ".face.icon")
+    for c in candidates:
+        try:
+            if c.is_file() and os.access(c, os.R_OK) and c.stat().st_size > 0:
+                return str(c)
+        except OSError:
+            continue
+    return ""
+
+
+def _query_logged_in_users() -> set[str]:
+    active: set[str] = set()
+    try:
+        cp = subprocess.run(["who"], capture_output=True, text=True, timeout=1.0, check=False)
+        for line in cp.stdout.splitlines():
+            parts = line.split()
+            if parts:
+                active.add(parts[0])
+    except Exception:
+        pass
+    return active
+
+
+def discover_users(lightdm_mod: Any = None) -> list[UserAccount]:
+    users: list[UserAccount] = []
+    seen: set[str] = set()
+
+    if lightdm_mod is not None:
+        try:
+            ulist = lightdm_mod.UserList.get_instance()
+            for u in ulist.get_users() or []:
+                uname = str(u.get_name() or "").strip()
+                if not uname or uname in seen:
+                    continue
+                seen.add(uname)
+                dname = str(u.get_display_name() or uname).strip() or uname
+                hdir = str(u.get_home_directory() or "").strip()
+                img = str(u.get_image() or "").strip()
+                sess = str(u.get_session() or "").strip()
+                if not sess:
+                    as_info = _read_accountsservice_user(uname)
+                    sess = as_info.get("XSession") or as_info.get("Session") or _read_dmrc_session(hdir)
+                users.append(UserAccount(
+                    username=uname,
+                    display_name=dname,
+                    avatar_path=_resolve_user_avatar(uname, hdir, img),
+                    last_session=sess,
+                    logged_in=bool(u.get_logged_in()),
+                    home_dir=hdir,
+                ))
+        except Exception:
+            pass
+
+    if not users:
+        logged_in = _query_logged_in_users()
+        for entry in pwd.getpwall():
+            if entry.pw_uid < 1000 or entry.pw_uid >= 65534:
+                continue
+            if entry.pw_name in ("nobody", "nfsnobody") or entry.pw_name in seen:
+                continue
+            shell = (entry.pw_shell or "").strip()
+            if shell.endswith(("nologin", "/false", "/sync", "/halt", "/shutdown")):
+                continue
+            seen.add(entry.pw_name)
+            gecos_name = (entry.pw_gecos or "").split(",", 1)[0].strip()
+            as_info = _read_accountsservice_user(entry.pw_name)
+            sess = as_info.get("XSession") or as_info.get("Session") or _read_dmrc_session(entry.pw_dir)
+            users.append(UserAccount(
+                username=entry.pw_name,
+                display_name=gecos_name or entry.pw_name,
+                avatar_path=_resolve_user_avatar(entry.pw_name, entry.pw_dir),
+                last_session=sess,
+                logged_in=(entry.pw_name in logged_in),
+                home_dir=entry.pw_dir,
+            ))
+
+    if not users:
+        cur = getpass.getuser()
+        users.append(UserAccount(username=cur, display_name=cur, logged_in=True, home_dir=str(Path.home())))
+
+    # Prefer logged-in user or current user first, then alphabetical
+    cur_user = getpass.getuser()
+    users.sort(key=lambda u: (0 if u.username == cur_user else (1 if u.logged_in else 2), u.display_name.lower()))
+    return users
+
+
+# ---------------------------------------------------------------------------
+# Session Discovery & Extensible Categorization
+# ---------------------------------------------------------------------------
+
+def _parse_session_desktop_file(path: Path, session_type: str) -> SessionEntry | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    in_entry = False
+    fields: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_entry = (line == "[Desktop Entry]")
+            continue
+        if in_entry and "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k not in fields:
+                fields[k] = v.strip()
+
+    if fields.get("Hidden", "").lower() == "true" or fields.get("NoDisplay", "").lower() == "true":
+        return None
+    try_exec = fields.get("TryExec", "").strip()
+    if try_exec:
+        if os.path.isabs(try_exec) and not os.access(try_exec, os.X_OK):
+            return None
+
+    key = path.stem
+    name = fields.get("Name", "").strip() or key
+    comment = fields.get("Comment", "").strip()
+    dnames_raw = fields.get("DesktopNames", "") or fields.get("X-LightDM-DesktopName", "")
+    dnames = [tok.strip() for tok in re.split(r"[;:]+", dnames_raw) if tok.strip()]
+    explicit_cat = fields.get("X-Lunar-Category", "").strip()
+
+    return SessionEntry(
+        key=key,
+        name=name,
+        comment=comment,
+        session_type=session_type,
+        desktop_names=dnames,
+        explicit_category=explicit_cat,
+        source_path=str(path),
+    )
+
+
+def categorize_session(
+    sess: SessionEntry,
+    overrides: dict[str, str],
+    unknown_de_mode: str = "custom",
+) -> str:
+    # 1. Explicit X-Lunar-Category inside .desktop file always wins
+    if sess.explicit_category:
+        return sess.explicit_category
+
+    key_l = sess.key.lower()
+    name_l = sess.name.lower()
+    dnames_l = [d.lower() for d in sess.desktop_names]
+
+    # 2. Override map from /etc/lunar-de/greeter-categories.ini
+    if key_l in overrides:
+        return overrides[key_l]
+    for dn in dnames_l:
+        if dn in overrides:
+            return overrides[dn]
+
+    # 3. Built-in Lunar group
+    if key_l == "lunar" or key_l.startswith("lunar-") or "lunar" in dnames_l or "lunar" in name_l:
+        return "Lunar"
+
+    # 4. Built-in Zorin / GNOME / Ubuntu group
+    if (
+        key_l in ZORIN_BUILTIN_KEYS
+        or key_l.startswith(("zorin", "ubuntu", "gnome"))
+        or any(dn in ("zorin", "ubuntu", "gnome") for dn in dnames_l)
+    ):
+        return "Zorin"
+
+    # 5. Unmatched DEs: either auto-group by DesktopNames or place under Custom
+    if unknown_de_mode == "auto" and sess.desktop_names:
+        return sess.desktop_names[0]
+    return "Custom"
+
+
+def discover_sessions(
+    cfg: GreeterConfig,
+    overrides: dict[str, str],
+    lightdm_mod: Any = None,
+    extra_dirs: list[Path] | None = None,
+) -> list[SessionEntry]:
+    raw_entries: list[SessionEntry] = []
+
+    scan_dirs: list[tuple[Path, str]] = [
+        (Path("/usr/share/xsessions"), "x11"),
+        (Path("/usr/share/wayland-sessions"), "wayland"),
+    ]
+    for ed in (extra_dirs or []):
+        if ed.is_dir():
+            scan_dirs.append((ed, "x11"))
+
+    for d, stype in scan_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.desktop")):
+            entry = _parse_session_desktop_file(p, stype)
+            if entry is not None:
+                raw_entries.append(entry)
+
+    # Also merge any sessions reported by LightDM API that weren't in standard dirs
+    if lightdm_mod is not None:
+        existing_pairs = {(e.key, e.session_type) for e in raw_entries}
+        try:
+            for ls in lightdm_mod.get_sessions() or []:
+                key = str(ls.get_key() or "").strip()
+                if not key:
+                    continue
+                stype = str(ls.get_session_type() or "x11").lower()
+                if stype not in ("x11", "wayland"):
+                    stype = "x11"
+                if (key, stype) not in existing_pairs and not any(e.key == key for e in raw_entries):
+                    raw_entries.append(SessionEntry(
+                        key=key,
+                        name=str(ls.get_name() or key),
+                        comment=str(ls.get_comment() or ""),
+                        session_type=stype,
+                        desktop_names=[],
+                        explicit_category="",
+                    ))
+        except Exception:
+            pass
+
+    if not raw_entries:
+        raw_entries.append(SessionEntry(
+            key="lunar",
+            name="Lunar DE",
+            comment="Modular C++20 X11 Desktop Environment",
+            session_type="x11",
+            desktop_names=["Lunar"],
+            explicit_category="Lunar",
+        ))
+
+    # Deduplicate identical (key, session_type), and drop redundant generic alias if specific xorg/wayland exists
+    deduped: list[SessionEntry] = []
+    seen_kt: set[tuple[str, str]] = set()
+    for e in raw_entries:
+        kt = (e.key, e.session_type)
+        if kt in seen_kt:
+            continue
+        seen_kt.add(kt)
+        e.category = categorize_session(e, overrides, cfg.unknown_de_mode)
+        deduped.append(e)
+
+    # Sort nicely: Lunar first, Zorin second, custom named categories alphabetical, Custom last
+    def _cat_rank(cat: str) -> tuple[int, str]:
+        cl = cat.lower()
+        if cl == "lunar":
+            return (0, cl)
+        if cl == "zorin":
+            return (1, cl)
+        if cl == "custom":
+            return (3, cl)
+        return (2, cl)
+
+    deduped.sort(key=lambda s: (_cat_rank(s.category), s.name.lower(), 0 if s.session_type == "x11" else 1))
+    return deduped
+
+
+def group_sessions_by_category(sessions: list[SessionEntry]) -> list[tuple[str, list[SessionEntry]]]:
+    groups: dict[str, list[SessionEntry]] = {}
+    order: list[str] = []
+    for s in sessions:
+        if s.category not in groups:
+            groups[s.category] = []
+            order.append(s.category)
+        groups[s.category].append(s)
+    return [(cat, groups[cat]) for cat in order]
+
+
+# ---------------------------------------------------------------------------
+# Wallpaper Resolution & Fast Cairo Surface Rendering
+# ---------------------------------------------------------------------------
+
+def resolve_wallpaper_path(cfg: GreeterConfig, selected_user: UserAccount | None = None) -> Path | None:
+    wp_spec = cfg.wallpaper.strip()
+    if wp_spec and wp_spec.lower() != "sync":
+        p = Path(wp_spec).expanduser()
+        if p.is_file() and os.access(p, os.R_OK):
+            return p
+
+    # "sync" mode: check Lunar DE wallpaper pointers first
+    pointer_candidates: list[Path] = []
+    if selected_user and selected_user.home_dir:
+        pointer_candidates.append(Path(selected_user.home_dir) / ".config" / "lunar-de" / "wallpaper")
+    pointer_candidates.append(Path("/etc/lunar-de/current-wallpaper"))
+    pointer_candidates.append(Path.home() / ".config" / "lunar-de" / "wallpaper")
+    for ptr in pointer_candidates:
+        try:
+            if ptr.is_file() and os.access(ptr, os.R_OK):
+                target = Path(ptr.read_text(encoding="utf-8", errors="ignore").strip()).expanduser()
+                if target.is_file() and os.access(target, os.R_OK):
+                    return target
+        except OSError:
+            continue
+
+    # Fallback to bundled Lunar wallpapers
+    wp_dirs = [
+        Path("/usr/share/lunar-de/assets/wallpapers"),
+        Path(__file__).resolve().parent.parent / "assets" / "wallpapers",
+    ]
+    preferred_names = (
+        "35_lunar_orbital_rise.png",
+        "01_lunar_eclipse.png",
+        "36_liquid_obsidian_glass.png",
+        "40_crystalline_aurora_wave.png",
+    )
+    for d in wp_dirs:
+        if not d.is_dir():
+            continue
+        for pref in preferred_names:
+            cand = d / pref
+            if cand.is_file() and os.access(cand, os.R_OK):
+                return cand
+        for ext in ("*.png", "*.jpg", "*.jpeg"):
+            found = sorted(d.glob(ext))
+            if found:
+                return found[0]
+    return None
+
+
+def build_backdrop_cairo_surface(
+    wp_path: Path | None,
+    width: int,
+    height: int,
+    blur_radius: int,
+    dim_opacity: float,
+    accent_hex: str,
+) -> Any:
+    import cairo
+
+    width = max(1, int(width))
+    height = max(1, int(height))
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+    cr = cairo.Context(surface)
+
+    rendered_image = False
+    if wp_path is not None:
+        try:
+            from PIL import Image, ImageFilter, ImageOps
+
+            with Image.open(wp_path) as im:
+                im = im.convert("RGBA")
+                # Fast blur pass at half resolution for instant greeter startup
+                scale = 0.5 if (blur_radius >= 4 and max(width, height) > 800) else 1.0
+                bw = max(64, int(width * scale))
+                bh = max(64, int(height * scale))
+                fitted = ImageOps.fit(im, (bw, bh), method=Image.Resampling.BILINEAR)
+                if blur_radius > 0:
+                    fitted = fitted.filter(ImageFilter.GaussianBlur(radius=max(1.0, blur_radius * scale)))
+                if (bw, bh) != (width, height):
+                    fitted = fitted.resize((width, height), resample=Image.Resampling.BILINEAR)
+                # Convert RGBA -> Cairo BGRA (little-endian ARGB32 premultiplied)
+                r, g, b, a = fitted.split()
+                bgra = Image.merge("RGBA", (b, g, r, a)).tobytes()
+                img_surf = cairo.ImageSurface.create_for_data(
+                    bytearray(bgra), cairo.FORMAT_ARGB32, width, height, width * 4
+                )
+                cr.set_source_surface(img_surf, 0, 0)
+                cr.paint()
+                rendered_image = True
+        except Exception:
+            rendered_image = False
+
+    if not rendered_image:
+        # Crisp dark cosmic fallback gradient with subtle accent glow
+        ar, ag, ab = _hex_to_rgb_floats(accent_hex)
+        lg = cairo.LinearGradient(0, 0, width, height)
+        lg.add_color_stop_rgb(0.0, 0.03, 0.05, 0.10)
+        lg.add_color_stop_rgb(0.52, 0.05, 0.08, 0.16)
+        lg.add_color_stop_rgb(1.0, 0.03, 0.04, 0.09)
+        cr.set_source(lg)
+        cr.paint()
+
+        rg = cairo.RadialGradient(width * 0.5, height * 0.32, 20, width * 0.5, height * 0.32, max(width, height) * 0.58)
+        rg.add_color_stop_rgba(0.0, ar, ag, ab, 0.20)
+        rg.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+        cr.set_source(rg)
+        cr.paint()
+
+    # Dim & subtle vignette overlay for crisp card contrast
+    if dim_opacity > 0.0:
+        cr.set_source_rgba(0.02, 0.03, 0.07, dim_opacity)
+        cr.paint()
+
+    vig = cairo.RadialGradient(
+        width * 0.5, height * 0.5, min(width, height) * 0.25,
+        width * 0.5, height * 0.5, max(width, height) * 0.75,
+    )
+    vig.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0)
+    vig.add_color_stop_rgba(1.0, 0.01, 0.02, 0.05, 0.42)
+    cr.set_source(vig)
+    cr.paint()
+    return surface
+
+
+# ---------------------------------------------------------------------------
+# Keyboard Layout Helper
+# ---------------------------------------------------------------------------
+
+def query_keyboard_layouts() -> tuple[list[str], int]:
+    try:
+        cp = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True, timeout=1.0, check=False)
+        for line in cp.stdout.splitlines():
+            if line.lower().startswith("layout:"):
+                raw = line.split(":", 1)[1].strip()
+                layouts = [x.strip() for x in raw.split(",") if x.strip()]
+                if layouts:
+                    return layouts, 0
+    except Exception:
+        pass
+    return ["us"], 0
+
+
+# ---------------------------------------------------------------------------
+# Circular Avatar Widget (Cairo + Pixbuf/PIL or Monogram Fallback)
+# ---------------------------------------------------------------------------
+
+def make_avatar_widget(user: UserAccount, size: int, accent_hex: str, show_logged_in: bool = True) -> Any:
+    import cairo
+    from gi.repository import GdkPixbuf, Gtk
+
+    pixbuf = None
+    if user.avatar_path:
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(user.avatar_path)
+            pw, ph = pb.get_width(), pb.get_height()
+            side = min(pw, ph)
+            if side > 0:
+                cropped = pb.new_subpixbuf((pw - side) // 2, (ph - side) // 2, side, side)
+                pixbuf = cropped.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+        except Exception:
+            pixbuf = None
+
+    # Deterministic pleasant tint per user for monogram fallback
+    hval = int(hashlib.sha1(user.username.encode("utf-8")).hexdigest()[:6], 16)
+    palette = [
+        (0.22, 0.74, 0.97), (0.51, 0.55, 0.97), (0.65, 0.54, 0.98),
+        (0.20, 0.83, 0.60), (0.98, 0.44, 0.52), (0.98, 0.75, 0.14),
+    ]
+    mr, mg, mb = palette[hval % len(palette)]
+    ar, ag, ab = _hex_to_rgb_floats(accent_hex)
+
+    parts = [p for p in re.split(r"\s+", user.display_name.strip()) if p]
+    if len(parts) >= 2:
+        initials = (parts[0][0] + parts[-1][0]).upper()
+    elif parts:
+        initials = parts[0][:2].upper()
+    else:
+        initials = user.username[:2].upper()
+
+    da = Gtk.DrawingArea()
+    da.set_size_request(size, size)
+
+    def _on_draw(_widget: Any, cr: Any) -> bool:
+        from gi.repository import Gdk
+        cx = size / 2.0
+        cy = size / 2.0
+        rad = (size / 2.0) - 1.5
+
+        cr.save()
+        cr.arc(cx, cy, rad, 0, math.tau)
+        cr.clip()
+        if pixbuf is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+            cr.paint()
+        else:
+            lg = cairo.LinearGradient(0, 0, size, size)
+            lg.add_color_stop_rgb(0.0, mr * 0.75, mg * 0.75, mb * 0.75)
+            lg.add_color_stop_rgb(1.0, mr * 0.42, mg * 0.42, mb * 0.42)
+            cr.set_source(lg)
+            cr.paint()
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(size * 0.38)
+            ext = cr.text_extents(initials)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+            cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
+            cr.show_text(initials)
+        cr.restore()
+
+        # Subtle glass ring
+        cr.arc(cx, cy, rad, 0, math.tau)
+        cr.set_source_rgba(ar, ag, ab, 0.55)
+        cr.set_line_width(1.5)
+        cr.stroke()
+
+        # Logged-in emerald dot
+        if show_logged_in and user.logged_in:
+            dot_r = max(3.5, size * 0.13)
+            dx = size - dot_r - 1.5
+            dy = size - dot_r - 1.5
+            cr.arc(dx, dy, dot_r + 1.5, 0, math.tau)
+            cr.set_source_rgba(0.06, 0.09, 0.15, 0.95)
+            cr.fill()
+            cr.arc(dx, dy, dot_r, 0, math.tau)
+            cr.set_source_rgba(0.20, 0.83, 0.60, 1.0)
+            cr.fill()
+        return False
+
+    da.connect("draw", _on_draw)
+    return da
+
+
+# ---------------------------------------------------------------------------
+# Main Greeter Application
+# ---------------------------------------------------------------------------
+
+class LunarGreeterApp:
+    def __init__(
+        self,
+        cfg: GreeterConfig,
+        overrides: dict[str, str],
+        test_mode: bool = False,
+        extra_session_dirs: list[Path] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.overrides = overrides
+        self.test_mode = test_mode
+        self.extra_session_dirs = extra_session_dirs or []
+
+        self.lightdm_mod: Any = None
+        self.greeter: Any = None
+        if not test_mode:
+            try:
+                import gi
+                gi.require_version("LightDM", "1")
+                from gi.repository import LightDM
+                self.lightdm_mod = LightDM
+                g = LightDM.Greeter()
+                g.connect("show-prompt", self._on_ldm_show_prompt)
+                g.connect("show-message", self._on_ldm_show_message)
+                g.connect("authentication-complete", self._on_ldm_auth_complete)
+                g.connect("autologin-timer-expired", self._on_ldm_autologin)
+                if g.connect_to_daemon_sync():
+                    self.greeter = g
+            except Exception as exc:
+                sys.stderr.write(f"lunar-greeter: LightDM daemon unavailable ({exc}); running preview mode\n")
+                self.test_mode = True
+                self.greeter = None
+
+        self.users = discover_users(self.lightdm_mod)
+        self.sessions = discover_sessions(self.cfg, self.overrides, self.lightdm_mod, self.extra_session_dirs)
+        self.grouped_sessions = group_sessions_by_category(self.sessions)
+
+        self.selected_user: UserAccount = self.users[0]
+        self.user_session_choice: dict[str, SessionEntry] = {}
+        self.selected_session: SessionEntry = self._pick_default_session_for(self.selected_user)
+
+        self.layouts, self.layout_idx = query_keyboard_layouts()
+        self.authenticating = False
+        self.pending_password = ""
+
+        self.windows: list[Any] = []
+        self.backdrop_surfaces: dict[tuple[int, int, str], Any] = {}
+        self.backdrop_areas: list[tuple[Any, int, int]] = []
+        self.user_buttons: dict[str, Any] = {}
+
+        # Primary widgets
+        self.clock_lbl: Any = None
+        self.date_lbl: Any = None
+        self.caps_badge: Any = None
+        self.layout_btn: Any = None
+        self.card_avatar_box: Any = None
+        self.card_name_lbl: Any = None
+        self.card_user_lbl: Any = None
+        self.pw_entry: Any = None
+        self.login_btn: Any = None
+        self.error_lbl: Any = None
+        self.de_pill_btn: Any = None
+        self.de_pill_lbl: Any = None
+        self.de_popover: Any = None
+        self.power_popover: Any = None
+
+    def _pick_default_session_for(self, user: UserAccount) -> SessionEntry:
+        if user.username in self.user_session_choice:
+            return self.user_session_choice[user.username]
+        if user.last_session:
+            ls = user.last_session.strip().lower()
+            for s in self.sessions:
+                if s.key.lower() == ls:
+                    return s
+        # Prefer Lunar DE as default when no prior user session exists
+        for s in self.sessions:
+            if s.key.lower() == "lunar":
+                return s
+        return self.sessions[0]
+
+    def _get_backdrop_surface(self, width: int, height: int) -> Any:
+        wp = resolve_wallpaper_path(self.cfg, self.selected_user)
+        key = (width, height, str(wp) if wp else "")
+        if key not in self.backdrop_surfaces:
+            self.backdrop_surfaces[key] = build_backdrop_cairo_surface(
+                wp, width, height, self.cfg.blur_radius, self.cfg.dim_opacity, self.cfg.accent_color
+            )
+        return self.backdrop_surfaces[key]
+
+    def _apply_css(self) -> None:
+        from gi.repository import Gdk, Gtk
+
+        acc = self.cfg.accent_color
+        card_a = f"{self.cfg.card_opacity:.2f}"
+        css = Gtk.CssProvider()
+        css.load_from_data(f"""
+            window {{
+                background-color: #070b14;
+                color: #f8fafc;
+                font-family: "Inter", "Cantarell", "Sans", sans-serif;
+            }}
+            .top-bar {{
+                background-color: rgba(8, 12, 22, 0.72);
+                border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+                padding: 6px 18px;
+            }}
+            .top-host {{
+                font-size: 13px;
+                font-weight: 700;
+                color: #e2e8f0;
+            }}
+            .top-clock {{
+                font-size: 14px;
+                font-weight: 700;
+                color: #f8fafc;
+            }}
+            .top-date {{
+                font-size: 12px;
+                color: #94a3b8;
+            }}
+            .caps-pill {{
+                background-color: rgba(245, 158, 11, 0.24);
+                border: 1px solid rgba(251, 191, 36, 0.70);
+                border-radius: 999px;
+                color: #fde68a;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 3px 10px;
+            }}
+            .preview-pill {{
+                background-color: rgba(56, 189, 248, 0.18);
+                border: 1px solid {acc};
+                border-radius: 999px;
+                color: #e0f2fe;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 3px 10px;
+            }}
+            .top-btn {{
+                background-image: none;
+                background-color: rgba(30, 41, 59, 0.72);
+                color: #e2e8f0;
+                border: 1px solid rgba(148, 163, 184, 0.24);
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            .top-btn:hover {{
+                background-color: rgba(51, 65, 85, 0.90);
+                border-color: {acc};
+                color: #ffffff;
+            }}
+            .glass-card {{
+                background-color: rgba(13, 19, 32, {card_a});
+                border: 1px solid rgba(148, 163, 184, 0.24);
+                border-radius: 22px;
+                padding: 28px 32px;
+                box-shadow: 0 22px 60px rgba(0, 0, 0, 0.58);
+            }}
+            .card-name {{
+                font-size: 22px;
+                font-weight: 800;
+                color: #f8fafc;
+            }}
+            .card-handle {{
+                font-size: 12px;
+                color: #94a3b8;
+            }}
+            .user-chip {{
+                background-image: none;
+                background-color: rgba(24, 33, 52, 0.72);
+                border: 1px solid rgba(148, 163, 184, 0.20);
+                border-radius: 14px;
+                padding: 6px 12px;
+                color: #cbd5e1;
+            }}
+            .user-chip:hover {{
+                background-color: rgba(36, 48, 74, 0.90);
+                border-color: rgba(148, 163, 184, 0.45);
+            }}
+            .user-chip-active {{
+                background-image: none;
+                background-color: rgba(30, 48, 76, 0.95);
+                border: 2px solid {acc};
+                border-radius: 14px;
+                padding: 5px 11px;
+                color: #ffffff;
+            }}
+            .user-chip-name {{
+                font-size: 12px;
+                font-weight: 700;
+                color: #f1f5f9;
+            }}
+            .user-chip-sub {{
+                font-size: 10px;
+                color: #94a3b8;
+            }}
+            entry.pw-entry {{
+                background-image: none;
+                background-color: rgba(15, 23, 42, 0.92);
+                color: #f8fafc;
+                border: 1px solid rgba(148, 163, 184, 0.30);
+                border-radius: 12px;
+                padding: 11px 14px;
+                font-size: 14px;
+                min-height: 22px;
+            }}
+            entry.pw-entry:focus {{
+                border-color: {acc};
+                box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+            }}
+            .login-btn {{
+                background-image: none;
+                background-color: {acc};
+                color: #06101f;
+                border: none;
+                border-radius: 12px;
+                padding: 10px 18px;
+                font-size: 13px;
+                font-weight: 800;
+            }}
+            .login-btn:hover {{
+                opacity: 0.92;
+            }}
+            .de-pill {{
+                background-image: none;
+                background-color: rgba(24, 34, 54, 0.84);
+                border: 1px solid rgba(148, 163, 184, 0.26);
+                border-radius: 999px;
+                padding: 6px 16px;
+                color: #e2e8f0;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            .de-pill:hover {{
+                background-color: rgba(34, 48, 76, 0.96);
+                border-color: {acc};
+                color: #ffffff;
+            }}
+            .err-label {{
+                color: #fca5a5;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            .ok-label {{
+                color: #6ee7b7;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            popover.lunar-pop {{
+                background-color: rgba(12, 18, 30, 0.96);
+                border: 1px solid rgba(148, 163, 184, 0.28);
+                border-radius: 16px;
+                padding: 10px;
+                color: #f8fafc;
+            }}
+            .cat-tab {{
+                background-image: none;
+                background-color: rgba(24, 33, 52, 0.70);
+                color: #cbd5e1;
+                border: 1px solid rgba(148, 163, 184, 0.18);
+                border-radius: 9px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 700;
+            }}
+            .cat-tab:hover {{
+                background-color: rgba(38, 52, 80, 0.90);
+            }}
+            .cat-tab-active {{
+                background-image: none;
+                background-color: {acc};
+                color: #06101f;
+                border: 1px solid {acc};
+                border-radius: 9px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 800;
+            }}
+            .sess-row {{
+                background-image: none;
+                background-color: rgba(22, 31, 49, 0.85);
+                border: 1px solid rgba(148, 163, 184, 0.18);
+                border-radius: 11px;
+                padding: 8px 12px;
+                color: #f1f5f9;
+            }}
+            .sess-row:hover {{
+                background-color: rgba(34, 48, 76, 0.95);
+                border-color: {acc};
+            }}
+            .sess-row-active {{
+                background-image: none;
+                background-color: rgba(24, 44, 72, 0.95);
+                border: 1.5px solid {acc};
+                border-radius: 11px;
+                padding: 8px 12px;
+                color: #ffffff;
+            }}
+            .sess-name {{
+                font-size: 13px;
+                font-weight: 700;
+                color: #f8fafc;
+            }}
+            .sess-comment {{
+                font-size: 11px;
+                color: #94a3b8;
+            }}
+            .sess-badge {{
+                background-color: rgba(148, 163, 184, 0.18);
+                border-radius: 6px;
+                padding: 2px 6px;
+                font-size: 10px;
+                font-weight: 700;
+                color: #cbd5e1;
+            }}
+            .power-item {{
+                background-image: none;
+                background-color: rgba(24, 33, 52, 0.80);
+                border: 1px solid rgba(148, 163, 184, 0.18);
+                border-radius: 10px;
+                padding: 8px 14px;
+                color: #f1f5f9;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            .power-item:hover {{
+                background-color: rgba(38, 52, 80, 0.95);
+                border-color: {acc};
+            }}
+            .power-danger:hover {{
+                background-color: rgba(185, 28, 28, 0.88);
+                border-color: #f87171;
+                color: #ffffff;
+            }}
+        """.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+
+    def _build_windows(self) -> None:
+        from gi.repository import Gdk, Gtk
+
+        display = Gdk.Display.get_default()
+        n_mons = display.get_n_monitors() if display else 1
+        primary_mon = display.get_primary_monitor() if display else None
+
+        primary_idx = 0
+        if primary_mon is not None:
+            for i in range(n_mons):
+                if display.get_monitor(i) == primary_mon:
+                    primary_idx = i
+                    break
+
+        for idx in range(max(1, n_mons)):
+            mon = display.get_monitor(idx) if display else None
+            geo = mon.get_geometry() if mon else Gdk.Rectangle()
+            if mon is None:
+                geo.x, geo.y, geo.width, geo.height = 0, 0, 1280, 720
+
+            is_primary = (idx == primary_idx)
+            w = Gtk.Window(title="Lunar Greeter")
+            w.set_decorated(False)
+            w.set_resizable(False)
+            w.set_default_size(geo.width, geo.height)
+            w.set_size_request(geo.width, geo.height)
+            w.move(geo.x, geo.y)
+            if not self.test_mode:
+                w.set_type_hint(Gdk.WindowTypeHint.DESKTOP if not is_primary else Gdk.WindowTypeHint.NORMAL)
+                w.set_skip_taskbar_hint(True)
+                w.set_skip_pager_hint(True)
+
+            overlay = Gtk.Overlay()
+            bg_area = Gtk.DrawingArea()
+            bg_area.set_size_request(geo.width, geo.height)
+
+            def _draw_bg(_da: Any, cr: Any, mw: int = geo.width, mh: int = geo.height) -> bool:
+                surf = self._get_backdrop_surface(mw, mh)
+                cr.set_source_surface(surf, 0, 0)
+                cr.paint()
+                return False
+
+            bg_area.connect("draw", _draw_bg)
+            overlay.add(bg_area)
+            self.backdrop_areas.append((bg_area, geo.width, geo.height))
+
+            if is_primary:
+                overlay.add_overlay(self._build_primary_ui())
+                w.connect("key-press-event", self._on_key_event)
+                w.connect("key-release-event", self._on_key_event)
+                w.connect("destroy", lambda *_: Gtk.main_quit())
+
+            w.add(overlay)
+            w.show_all()
+            if is_primary:
+                self._refresh_caps_lock()
+            self.windows.append(w)
+
+        if self.windows and self.pw_entry is not None:
+            self.windows[primary_idx].present()
+            self.pw_entry.grab_focus()
+
+    def _build_primary_ui(self) -> Any:
+        from gi.repository import Gtk
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # ---- Top Bar ----
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bar.get_style_context().add_class("top-bar")
+
+        host_lbl = Gtk.Label(label=f"☾  {socket.gethostname()}", xalign=0)
+        host_lbl.get_style_context().add_class("top-host")
+        bar.pack_start(host_lbl, False, False, 0)
+
+        self.layout_btn = Gtk.Button(label=f"⌨  {self.layouts[self.layout_idx].upper()}")
+        self.layout_btn.get_style_context().add_class("top-btn")
+        self.layout_btn.set_tooltip_text("Keyboard layout (click to switch)")
+        self.layout_btn.connect("clicked", self._on_cycle_layout)
+        bar.pack_start(self.layout_btn, False, False, 4)
+
+        if self.test_mode:
+            prev_pill = Gtk.Label(label="Preview Mode  •  Esc to exit")
+            prev_pill.get_style_context().add_class("preview-pill")
+            bar.pack_start(prev_pill, False, False, 6)
+
+        clock_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        clock_box.set_halign(Gtk.Align.CENTER)
+        self.clock_lbl = Gtk.Label(label="")
+        self.clock_lbl.get_style_context().add_class("top-clock")
+        self.date_lbl = Gtk.Label(label="")
+        self.date_lbl.get_style_context().add_class("top-date")
+        clock_box.pack_start(self.clock_lbl, False, False, 0)
+        clock_box.pack_start(self.date_lbl, False, False, 0)
+        bar.set_center_widget(clock_box)
+
+        if self.cfg.allow_power_actions:
+            pwr_btn = Gtk.Button(label="⏻  Power ▾")
+            pwr_btn.get_style_context().add_class("top-btn")
+            pwr_btn.connect("clicked", self._on_open_power_menu)
+            bar.pack_end(pwr_btn, False, False, 0)
+            self._build_power_popover(pwr_btn)
+
+        self.caps_badge = Gtk.Label(label="⚠ Caps Lock On")
+        self.caps_badge.get_style_context().add_class("caps-pill")
+        self.caps_badge.set_no_show_all(True)
+        self.caps_badge.hide()
+        bar.pack_end(self.caps_badge, False, False, 4)
+
+        root.pack_start(bar, False, False, 0)
+
+        # ---- Centered Glassmorphism Login Card ----
+        center_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        center_wrap.set_valign(Gtk.Align.CENTER)
+        center_wrap.set_halign(Gtk.Align.CENTER)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.get_style_context().add_class("glass-card")
+        card.set_size_request(440, -1)
+
+        # All Accounts Strip (shown whenever >= 1 user; scrollable if many accounts)
+        if len(self.users) > 1:
+            sw_users = Gtk.ScrolledWindow()
+            sw_users.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+            sw_users.set_propagate_natural_height(True)
+            users_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            users_row.set_halign(Gtk.Align.CENTER)
+            for u in self.users:
+                chip = self._make_user_chip(u)
+                self.user_buttons[u.username] = chip
+                users_row.pack_start(chip, False, False, 0)
+            sw_users.add(users_row)
+            card.pack_start(sw_users, False, False, 0)
+
+        # Selected User Avatar + Display Name
+        user_hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        user_hdr.set_halign(Gtk.Align.CENTER)
+        self.card_avatar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.card_avatar_box.set_halign(Gtk.Align.CENTER)
+        self.card_name_lbl = Gtk.Label(label="")
+        self.card_name_lbl.get_style_context().add_class("card-name")
+        self.card_user_lbl = Gtk.Label(label="")
+        self.card_user_lbl.get_style_context().add_class("card-handle")
+        user_hdr.pack_start(self.card_avatar_box, False, False, 4)
+        user_hdr.pack_start(self.card_name_lbl, False, False, 0)
+        user_hdr.pack_start(self.card_user_lbl, False, False, 0)
+        card.pack_start(user_hdr, False, False, 2)
+
+        # Password Input + Submit Row
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pw_entry = Gtk.Entry()
+        self.pw_entry.get_style_context().add_class("pw-entry")
+        self.pw_entry.set_visibility(False)
+        self.pw_entry.set_invisible_char("•")
+        self.pw_entry.set_placeholder_text("Enter password…")
+        self.pw_entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+        self.pw_entry.set_icon_activatable(Gtk.EntryIconPosition.SECONDARY, True)
+        self.pw_entry.connect("icon-press", self._on_toggle_pw_visibility)
+        self.pw_entry.connect("activate", lambda *_: self._submit_login())
+
+        self.login_btn = Gtk.Button(label="Sign In")
+        self.login_btn.get_style_context().add_class("login-btn")
+        self.login_btn.connect("clicked", lambda *_: self._submit_login())
+
+        pw_row.pack_start(self.pw_entry, True, True, 0)
+        pw_row.pack_end(self.login_btn, False, False, 0)
+        card.pack_start(pw_row, False, False, 2)
+
+        # Current DE Indicator Pill — directly underneath the password entry
+        de_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        de_wrap.set_halign(Gtk.Align.CENTER)
+        self.de_pill_btn = Gtk.Button()
+        self.de_pill_btn.get_style_context().add_class("de-pill")
+        self.de_pill_lbl = Gtk.Label(label="")
+        self.de_pill_btn.add(self.de_pill_lbl)
+        self.de_pill_btn.connect("clicked", self._on_open_de_menu)
+        de_wrap.pack_start(self.de_pill_btn, False, False, 0)
+        card.pack_start(de_wrap, False, False, 0)
+
+        self._build_de_popover()
+
+        # Inline Error / Status Feedback Label
+        self.error_lbl = Gtk.Label(label="")
+        self.error_lbl.set_line_wrap(True)
+        self.error_lbl.set_max_width_chars(46)
+        self.error_lbl.get_style_context().add_class("err-label")
+        self.error_lbl.set_no_show_all(True)
+        self.error_lbl.hide()
+        card.pack_start(self.error_lbl, False, False, 0)
+
+        center_wrap.pack_start(card, False, False, 0)
+        root.pack_start(center_wrap, True, True, 0)
+
+        # Initialize UI state for the first user
+        self._select_user(self.selected_user, focus_pw=False)
+        self._update_clock()
+        return root
+
+    def _make_user_chip(self, user: UserAccount) -> Any:
+        from gi.repository import Gtk
+
+        btn = Gtk.Button()
+        btn.get_style_context().add_class("user-chip")
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        av = make_avatar_widget(user, 32, self.cfg.accent_color, show_logged_in=True)
+        txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        txt.set_valign(Gtk.Align.CENTER)
+        n_lbl = Gtk.Label(label=user.display_name, xalign=0)
+        n_lbl.get_style_context().add_class("user-chip-name")
+        sub_txt = f"@{user.username}" + (" • Active" if user.logged_in else "")
+        s_lbl = Gtk.Label(label=sub_txt, xalign=0)
+        s_lbl.get_style_context().add_class("user-chip-sub")
+        txt.pack_start(n_lbl, False, False, 0)
+        txt.pack_start(s_lbl, False, False, 0)
+        box.pack_start(av, False, False, 0)
+        box.pack_start(txt, False, False, 0)
+        btn.add(box)
+        btn.connect("clicked", lambda _b, u=user: self._select_user(u, focus_pw=True))
+        return btn
+
+    def _select_user(self, user: UserAccount, focus_pw: bool = True) -> None:
+        self.selected_user = user
+        self.selected_session = self._pick_default_session_for(user)
+
+        for uname, btn in self.user_buttons.items():
+            ctx = btn.get_style_context()
+            ctx.remove_class("user-chip")
+            ctx.remove_class("user-chip-active")
+            ctx.add_class("user-chip-active" if uname == user.username else "user-chip")
+
+        if self.card_avatar_box is not None:
+            for ch in self.card_avatar_box.get_children():
+                self.card_avatar_box.remove(ch)
+            big_av = make_avatar_widget(user, 76, self.cfg.accent_color, show_logged_in=True)
+            self.card_avatar_box.pack_start(big_av, False, False, 0)
+            self.card_avatar_box.show_all()
+
+        if self.card_name_lbl is not None:
+            self.card_name_lbl.set_text(user.display_name)
+        if self.card_user_lbl is not None:
+            status = "Active session" if user.logged_in else "Local account"
+            self.card_user_lbl.set_text(f"@{user.username}  •  {status}")
+
+        self._update_de_pill()
+        self._clear_status()
+
+        # Refresh wallpaper backdrop if wallpaper=sync
+        if self.cfg.wallpaper.strip().lower() == "sync":
+            for area, _w, _h in self.backdrop_areas:
+                area.queue_draw()
+
+        if focus_pw and self.pw_entry is not None:
+            self.pw_entry.set_text("")
+            self.pw_entry.grab_focus()
+
+    def _update_de_pill(self) -> None:
+        if self.de_pill_lbl is None:
+            return
+        s = self.selected_session
+        proto = "Wayland" if s.session_type == "wayland" else "X11"
+        self.de_pill_lbl.set_text(f"DE: {s.name}  ({proto})  ▾")
+
+    # ---- Categorized DE Selection Popover ----
+
+    def _build_de_popover(self) -> None:
+        from gi.repository import Gtk
+
+        pop = Gtk.Popover.new(self.de_pill_btn)
+        pop.get_style_context().add_class("lunar-pop")
+        pop.set_position(Gtk.PositionType.BOTTOM)
+        pop.set_size_request(380, -1)
+        self.de_popover = pop
+
+    def _populate_de_popover(self) -> None:
+        from gi.repository import Gtk
+
+        if self.de_popover is None:
+            return
+        for ch in self.de_popover.get_children():
+            self.de_popover.remove(ch)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_margin_top(6)
+        outer.set_margin_bottom(6)
+        outer.set_margin_start(6)
+        outer.set_margin_end(6)
+
+        hdr = Gtk.Label(label="Select Desktop Environment", xalign=0)
+        hdr.get_style_context().add_class("sess-name")
+        outer.pack_start(hdr, False, False, 0)
+
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        stack.set_transition_duration(120)
+
+        tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_buttons: dict[str, Gtk.Button] = {}
+
+        def _activate_tab(cat_name: str) -> None:
+            stack.set_visible_child_name(cat_name)
+            for cn, tb in tab_buttons.items():
+                ctx = tb.get_style_context()
+                ctx.remove_class("cat-tab")
+                ctx.remove_class("cat-tab-active")
+                ctx.add_class("cat-tab-active" if cn == cat_name else "cat-tab")
+
+        for cat_name, cat_sessions in self.grouped_sessions:
+            tbtn = Gtk.Button(label=f"{cat_name} ({len(cat_sessions)})")
+            tbtn.connect("clicked", lambda _b, cn=cat_name: _activate_tab(cn))
+            tab_buttons[cat_name] = tbtn
+            tab_bar.pack_start(tbtn, False, False, 0)
+
+            page_sc = Gtk.ScrolledWindow()
+            page_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            page_sc.set_propagate_natural_height(True)
+            page_sc.set_max_content_height(240)
+            page_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+            for s in cat_sessions:
+                is_cur = (s.key == self.selected_session.key and s.session_type == self.selected_session.session_type)
+                row_btn = Gtk.Button()
+                row_btn.get_style_context().add_class("sess-row-active" if is_cur else "sess-row")
+
+                rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                lcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                title_txt = ("✓  " if is_cur else "") + s.name
+                tlbl = Gtk.Label(label=title_txt, xalign=0)
+                tlbl.get_style_context().add_class("sess-name")
+                lcol.pack_start(tlbl, False, False, 0)
+                if s.comment:
+                    clbl = Gtk.Label(label=s.comment[:64], xalign=0)
+                    clbl.get_style_context().add_class("sess-comment")
+                    lcol.pack_start(clbl, False, False, 0)
+
+                badge = Gtk.Label(label="Wayland" if s.session_type == "wayland" else "X11")
+                badge.get_style_context().add_class("sess-badge")
+                badge.set_valign(Gtk.Align.CENTER)
+
+                rbox.pack_start(lcol, True, True, 0)
+                rbox.pack_end(badge, False, False, 0)
+                row_btn.add(rbox)
+                row_btn.connect("clicked", lambda _b, sess=s: self._on_session_picked(sess))
+                page_box.pack_start(row_btn, False, False, 0)
+
+            page_sc.add(page_box)
+            stack.add_named(page_sc, cat_name)
+
+        sw_tabs = Gtk.ScrolledWindow()
+        sw_tabs.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        sw_tabs.set_propagate_natural_height(True)
+        sw_tabs.add(tab_bar)
+
+        outer.pack_start(sw_tabs, False, False, 0)
+        outer.pack_start(stack, True, True, 0)
+        self.de_popover.add(outer)
+        outer.show_all()
+
+        # Default open tab to the currently selected session's category
+        if self.selected_session.category in tab_buttons:
+            _activate_tab(self.selected_session.category)
+        elif self.grouped_sessions:
+            _activate_tab(self.grouped_sessions[0][0])
+
+    def _on_open_de_menu(self, _btn: Any) -> None:
+        self._populate_de_popover()
+        if self.de_popover is not None:
+            self.de_popover.popup()
+
+    def _on_session_picked(self, sess: SessionEntry) -> None:
+        self.selected_session = sess
+        self.user_session_choice[self.selected_user.username] = sess
+        self._update_de_pill()
+        if self.de_popover is not None:
+            self.de_popover.popdown()
+        if self.pw_entry is not None:
+            self.pw_entry.grab_focus()
+
+    # ---- Power Menu ----
+
+    def _build_power_popover(self, parent_btn: Any) -> None:
+        from gi.repository import Gtk
+
+        pop = Gtk.Popover.new(parent_btn)
+        pop.get_style_context().add_class("lunar-pop")
+        pop.set_position(Gtk.PositionType.BOTTOM)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+
+        for action, label, danger in (
+            ("suspend", "⏾  Sleep", False),
+            ("reboot", "↻  Restart", False),
+            ("poweroff", "⏻  Shut Down", True),
+        ):
+            b = Gtk.Button(label=label)
+            b.get_style_context().add_class("power-item")
+            if danger:
+                b.get_style_context().add_class("power-danger")
+            b.connect("clicked", lambda _btn, act=action: self._trigger_power(act))
+            box.pack_start(b, False, False, 0)
+
+        pop.add(box)
+        box.show_all()
+        self.power_popover = pop
+
+    def _on_open_power_menu(self, _btn: Any) -> None:
+        if self.power_popover is not None:
+            self.power_popover.popup()
+
+    def _trigger_power(self, action: str) -> None:
+        if self.power_popover is not None:
+            self.power_popover.popdown()
+        if self.test_mode:
+            self._set_status(f"Preview mode: '{action}' power action simulated safely.", ok=True)
+            return
+        try:
+            if self.lightdm_mod is not None:
+                if action == "suspend" and self.lightdm_mod.get_can_suspend():
+                    self.lightdm_mod.suspend()
+                    return
+                if action == "reboot" and self.lightdm_mod.get_can_restart():
+                    self.lightdm_mod.restart()
+                    return
+                if action == "poweroff" and self.lightdm_mod.get_can_shutdown():
+                    self.lightdm_mod.shutdown()
+                    return
+            subprocess.Popen(["systemctl", action], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            self._set_status(f"Power action failed: {exc}", ok=False)
+
+    # ---- Keyboard Layout & Caps Lock & Clock ----
+
+    def _on_cycle_layout(self, _btn: Any) -> None:
+        if len(self.layouts) > 1:
+            self.layout_idx = (self.layout_idx + 1) % len(self.layouts)
+            next_lay = self.layouts[self.layout_idx]
+            subprocess.run(["setxkbmap", next_lay], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif self.lightdm_mod is not None:
+            try:
+                all_l = list(self.lightdm_mod.get_layouts() or [])
+                if all_l:
+                    cur = self.lightdm_mod.get_layout()
+                    cur_name = cur.get_name() if cur else ""
+                    idx = next((i for i, l in enumerate(all_l) if l.get_name() == cur_name), 0)
+                    nxt = all_l[(idx + 1) % len(all_l)]
+                    self.lightdm_mod.set_layout(nxt)
+                    self.layouts = [nxt.get_short_description() or nxt.get_name()]
+                    self.layout_idx = 0
+            except Exception:
+                pass
+        if self.layout_btn is not None:
+            self.layout_btn.set_label(f"⌨  {self.layouts[self.layout_idx].upper()}")
+
+    def _refresh_caps_lock(self) -> None:
+        from gi.repository import Gdk
+        if self.caps_badge is None:
+            return
+        try:
+            km = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+            if km and km.get_caps_lock_state():
+                self.caps_badge.show()
+            else:
+                self.caps_badge.hide()
+        except Exception:
+            self.caps_badge.hide()
+
+    def _on_key_event(self, _w: Any, ev: Any) -> bool:
+        from gi.repository import Gdk, GLib, Gtk
+
+        GLib.idle_add(self._refresh_caps_lock)
+        if self.test_mode and ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        return False
+
+    def _on_toggle_pw_visibility(self, entry: Any, _pos: Any, _ev: Any) -> None:
+        from gi.repository import Gtk
+        vis = not entry.get_visibility()
+        entry.set_visibility(vis)
+        entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.SECONDARY,
+            "view-conceal-symbolic" if vis else "view-reveal-symbolic",
+        )
+
+    def _update_clock(self) -> bool:
+        now = datetime.now()
+        if self.clock_lbl is not None:
+            fmt = "%I:%M %p" if self.cfg.clock_format == "12h" else "%H:%M"
+            self.clock_lbl.set_text(now.strftime(fmt))
+        if self.date_lbl is not None:
+            self.date_lbl.set_text(now.strftime("%a, %b %d"))
+        return True
+
+    # ---- Status / Error Display ----
+
+    def _set_status(self, msg: str, ok: bool = False) -> None:
+        if self.error_lbl is None:
+            return
+        ctx = self.error_lbl.get_style_context()
+        ctx.remove_class("err-label")
+        ctx.remove_class("ok-label")
+        ctx.add_class("ok-label" if ok else "err-label")
+        self.error_lbl.set_text(msg)
+        self.error_lbl.show()
+
+    def _clear_status(self) -> None:
+        if self.error_lbl is not None:
+            self.error_lbl.set_text("")
+            self.error_lbl.hide()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.authenticating = busy
+        if self.pw_entry is not None:
+            self.pw_entry.set_sensitive(not busy)
+        if self.login_btn is not None:
+            self.login_btn.set_sensitive(not busy)
+            self.login_btn.set_label("Signing in…" if busy else "Sign In")
+
+    # ---- Authentication (LightDM PAM + Preview Mode) ----
+
+    def _submit_login(self) -> None:
+        if self.authenticating or self.pw_entry is None:
+            return
+        pw = self.pw_entry.get_text()
+        self._clear_status()
+
+        if self.test_mode or self.greeter is None:
+            if not pw:
+                self._set_status("Preview mode: enter any password to test login feedback.", ok=False)
+                self.pw_entry.grab_focus()
+                return
+            self._set_status(
+                f"Preview OK: would sign in '{self.selected_user.username}' into "
+                f"'{self.selected_session.name}' ({self.selected_session.key}).",
+                ok=True,
+            )
+            self.pw_entry.set_text("")
+            self.pw_entry.grab_focus()
+            return
+
+        self.pending_password = pw
+        self._set_busy(True)
+        try:
+            if self.greeter.get_in_authentication():
+                self.greeter.cancel_authentication()
+            self.greeter.authenticate(self.selected_user.username)
+        except Exception as exc:
+            self._set_busy(False)
+            self._set_status(f"Authentication error: {exc}", ok=False)
+            self.pw_entry.grab_focus()
+
+    def _on_ldm_show_prompt(self, greeter: Any, _text: str, _prompt_type: Any) -> None:
+        try:
+            greeter.respond(self.pending_password)
+        except Exception as exc:
+            self._set_busy(False)
+            self._set_status(f"PAM prompt failed: {exc}", ok=False)
+        finally:
+            self.pending_password = ""
+
+    def _on_ldm_show_message(self, _greeter: Any, text: str, msg_type: Any) -> None:
+        if text:
+            is_err = (int(msg_type) != 0)
+            self._set_status(str(text), ok=not is_err)
+
+    def _on_ldm_auth_complete(self, greeter: Any) -> None:
+        self.pending_password = ""
+        if greeter.get_is_authenticated():
+            try:
+                ok = greeter.start_session_sync(self.selected_session.key)
+                if not ok:
+                    self._set_busy(False)
+                    self._set_status(f"Failed to start session '{self.selected_session.name}'.", ok=False)
+                    if self.pw_entry is not None:
+                        self.pw_entry.grab_focus()
+            except Exception as exc:
+                self._set_busy(False)
+                self._set_status(f"Session start error: {exc}", ok=False)
+                if self.pw_entry is not None:
+                    self.pw_entry.grab_focus()
+        else:
+            self._set_busy(False)
+            self._set_status("Incorrect password. Please try again.", ok=False)
+            if self.pw_entry is not None:
+                self.pw_entry.set_text("")
+                self.pw_entry.grab_focus()
+
+    def _on_ldm_autologin(self, greeter: Any) -> None:
+        try:
+            greeter.authenticate_autologin()
+        except Exception:
+            pass
+
+    def run(self) -> int:
+        from gi.repository import GLib, Gtk
+
+        self._apply_css()
+        self._build_windows()
+        GLib.timeout_add_seconds(1, self._update_clock)
+        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(Gtk.main_quit))
+        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(Gtk.main_quit))
+        Gtk.main()
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lunar Greeter — Dark glassmorphism LightDM greeter")
+    parser.add_argument("--test", "--preview", dest="test", action="store_true",
+                        help="Run safe standalone preview mode (Esc to close; does not start a session)")
+    parser.add_argument("--config", default=None, help="Path to greeter.conf")
+    parser.add_argument("--categories", default=None, help="Path to greeter-categories.ini")
+    parser.add_argument("--sessions-dir", action="append", default=[],
+                        help="Additional directory of .desktop session files to include (for testing)")
+    parser.add_argument("--unknown-de-mode", choices=["custom", "auto"], default=None,
+                        help="Override unknown_de_mode from greeter.conf")
+    parser.add_argument("--dump-json", action="store_true",
+                        help="Print discovered config, users, and categorized sessions as JSON and exit")
+    args = parser.parse_args(argv)
+
+    cfg = load_greeter_config(args.config)
+    if args.unknown_de_mode:
+        cfg.unknown_de_mode = args.unknown_de_mode
+    overrides = load_category_overrides(args.categories)
+    extra_dirs = [Path(p) for p in args.sessions_dir]
+
+    if args.dump_json:
+        users = discover_users(None)
+        sessions = discover_sessions(cfg, overrides, None, extra_dirs)
+        grouped = group_sessions_by_category(sessions)
+        print(json.dumps({
+            "config": dataclasses.asdict(cfg),
+            "users": [dataclasses.asdict(u) for u in users],
+            "categories": {cat: [dataclasses.asdict(s) for s in items] for cat, items in grouped},
+        }, indent=2))
+        return 0
+
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+
+    app = LunarGreeterApp(cfg, overrides, test_mode=args.test, extra_session_dirs=extra_dirs)
+    return app.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

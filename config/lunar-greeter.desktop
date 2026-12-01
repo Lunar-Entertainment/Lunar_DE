@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Lunar Greeter
+Comment=Fast native dark glassmorphism GTK3 LightDM greeter for Lunar DE
+Exec=/usr/bin/lunar-greeter
+Type=Application
+X-Ubuntu-Gettext-Domain=lunar-greeter

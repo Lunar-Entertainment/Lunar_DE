@@ -25,7 +25,7 @@ plugin, and live-reloads the running Lunar DE session.
 
 Options:
   --build [VERSION]     Build .deb packages first via scripts/build_deb.sh
-                        (defaults to latest version in dist/ or 1.1.2)
+                        (defaults to latest version in dist/ or 1.1.3)
   --rebuild-wallpapers  When used with --build, also rebuild wallpaper packs
   --push                Commit docs/ (APT repo & website) and push to origin
   --no-system-upgrade   Skip apt-get full-upgrade / autoremove / flatpak / snap
@@ -121,6 +121,8 @@ latest_deb_matching() {
 resolve_packages() {
     MAIN_DEB=""
     MAIN_VER=""
+    GREETER_DEB=""
+    GREETER_VER=""
     WP_DEBS=()
 
     local info
@@ -128,6 +130,13 @@ resolve_packages() {
     if [[ -n "${info}" ]]; then
         MAIN_DEB="$(printf '%s\n' "${info}" | sed -n '1p')"
         MAIN_VER="$(printf '%s\n' "${info}" | sed -n '2p')"
+    fi
+
+    local ginfo
+    ginfo="$(latest_deb_matching "${DIST_DIR}/lunar-greeter_*_all.deb" || true)"
+    if [[ -n "${ginfo}" ]]; then
+        GREETER_DEB="$(printf '%s\n' "${ginfo}" | sed -n '1p')"
+        GREETER_VER="$(printf '%s\n' "${ginfo}" | sed -n '2p')"
     fi
 
     local i wp_info wp_file
@@ -175,13 +184,16 @@ resolve_packages
 
 if [[ "${DO_BUILD}" -eq 1 || -z "${MAIN_DEB}" ]]; then
     if [[ -z "${BUILD_VERSION}" ]]; then
-        BUILD_VERSION="${MAIN_VER:-1.1.2}"
+        BUILD_VERSION="${MAIN_VER:-1.1.3}"
     fi
     log "Building Debian package(s) version ${BUILD_VERSION}..."
     if [[ "${REBUILD_WALLPAPERS}" -eq 1 ]]; then
         run_cmd "${ROOT_DIR}/scripts/build_deb.sh" "${BUILD_VERSION}"
     else
         run_cmd "${ROOT_DIR}/scripts/build_deb.sh" --no-wallpapers "${BUILD_VERSION}"
+    fi
+    if [[ -x "${ROOT_DIR}/scripts/build_greeter_deb.sh" ]]; then
+        run_cmd "${ROOT_DIR}/scripts/build_greeter_deb.sh" "${BUILD_VERSION}"
     fi
     if [[ "${DRY_RUN}" -eq 0 ]]; then
         resolve_packages
@@ -206,6 +218,9 @@ if [[ -z "${LUNAR_GPG_KEY}" ]]; then
 fi
 
 log "Resolved latest package: $(basename "${MAIN_DEB}") (version ${MAIN_VER})"
+if [[ -n "${GREETER_DEB}" ]]; then
+    log "Resolved optional greeter package: $(basename "${GREETER_DEB}") (version ${GREETER_VER})"
+fi
 for wp in ${WP_DEBS[@]+"${WP_DEBS[@]}"}; do
     log "Resolved wallpaper pack: $(basename "${wp}")"
 done
@@ -215,8 +230,15 @@ log "Using GPG key: ${LUNAR_GPG_KEY}"
 # 1. Update local APT repository (docs/apt)
 # ---------------------------------------------------------------------------
 log "Updating APT repository in ${APT_DIR}..."
+PUBLISH_DEBS=("${MAIN_DEB}")
+if [[ -n "${GREETER_DEB}" ]]; then
+    PUBLISH_DEBS+=("${GREETER_DEB}")
+fi
+for wp in ${WP_DEBS[@]+"${WP_DEBS[@]}"}; do
+    PUBLISH_DEBS+=("${wp}")
+done
 run_cmd env "LUNAR_GPG_KEY=${LUNAR_GPG_KEY}" \
-    "${ROOT_DIR}/scripts/publish_apt.sh" "${MAIN_DEB}" ${WP_DEBS[@]+"${WP_DEBS[@]}"}
+    "${ROOT_DIR}/scripts/publish_apt.sh" "${PUBLISH_DEBS[@]}"
 
 if [[ "${DO_PUSH}" -eq 1 ]]; then
     BRANCH="$(git -C "${ROOT_DIR}" branch --show-current 2>/dev/null || echo main)"
@@ -275,7 +297,12 @@ log "Refreshing APT package lists..."
 run_cmd sudo apt-get update
 
 log "Installing Lunar DE ${MAIN_VER} packages..."
-run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall ${WP_DEBS[@]+"${WP_DEBS[@]}"} "${MAIN_DEB}"
+INSTALL_DEBS=(${WP_DEBS[@]+"${WP_DEBS[@]}"} "${MAIN_DEB}")
+if [[ -n "${GREETER_DEB}" ]] && dpkg-query -W -f='${Status}\n' lunar-greeter 2>/dev/null | grep -q "install ok installed"; then
+    log "Upgrading already-installed optional lunar-greeter (${GREETER_VER})..."
+    INSTALL_DEBS+=("${GREETER_DEB}")
+fi
+run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall "${INSTALL_DEBS[@]}"
 
 if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]]; then
     log "Upgrading all system packages..."

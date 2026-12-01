@@ -1276,6 +1276,31 @@ class LunarSettingsWindow(Gtk.Window):
         card_clock.pack_start(self._switch_row("Show Date", "Display month and day next to time", "clock_show_date", False, True), False, False, 0)
         card_clock.pack_start(self._switch_row("Show Seconds", "Include seconds on panel clock", "clock_show_seconds", False, True), False, False, 0)
         wrap.pack_start(card_clock, False, False, 0)
+
+        card_grt, _ = self._make_card(
+            "Login Screen (Lunar Greeter)",
+            "Optional dark glassmorphism LightDM login screen with categorized DE picker (Lunar / Zorin / Custom). Config: /etc/lunar-de/greeter.conf",
+        )
+        grt_bin = resolve_lunar_tool("lunar-greeter")
+        grt_installed = Path("/usr/bin/lunar-greeter").exists() or Path(grt_bin).exists()
+        grt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        grt_info = Gtk.Label(
+            label=(
+                "Install optional package: sudo apt install lunar-greeter  •  Switch DM: sudo dpkg-reconfigure lightdm"
+                if not Path("/usr/share/xgreeters/lunar-greeter.desktop").exists()
+                else "Installed (/usr/share/xgreeters/lunar-greeter.desktop)  •  Switch DM: sudo dpkg-reconfigure lightdm"
+            ),
+            xalign=0,
+        )
+        grt_info.get_style_context().add_class("lunar-subtitle")
+        grt_info.set_line_wrap(True)
+        btn_prev_grt = Gtk.Button(label="Preview Login Screen")
+        btn_prev_grt.set_sensitive(grt_installed)
+        btn_prev_grt.connect("clicked", lambda *_: subprocess.Popen([grt_bin, "--test"], start_new_session=True))
+        grt_row.pack_start(grt_info, True, True, 0)
+        grt_row.pack_end(btn_prev_grt, False, False, 0)
+        card_grt.pack_start(grt_row, False, False, 2)
+        wrap.pack_start(card_grt, False, False, 0)
         return wrap
 
     def _on_layout_clicked(self, _btn: Gtk.Button, layout_id: str) -> None:

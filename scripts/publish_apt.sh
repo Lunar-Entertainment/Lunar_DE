@@ -12,6 +12,8 @@ if [[ $# -eq 0 ]]; then
         WP_DEB="$(ls -t "${ROOT_DIR}/dist"/lunar-de-wallpapers-${i}_*_all.deb 2>/dev/null | head -n1 || true)"
         [[ -n "${WP_DEB}" ]] && DEBS+=("${WP_DEB}")
     done
+    GREETER_DEB="$(ls -t "${ROOT_DIR}/dist"/lunar-greeter_*_all.deb 2>/dev/null | head -n1 || true)"
+    [[ -n "${GREETER_DEB}" ]] && DEBS+=("${GREETER_DEB}")
 else
     for arg in "$@"; do
         if [[ -d "${arg}" ]]; then
