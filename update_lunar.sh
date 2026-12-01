@@ -25,7 +25,7 @@ plugin, and live-reloads the running Lunar DE session.
 
 Options:
   --build [VERSION]     Build .deb packages first via scripts/build_deb.sh
-                        (defaults to latest version in dist/ or 1.1.3)
+                        (defaults to latest version in dist/ or 1.1.4)
   --rebuild-wallpapers  When used with --build, also rebuild wallpaper packs
   --push                Commit docs/ (APT repo & website) and push to origin
   --no-system-upgrade   Skip apt-get full-upgrade / autoremove / flatpak / snap
@@ -184,7 +184,7 @@ resolve_packages
 
 if [[ "${DO_BUILD}" -eq 1 || -z "${MAIN_DEB}" ]]; then
     if [[ -z "${BUILD_VERSION}" ]]; then
-        BUILD_VERSION="${MAIN_VER:-1.1.3}"
+        BUILD_VERSION="${MAIN_VER:-1.1.4}"
     fi
     log "Building Debian package(s) version ${BUILD_VERSION}..."
     if [[ "${REBUILD_WALLPAPERS}" -eq 1 ]]; then
@@ -283,7 +283,7 @@ else
 fi
 
 STALE_LOCAL=()
-for bin_name in lunar-wm lunar-panel lunar-notify luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview; do
+for bin_name in lunar-wm lunar-panel lunar-notify luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-greeter; do
     if [[ -e "/usr/local/bin/${bin_name}" ]]; then
         STALE_LOCAL+=("/usr/local/bin/${bin_name}")
     fi
@@ -332,14 +332,18 @@ log "Refreshing desktop databases and systemd units..."
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     run_cmd sudo update-desktop-database /usr/share/applications
     run_cmd sudo gtk-update-icon-cache -q /usr/share/icons/hicolor
+    run_cmd sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service
+    run_cmd sudo systemctl disable lunar-de-autoupdate.service
     run_cmd sudo systemctl daemon-reload
-    run_cmd sudo systemctl enable lunar-de-autoupdate.service
+    run_cmd sudo systemctl enable --now lunar-de-autoupdate.timer
 else
     command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && sudo gtk-update-icon-cache -q /usr/share/icons/hicolor || true
     if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service || true
+        sudo systemctl disable lunar-de-autoupdate.service >/dev/null 2>&1 || true
         sudo systemctl daemon-reload || true
-        sudo systemctl enable lunar-de-autoupdate.service || true
+        sudo systemctl enable --now lunar-de-autoupdate.timer || true
     fi
 fi
 

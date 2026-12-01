@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=What's New in Lunar DE
+Comment=View recent Lunar DE updates, features, and release highlights
+Exec=/usr/bin/lunar-whats-new
+Icon=lunar-de
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=update;changelog;release;notes;whats new;lunar;

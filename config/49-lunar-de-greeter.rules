@@ -1,0 +1,10 @@
+// Allow an active local desktop user to update Lunar Greeter settings,
+// their own AccountsService user avatar, and LightDM/GDM3 display manager choice
+// via /usr/bin/lunar-greeter-admin without repeated password prompts.
+polkit.addRule(function(action, subject) {
+  if (action.id === "org.lunar-de.greeter-admin" &&
+      subject.local && subject.active) {
+    return polkit.Result.YES;
+  }
+  return polkit.Result.NOT_HANDLED;
+});

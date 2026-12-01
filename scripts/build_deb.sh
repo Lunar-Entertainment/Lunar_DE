@@ -29,6 +29,7 @@ cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
 STAGE_DIR="$(mktemp -d)"
+chmod 0755 "${STAGE_DIR}"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 mkdir -p \
@@ -37,6 +38,7 @@ mkdir -p \
     "${STAGE_DIR}/usr/share/applications" \
     "${STAGE_DIR}/usr/share/xsessions" \
     "${STAGE_DIR}/usr/share/xdg-desktop-portal" \
+    "${STAGE_DIR}/usr/share/polkit-1/actions" \
     "${STAGE_DIR}/usr/share/polkit-1/rules.d" \
     "${STAGE_DIR}/usr/share/lunar-de/config" \
     "${STAGE_DIR}/usr/share/lunar-de/scripts" \
@@ -70,10 +72,13 @@ install -m 0755 "${ROOT_DIR}/scripts/lunar-tray-watcher" "${STAGE_DIR}/usr/bin/l
 install -m 0755 "${ROOT_DIR}/scripts/lunar-lock" "${STAGE_DIR}/usr/bin/lunar-lock"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-clip" "${STAGE_DIR}/usr/bin/lunar-clip"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-overview" "${STAGE_DIR}/usr/bin/lunar-overview"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-whats-new" "${STAGE_DIR}/usr/bin/lunar-whats-new"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-greeter-admin" "${STAGE_DIR}/usr/bin/lunar-greeter-admin"
 
 install -m 0644 "${ROOT_DIR}/config/lunar-displays.desktop" "${STAGE_DIR}/usr/share/applications/lunar-displays.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-settings.desktop" "${STAGE_DIR}/usr/share/applications/lunar-settings.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-terminal.desktop" "${STAGE_DIR}/usr/share/applications/lunar-terminal.desktop"
+install -m 0644 "${ROOT_DIR}/config/lunar-whats-new.desktop" "${STAGE_DIR}/usr/share/applications/lunar-whats-new.desktop"
 
 cat > "${STAGE_DIR}/usr/share/xsessions/lunar.desktop" <<'EOF'
 [Desktop Entry]
@@ -90,8 +95,14 @@ install -m 0644 "${ROOT_DIR}/config/picom.conf" "${STAGE_DIR}/usr/share/lunar-de
 install -m 0644 "${ROOT_DIR}/config/lunar-terminal-rc.sh" "${STAGE_DIR}/usr/share/lunar-de/config/lunar-terminal-rc.sh"
 install -m 0644 "${ROOT_DIR}/config/lunar-portals.conf" "${STAGE_DIR}/usr/share/xdg-desktop-portal/lunar-portals.conf"
 install -m 0644 "${ROOT_DIR}/config/49-lunar-de-autoupdate.rules" "${STAGE_DIR}/usr/share/polkit-1/rules.d/49-lunar-de-autoupdate.rules"
+install -m 0644 "${ROOT_DIR}/config/49-lunar-de-greeter.rules" "${STAGE_DIR}/usr/share/polkit-1/rules.d/49-lunar-de-greeter.rules"
+install -m 0644 "${ROOT_DIR}/config/org.lunar-de.greeter-admin.policy" "${STAGE_DIR}/usr/share/polkit-1/actions/org.lunar-de.greeter-admin.policy"
 install -m 0755 "${ROOT_DIR}/scripts/lunar_live.py" "${STAGE_DIR}/usr/share/lunar-de/scripts/lunar_live.py"
 install -m 0755 "${ROOT_DIR}/scripts/render_icons.py" "${STAGE_DIR}/usr/share/lunar-de/scripts/render_icons.py"
+if [[ -f "${ROOT_DIR}/docs/index.html" ]]; then
+    python3 "${ROOT_DIR}/scripts/lunar-whats-new" --from-html "${ROOT_DIR}/docs/index.html" --dump-json > "${STAGE_DIR}/usr/share/lunar-de/changelog.json"
+    chmod 0644 "${STAGE_DIR}/usr/share/lunar-de/changelog.json"
+fi
 
 mkdir -p "${DIST_DIR}"
 # Wallpapers are packaged into lunar-de-wallpapers-{1,2,3}_*_all.deb so code updates stay small
@@ -124,20 +135,33 @@ fi
 cat > "${STAGE_DIR}/etc/systemd/system/lunar-de-autoupdate.service" <<'EOF'
 [Unit]
 Description=Auto-update Lunar DE from GitHub Pages APT repository
-After=network-online.target
-Wants=network-online.target
-Before=display-manager.service
+After=display-manager.service multi-user.target
 
 [Service]
 Type=oneshot
+Nice=15
+IOSchedulingClass=idle
 TimeoutStartSec=180
 Environment=DEBIAN_FRONTEND=noninteractive
-ExecStart=/bin/sh -c 'if [ -f /etc/apt/sources.list.d/lunar-de.list ]; then apt-get update -o Dir::Etc::sourcelist="sources.list.d/lunar-de.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" && apt-get install -y --only-upgrade lunar-de; fi'
-
-[Install]
-WantedBy=multi-user.target
+ExecStart=/bin/sh -c 'if [ -f /etc/apt/sources.list.d/lunar-de.list ]; then PKGS="lunar-de"; dpkg-query -W -f="${Status}\n" lunar-greeter 2>/dev/null | grep -q "install ok installed" && PKGS="$PKGS lunar-greeter"; apt-get update -o Dir::Etc::sourcelist="sources.list.d/lunar-de.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" && apt-get install -y --only-upgrade $PKGS; fi'
 EOF
 chmod 0644 "${STAGE_DIR}/etc/systemd/system/lunar-de-autoupdate.service"
+
+cat > "${STAGE_DIR}/etc/systemd/system/lunar-de-autoupdate.timer" <<'EOF'
+[Unit]
+Description=Asynchronous post-boot auto-update timer for Lunar DE
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=6h
+RandomizedDelaySec=60s
+Persistent=true
+Unit=lunar-de-autoupdate.service
+
+[Install]
+WantedBy=timers.target
+EOF
+chmod 0644 "${STAGE_DIR}/etc/systemd/system/lunar-de-autoupdate.timer"
 
 INSTALLED_KB="$(du -sk "${STAGE_DIR}" | awk '{print $1}')"
 
@@ -174,8 +198,11 @@ cat > "${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
 #!/usr/bin/env bash
 set -e
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    # Remove legacy boot-blocking service symlink so display-manager starts immediately
+    rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service || true
+    systemctl disable lunar-de-autoupdate.service >/dev/null 2>&1 || true
     systemctl daemon-reload || true
-    systemctl enable lunar-de-autoupdate.service || true
+    systemctl enable --now lunar-de-autoupdate.timer || true
 fi
 
 if [[ -x /usr/bin/luna && -w /etc/shells ]]; then
@@ -218,7 +245,8 @@ cat > "${STAGE_DIR}/DEBIAN/prerm" <<'EOF'
 #!/usr/bin/env bash
 set -e
 if [[ "${1:-}" == "remove" ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    systemctl disable lunar-de-autoupdate.service || true
+    systemctl disable --now lunar-de-autoupdate.timer >/dev/null 2>&1 || true
+    systemctl disable lunar-de-autoupdate.service >/dev/null 2>&1 || true
 fi
 exit 0
 EOF

@@ -1087,10 +1087,64 @@ class LunarGreeterApp:
             Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
         )
 
+    def _ensure_left_ptr_cursor(self, display: Any) -> Any:
+        """Guarantee a visible standard left_ptr mouse cursor on X11 root & all greeter windows."""
+        from gi.repository import Gdk
+
+        # 1. Set X11 root window cursor directly via libX11 (XC_left_ptr = 68) + xsetroot fallback
+        try:
+            import ctypes
+            x11 = ctypes.CDLL("libX11.so.6")
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XCreateFontCursor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            x11.XCreateFontCursor.restype = ctypes.c_ulong
+            x11.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            dpy = x11.XOpenDisplay((os.environ.get("DISPLAY") or ":0").encode("utf-8"))
+            if dpy:
+                try:
+                    root = x11.XDefaultRootWindow(dpy)
+                    cur = x11.XCreateFontCursor(dpy, 68)  # XC_left_ptr
+                    x11.XDefineCursor(dpy, root, cur)
+                    x11.XFlush(dpy)
+                finally:
+                    x11.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+        try:
+            subprocess.Popen(
+                ["xsetroot", "-cursor_name", "left_ptr"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+        # 2. Create GDK left_ptr cursor and set it on the GDK root window
+        gdk_cursor = None
+        if display is not None:
+            try:
+                gdk_cursor = Gdk.Cursor.new_from_name(display, "left_ptr") or \
+                             Gdk.Cursor.new_from_name(display, "default") or \
+                             Gdk.Cursor.new_for_display(display, Gdk.CursorType.LEFT_PTR)
+                screen = display.get_default_screen()
+                if screen is not None and gdk_cursor is not None:
+                    rwin = screen.get_root_window()
+                    if rwin is not None:
+                        rwin.set_cursor(gdk_cursor)
+            except Exception:
+                gdk_cursor = None
+        return gdk_cursor
+
     def _build_windows(self) -> None:
         from gi.repository import Gdk, Gtk
 
         display = Gdk.Display.get_default()
+        gdk_cursor = self._ensure_left_ptr_cursor(display)
         n_mons = display.get_n_monitors() if display else 1
         primary_mon = display.get_primary_monitor() if display else None
 
@@ -1141,6 +1195,10 @@ class LunarGreeterApp:
 
             w.add(overlay)
             w.show_all()
+            if gdk_cursor is not None:
+                gwin = w.get_window()
+                if gwin is not None:
+                    gwin.set_cursor(gdk_cursor)
             if is_primary:
                 self._refresh_caps_lock()
             self.windows.append(w)

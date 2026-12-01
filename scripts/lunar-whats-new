@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""lunar-whats-new — Post-update 'System Updated! Here Is What Is New' glassmorphism popup for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def last_seen_path() -> Path:
+    return config_dir() / "last_seen_version"
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", "", raw)
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _parse_docs_changelog(html_path: Path) -> dict[str, Any]:
+    releases: list[dict[str, Any]] = []
+    try:
+        text = html_path.read_text(encoding="utf-8", errors="ignore")
+        pattern = re.compile(
+            r"<tr>\s*<td>\s*<strong>([^<]+)</strong>\s*</td>\s*<td>(.*?)</td>\s*</tr>",
+            re.S | re.I,
+        )
+        for m in pattern.finditer(text):
+            ver = _strip_html(m.group(1))
+            body_html = m.group(2)
+            summary = _strip_html(body_html)
+            # Split into clean readable highlights on major '<strong>Title</strong>:' sections or semicolons
+            bold_chunks = re.findall(r"<strong>([^<]+)</strong>\s*:\s*(.*?)(?=<strong>[^<]+</strong>\s*:|$)", body_html, re.S | re.I)
+            bullets: list[str] = []
+            if len(bold_chunks) >= 2:
+                for b_title, b_rest in bold_chunks:
+                    bt = _strip_html(b_title).rstrip(":")
+                    br = _strip_html(b_rest).strip(" .;,:")
+                    if bt and br:
+                        bullets.append(f"{bt}: {br}")
+                    elif bt:
+                        bullets.append(bt)
+            else:
+                parts = [p.strip(" .;") for p in re.split(r";\s+", summary) if p.strip(" .;")]
+                bullets = parts if len(parts) > 1 else [summary]
+            releases.append({
+                "version": ver,
+                "summary": summary,
+                "bullets": bullets[:10],
+            })
+    except OSError:
+        pass
+    latest_ver = releases[0]["version"].lstrip("vV") if releases else _detect_installed_version()
+    return {"version": latest_ver, "releases": releases[:12]}
+
+
+def _detect_installed_version() -> str:
+    try:
+        cp = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Version}\n", "lunar-de"],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except Exception:
+        pass
+    return "1.1.4"
+
+
+def load_changelog_data() -> dict[str, Any]:
+    candidates = [
+        Path("/usr/share/lunar-de/changelog.json"),
+        Path(__file__).resolve().parent.parent / "dist" / "changelog.json",
+    ]
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("releases"):
+                    return data
+            except Exception:
+                pass
+
+    docs_html = Path(__file__).resolve().parent.parent / "docs" / "index.html"
+    if docs_html.is_file():
+        return _parse_docs_changelog(docs_html)
+
+    ver = _detect_installed_version()
+    return {
+        "version": ver,
+        "releases": [{
+            "version": f"v{ver}",
+            "summary": "Lunar DE has been updated to the latest version.",
+            "bullets": ["Lunar DE system packages, desktop services, and tools are up to date."],
+        }],
+    }
+
+
+def _read_accent_hex() -> str:
+    presets = {
+        "sky": "#38bdf8",
+        "blue": "#3b82f6",
+        "indigo": "#818cf8",
+        "violet": "#a78bfa",
+        "emerald": "#34d399",
+        "rose": "#fb7185",
+        "amber": "#fbbf24",
+        "cyan": "#22d3ee",
+    }
+    p = config_dir() / "settings.ini"
+    if p.is_file():
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in ln and ln.split("=", 1)[0].strip().lower() == "accent_color":
+                    return presets.get(ln.split("=", 1)[1].strip().lower(), "#38bdf8")
+        except OSError:
+            pass
+    return "#38bdf8"
+
+
+def read_last_seen() -> str:
+    p = last_seen_path()
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8", errors="ignore").strip().lstrip("vV")
+    except OSError:
+        pass
+    return ""
+
+
+def write_last_seen(version: str) -> None:
+    p = last_seen_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+        tmp.write_text(version.lstrip("vV") + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _resolve_settings_bin() -> str:
+    here = Path(__file__).resolve().parent / "lunar-settings"
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which("lunar-settings") or "/usr/bin/lunar-settings"
+
+
+def show_window(data: dict[str, Any], updated_banner: bool) -> int:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    ver = str(data.get("version") or _detect_installed_version()).lstrip("vV")
+    releases = list(data.get("releases") or [])
+    accent = _read_accent_hex()
+
+    css = Gtk.CssProvider()
+    css.load_from_data(f"""
+        window {{
+            background-color: #0b101d;
+            color: #f8fafc;
+            font-family: "Inter", "Cantarell", "Sans", sans-serif;
+        }}
+        .wn-badge {{
+            background-color: rgba(56, 189, 248, 0.18);
+            border: 1px solid {accent};
+            border-radius: 999px;
+            color: {accent};
+            font-size: 11px;
+            font-weight: 800;
+            padding: 3px 12px;
+        }}
+        .wn-title {{
+            font-size: 21px;
+            font-weight: 800;
+            color: #f8fafc;
+        }}
+        .wn-sub {{
+            font-size: 12px;
+            color: #94a3b8;
+        }}
+        .wn-hero-card {{
+            background-color: #121a2d;
+            border: 1.5px solid {accent};
+            border-radius: 16px;
+            padding: 18px 20px;
+        }}
+        .wn-prev-card {{
+            background-color: #101726;
+            border: 1px solid #243047;
+            border-radius: 12px;
+            padding: 12px 16px;
+        }}
+        .wn-ver-hdr {{
+            font-size: 14px;
+            font-weight: 800;
+            color: #f1f5f9;
+        }}
+        .wn-bullet {{
+            font-size: 13px;
+            color: #e2e8f0;
+        }}
+        .wn-prev-body {{
+            font-size: 12px;
+            color: #94a3b8;
+        }}
+        button {{
+            background-image: none;
+            background-color: #1e293b;
+            color: #e2e8f0;
+            border: 1px solid #334155;
+            border-radius: 10px;
+            padding: 8px 16px;
+            font-size: 13px;
+            font-weight: 700;
+        }}
+        button:hover {{
+            background-color: #2c3c56;
+            border-color: {accent};
+        }}
+        .wn-primary {{
+            background-color: {accent};
+            color: #06101f;
+            border: none;
+        }}
+        .wn-primary:hover {{
+            opacity: 0.92;
+        }}
+    """.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+    )
+
+    win = Gtk.Window(title=f"What's New in Lunar DE v{ver}")
+    win.set_default_size(680, 540)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.set_resizable(True)
+
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+    outer.set_margin_top(22)
+    outer.set_margin_bottom(18)
+    outer.set_margin_start(24)
+    outer.set_margin_end(24)
+    win.add(outer)
+
+    # Header
+    hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    badge = Gtk.Label(label=f"☾  LUNAR DE v{ver}")
+    badge.get_style_context().add_class("wn-badge")
+    hdr_row.pack_start(badge, False, False, 0)
+    outer.pack_start(hdr_row, False, False, 0)
+
+    headline = (
+        f"System updated to v{ver}! Here is what is new"
+        if updated_banner
+        else f"What's New in Lunar DE v{ver}"
+    )
+    title_lbl = Gtk.Label(label=headline, xalign=0)
+    title_lbl.set_line_wrap(True)
+    title_lbl.get_style_context().add_class("wn-title")
+    outer.pack_start(title_lbl, False, False, 0)
+
+    sub_lbl = Gtk.Label(
+        label="Your desktop, services, and tools have been refreshed with the latest improvements.",
+        xalign=0,
+    )
+    sub_lbl.get_style_context().add_class("wn-sub")
+    outer.pack_start(sub_lbl, False, False, 0)
+
+    # Scrollable Release Highlights
+    sc = Gtk.ScrolledWindow()
+    sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    sc.add(body)
+    outer.pack_start(sc, True, True, 2)
+
+    if releases:
+        latest = releases[0]
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hero.get_style_context().add_class("wn-hero-card")
+        hv = Gtk.Label(label=f"Release {latest.get('version', f'v{ver}')} Highlights", xalign=0)
+        hv.get_style_context().add_class("wn-ver-hdr")
+        hero.pack_start(hv, False, False, 0)
+        for b in latest.get("bullets") or [latest.get("summary", "")]:
+            bl = Gtk.Label(label=f"•  {b}", xalign=0)
+            bl.set_line_wrap(True)
+            bl.set_max_width_chars(68)
+            bl.get_style_context().add_class("wn-bullet")
+            hero.pack_start(bl, False, False, 2)
+        body.pack_start(hero, False, False, 0)
+
+        if len(releases) > 1:
+            prev_hdr = Gtk.Label(label="Previous Releases", xalign=0)
+            prev_hdr.get_style_context().add_class("wn-sub")
+            prev_hdr.set_margin_top(6)
+            body.pack_start(prev_hdr, False, False, 0)
+            for rel in releases[1:8]:
+                pcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                pcard.get_style_context().add_class("wn-prev-card")
+                pv = Gtk.Label(label=str(rel.get("version", "")), xalign=0)
+                pv.get_style_context().add_class("wn-ver-hdr")
+                ps = Gtk.Label(label=str(rel.get("summary", "")), xalign=0)
+                ps.set_line_wrap(True)
+                ps.set_max_width_chars(72)
+                ps.get_style_context().add_class("wn-prev-body")
+                pcard.pack_start(pv, False, False, 0)
+                pcard.pack_start(ps, False, False, 0)
+                body.pack_start(pcard, False, False, 0)
+
+    # Footer Buttons
+    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    settings_btn = Gtk.Button(label="Open Lunar Settings")
+    settings_btn.connect(
+        "clicked",
+        lambda *_: (subprocess.Popen([_resolve_settings_bin()], start_new_session=True), Gtk.main_quit()),
+    )
+    ok_btn = Gtk.Button(label="Got It")
+    ok_btn.get_style_context().add_class("wn-primary")
+    ok_btn.connect("clicked", lambda *_: Gtk.main_quit())
+    foot.pack_start(settings_btn, False, False, 0)
+    foot.pack_end(ok_btn, False, False, 0)
+    outer.pack_end(foot, False, False, 0)
+
+    def _on_key(_w: Any, ev: Any) -> bool:
+        if ev.keyval in (Gdk.KEY_Escape, Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            Gtk.main_quit()
+            return True
+        return False
+
+    win.connect("key-press-event", _on_key)
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+
+    # Mark this version as seen once the window is presented
+    write_last_seen(ver)
+    win.show_all()
+    win.present()
+    Gtk.main()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="What's New in Lunar DE popup")
+    parser.add_argument("--check", action="store_true",
+                        help="Show only if installed lunar-de version differs from last_seen_version")
+    parser.add_argument("--updated", action="store_true",
+                        help="Force displaying the 'System updated!' banner")
+    parser.add_argument("--dump-json", action="store_true",
+                        help="Print parsed changelog JSON and exit")
+    parser.add_argument("--from-html", default="",
+                        help="Parse changelog directly from a docs/index.html file")
+    args = parser.parse_args(argv)
+
+    if args.from_html:
+        data = _parse_docs_changelog(Path(args.from_html))
+    else:
+        data = load_changelog_data()
+    if args.dump_json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    current_ver = str(data.get("version") or _detect_installed_version()).lstrip("vV")
+    last_seen = read_last_seen()
+    if args.check and last_seen == current_ver:
+        return 0
+
+    return show_window(data, updated_banner=(args.check or args.updated or (last_seen != current_ver)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

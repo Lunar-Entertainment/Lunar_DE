@@ -7,10 +7,13 @@ import argparse
 import ctypes
 import json
 import os
+import pwd
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1018,6 +1021,7 @@ class LunarSettingsWindow(Gtk.Window):
         pages = [
             ("appearance", "Appearance & Layouts", self._build_appearance_page()),
             ("wallpapers", "Wallpapers", self._build_wallpapers_page()),
+            ("login", "Login Screen", self._build_login_page()),
             ("desktop", "Desktop & Windows", self._build_desktop_page()),
             ("scripts", "Window Scripts", self._build_scripts_page()),
             ("displays", "Displays & Audio", self._build_displays_page()),
@@ -1049,6 +1053,12 @@ class LunarSettingsWindow(Gtk.Window):
             "wallpapers": "wallpapers",
             "wallpaper": "wallpapers",
             "wp": "wallpapers",
+            "login": "login",
+            "greeter": "login",
+            "lightdm": "login",
+            "gdm": "login",
+            "gdm3": "login",
+            "avatar": "login",
             "desktop": "desktop",
             "windows": "desktop",
             "rules": "desktop",
@@ -1278,27 +1288,21 @@ class LunarSettingsWindow(Gtk.Window):
         wrap.pack_start(card_clock, False, False, 0)
 
         card_grt, _ = self._make_card(
-            "Login Screen (Lunar Greeter)",
-            "Optional dark glassmorphism LightDM login screen with categorized DE picker (Lunar / Zorin / Custom). Config: /etc/lunar-de/greeter.conf",
+            "Login Screen & Account Avatar",
+            "Configure Lunar Greeter background, glass blur, theme, profile picture, and switch between LightDM & GDM3.",
         )
-        grt_bin = resolve_lunar_tool("lunar-greeter")
-        grt_installed = Path("/usr/bin/lunar-greeter").exists() or Path(grt_bin).exists()
         grt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         grt_info = Gtk.Label(
-            label=(
-                "Install optional package: sudo apt install lunar-greeter  •  Switch DM: sudo dpkg-reconfigure lightdm"
-                if not Path("/usr/share/xgreeters/lunar-greeter.desktop").exists()
-                else "Installed (/usr/share/xgreeters/lunar-greeter.desktop)  •  Switch DM: sudo dpkg-reconfigure lightdm"
-            ),
+            label="Manage all login screen settings in the dedicated Login Screen tab.",
             xalign=0,
         )
         grt_info.get_style_context().add_class("lunar-subtitle")
         grt_info.set_line_wrap(True)
-        btn_prev_grt = Gtk.Button(label="Preview Login Screen")
-        btn_prev_grt.set_sensitive(grt_installed)
-        btn_prev_grt.connect("clicked", lambda *_: subprocess.Popen([grt_bin, "--test"], start_new_session=True))
+        btn_open_login = Gtk.Button(label="Open Login Screen Settings")
+        btn_open_login.get_style_context().add_class("suggested-action")
+        btn_open_login.connect("clicked", lambda *_: self.stack.set_visible_child_name("login"))
         grt_row.pack_start(grt_info, True, True, 0)
-        grt_row.pack_end(btn_prev_grt, False, False, 0)
+        grt_row.pack_end(btn_open_login, False, False, 0)
         card_grt.pack_start(grt_row, False, False, 2)
         wrap.pack_start(card_grt, False, False, 0)
         return wrap
@@ -1695,6 +1699,591 @@ class LunarSettingsWindow(Gtk.Window):
         self.wp_cycle_switch.set_active(False)
         self.syncing_ui = False
         self._apply_wallpaper_value(path_str)
+
+    # ------------------------------------------------------------------
+    # Page 2b: Login Screen (Lunar Greeter, Avatar & Display Manager)
+    # ------------------------------------------------------------------
+
+    def _read_greeter_conf(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "wallpaper": "sync",
+            "accent_color": "sky",
+            "blur_radius": 14,
+            "dim_opacity": 0.46,
+            "card_opacity": 0.84,
+            "clock_format": "24h",
+            "unknown_de_mode": "custom",
+            "allow_power_actions": True,
+        }
+        candidates = [
+            Path("/etc/lunar-de/greeter.conf"),
+            Path(__file__).resolve().parent.parent / "config" / "lunar-greeter.conf",
+        ]
+        for path in candidates:
+            try:
+                if not path.is_file():
+                    continue
+                for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#") or line.startswith(";") or line.startswith("["):
+                        continue
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip().lower()
+                    v = v.strip()
+                    if k == "wallpaper":
+                        cfg["wallpaper"] = v or "sync"
+                    elif k == "accent_color":
+                        cfg["accent_color"] = v.lower() or "sky"
+                    elif k == "blur_radius":
+                        try:
+                            cfg["blur_radius"] = max(0, min(48, int(float(v))))
+                        except ValueError:
+                            pass
+                    elif k == "dim_opacity":
+                        try:
+                            cfg["dim_opacity"] = max(0.0, min(0.90, float(v)))
+                        except ValueError:
+                            pass
+                    elif k == "card_opacity":
+                        try:
+                            cfg["card_opacity"] = max(0.35, min(0.98, float(v)))
+                        except ValueError:
+                            pass
+                    elif k == "clock_format":
+                        cfg["clock_format"] = "12h" if v.lower() in ("12", "12h") else "24h"
+                    elif k == "unknown_de_mode":
+                        cfg["unknown_de_mode"] = "auto" if v.lower() == "auto" else "custom"
+                    elif k == "allow_power_actions":
+                        cfg["allow_power_actions"] = v.lower() not in ("0", "false", "no", "off")
+                break
+            except OSError:
+                continue
+        return cfg
+
+    def _query_greeter_admin_status(self) -> dict[str, Any]:
+        tool = "/usr/bin/lunar-greeter-admin"
+        if not os.path.exists(tool):
+            tool = script_tool_path("lunar-greeter-admin")
+        try:
+            cp = subprocess.run([tool, "status"], capture_output=True, text=True, check=False, timeout=2.5)
+            if cp.returncode == 0 and cp.stdout.strip():
+                data = json.loads(cp.stdout.strip())
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {
+            "current_dm": "unknown",
+            "lightdm_installed": os.path.exists("/usr/sbin/lightdm"),
+            "gdm3_installed": os.path.exists("/usr/sbin/gdm3"),
+            "greeter_installed": os.path.exists("/usr/share/xgreeters/lunar-greeter.desktop"),
+            "config_path": "/etc/lunar-de/greeter.conf",
+        }
+
+    def _run_greeter_admin_async(
+        self,
+        args: list[str],
+        on_done: Any,
+        cleanup_paths: list[str] | None = None,
+    ) -> None:
+        def _worker() -> None:
+            admin_bin = "/usr/bin/lunar-greeter-admin"
+            if not os.path.exists(admin_bin):
+                admin_bin = script_tool_path("lunar-greeter-admin")
+            if os.geteuid() == 0:
+                cmd = [admin_bin, *args]
+            else:
+                cmd = ["pkexec", admin_bin, *args]
+            ok = False
+            msg = ""
+            payload: dict[str, Any] = {}
+            try:
+                cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+                raw = (cp.stdout or "").strip()
+                if raw:
+                    try:
+                        parsed = json.loads(raw.splitlines()[-1])
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                    except Exception:
+                        pass
+                if cp.returncode == 0 and payload.get("ok", True):
+                    ok = True
+                else:
+                    msg = str(payload.get("error") or (cp.stderr or "").strip() or f"Command exited with code {cp.returncode}")
+            except Exception as exc:
+                msg = str(exc)
+            finally:
+                for p in (cleanup_paths or []):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+            GLib.idle_add(on_done, ok, msg, payload)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _current_avatar_pixbuf(self, username: str, size: int = 72) -> GdkPixbuf.Pixbuf | None:
+        candidates = [
+            Path.home() / ".face",
+            Path("/var/lib/AccountsService/icons") / username,
+        ]
+        for p in candidates:
+            try:
+                if not p.is_file():
+                    continue
+                pb = GdkPixbuf.Pixbuf.new_from_file(str(p))
+                if pb is None:
+                    continue
+                pw, ph = pb.get_width(), pb.get_height()
+                if pw <= 0 or ph <= 0:
+                    continue
+                scale = max(size / float(pw), size / float(ph))
+                nw = max(size, int(round(pw * scale)))
+                nh = max(size, int(round(ph * scale)))
+                scaled = pb.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+                if scaled is None:
+                    continue
+                x0 = max(0, (nw - size) // 2)
+                y0 = max(0, (nh - size) // 2)
+                return scaled.new_subpixbuf(x0, y0, size, size)
+            except Exception:
+                continue
+        return None
+
+    def _build_login_page(self) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        username = pwd.getpwuid(os.getuid()).pw_name
+        full_name = (pwd.getpwuid(os.getuid()).pw_gecos.split(",", 1)[0].strip() or username)
+        cfg = self._read_greeter_conf()
+        status = self._query_greeter_admin_status()
+
+        # --------------------------------------------------------------
+        # Card 1: Display Manager / Login Screen Switcher
+        # --------------------------------------------------------------
+        card_dm, _ = self._make_card(
+            "Display Manager / Login Screen Switcher",
+            "Choose between Lunar Greeter (LightDM) and Zorin / GNOME (GDM3). Changes take effect on your next reboot or logout.",
+        )
+        self.login_dm_status_lbl = Gtk.Label(xalign=0)
+        self.login_dm_status_lbl.set_line_wrap(True)
+        self.login_dm_status_lbl.get_style_context().add_class("lunar-subtitle")
+        card_dm.pack_start(self.login_dm_status_lbl, False, False, 0)
+
+        dm_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.btn_dm_lightdm = Gtk.Button(label="Use Lunar Greeter (LightDM)")
+        self.btn_dm_gdm3 = Gtk.Button(label="Use Zorin / GNOME (GDM3)")
+        grt_bin = resolve_lunar_tool("lunar-greeter")
+        btn_prev_grt = Gtk.Button(label="Preview Lunar Greeter")
+        btn_prev_grt.set_sensitive(Path("/usr/bin/lunar-greeter").exists() or Path(grt_bin).exists())
+        btn_prev_grt.connect("clicked", lambda *_: subprocess.Popen([grt_bin, "--test"], start_new_session=True))
+
+        dm_btn_row.pack_start(self.btn_dm_lightdm, False, False, 0)
+        dm_btn_row.pack_start(self.btn_dm_gdm3, False, False, 0)
+        dm_btn_row.pack_end(btn_prev_grt, False, False, 0)
+        card_dm.pack_start(dm_btn_row, False, False, 4)
+
+        def _refresh_dm_ui(st: dict[str, Any], note: str = "") -> None:
+            cur = str(st.get("current_dm", "unknown"))
+            has_ldm = bool(st.get("lightdm_installed"))
+            has_gdm = bool(st.get("gdm3_installed"))
+            has_grt = bool(st.get("greeter_installed"))
+            cur_txt = (
+                "Lunar Greeter (LightDM)"
+                if cur == "lightdm"
+                else ("Zorin / GNOME (GDM3)" if cur == "gdm3" else f"Other / Unknown ({cur})")
+            )
+            grt_txt = "Installed" if has_grt else "Not installed (sudo apt install lunar-greeter)"
+            summary = f"Active Login Screen: {cur_txt}  •  lunar-greeter package: {grt_txt}"
+            if note:
+                summary += f"\n{note}"
+            self.login_dm_status_lbl.set_text(summary)
+
+            self.btn_dm_lightdm.set_sensitive(has_ldm)
+            self.btn_dm_gdm3.set_sensitive(has_gdm)
+            for b, active in ((self.btn_dm_lightdm, cur == "lightdm"), (self.btn_dm_gdm3, cur == "gdm3")):
+                ctx = b.get_style_context()
+                if active:
+                    ctx.add_class("suggested-action")
+                else:
+                    ctx.remove_class("suggested-action")
+
+        def _switch_dm(target_dm: str) -> None:
+            self.btn_dm_lightdm.set_sensitive(False)
+            self.btn_dm_gdm3.set_sensitive(False)
+            self.login_dm_status_lbl.set_text(f"Switching display manager to {target_dm}...")
+
+            def _done(ok: bool, err: str, _payload: dict[str, Any]) -> None:
+                fresh = self._query_greeter_admin_status()
+                if ok:
+                    label = "Lunar Greeter (LightDM)" if target_dm == "lightdm" else "Zorin / GNOME (GDM3)"
+                    _refresh_dm_ui(fresh, f"Saved! {label} will be used on your next reboot.")
+                else:
+                    _refresh_dm_ui(fresh, f"Failed to switch display manager: {err}")
+
+            self._run_greeter_admin_async(["set-dm", target_dm], _done)
+
+        self.btn_dm_lightdm.connect("clicked", lambda *_: _switch_dm("lightdm"))
+        self.btn_dm_gdm3.connect("clicked", lambda *_: _switch_dm("gdm3"))
+        _refresh_dm_ui(status)
+        wrap.pack_start(card_dm, False, False, 0)
+
+        # --------------------------------------------------------------
+        # Card 2: User Account Icon (Avatar)
+        # --------------------------------------------------------------
+        card_av, _ = self._make_card(
+            "User Account Icon (Profile Picture)",
+            f"Saves to ~/.face and /var/lib/AccountsService/icons/{username} so Lunar Greeter and system apps display it immediately.",
+        )
+        av_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self._login_avatar_pb: GdkPixbuf.Pixbuf | None = self._current_avatar_pixbuf(username, 72)
+
+        av_area = Gtk.DrawingArea()
+        av_area.set_size_request(76, 76)
+
+        def _draw_avatar(_w: Gtk.Widget, cr: cairo.Context) -> bool:
+            cx, cy, rad = 38.0, 38.0, 34.0
+            pb = self._login_avatar_pb
+            if pb is not None:
+                cr.save()
+                cr.arc(cx, cy, rad, 0.0, 6.2831853)
+                cr.clip()
+                Gdk.cairo_set_source_pixbuf(cr, pb, cx - 36.0, cy - 36.0)
+                cr.paint()
+                cr.restore()
+            else:
+                cr.arc(cx, cy, rad, 0.0, 6.2831853)
+                cr.set_source_rgba(0.11, 0.16, 0.24, 1.0)
+                cr.fill()
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(26.0)
+                ch = (full_name[:1] or username[:1] or "L").upper()
+                ext = cr.text_extents(ch)
+                cr.set_source_rgba(0.88, 0.94, 1.0, 0.95)
+                cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
+                cr.show_text(ch)
+            cr.arc(cx, cy, rad, 0.0, 6.2831853)
+            cr.set_source_rgba(0.22, 0.74, 0.97, 0.85)
+            cr.set_line_width(2.0)
+            cr.stroke()
+            return False
+
+        av_area.connect("draw", _draw_avatar)
+
+        av_right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        av_user_lbl = Gtk.Label(xalign=0)
+        av_user_lbl.set_markup(f"<b>{GLib.markup_escape_text(full_name)}</b>  <span alpha='65%'>({GLib.markup_escape_text(username)})</span>")
+        av_status_lbl = Gtk.Label(
+            label="Custom profile picture active" if self._login_avatar_pb is not None else "Using monogram fallback",
+            xalign=0,
+        )
+        av_status_lbl.get_style_context().add_class("lunar-subtitle")
+        av_status_lbl.set_line_wrap(True)
+
+        av_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_pick_av = Gtk.Button(label="Choose Profile Picture…")
+        btn_pick_av.get_style_context().add_class("suggested-action")
+        btn_reset_av = Gtk.Button(label="Reset to Monogram")
+        av_btns.pack_start(btn_pick_av, False, False, 0)
+        av_btns.pack_start(btn_reset_av, False, False, 0)
+
+        av_right.pack_start(av_user_lbl, False, False, 0)
+        av_right.pack_start(av_status_lbl, False, False, 0)
+        av_right.pack_start(av_btns, False, False, 2)
+        av_row.pack_start(av_area, False, False, 0)
+        av_row.pack_start(av_right, True, True, 0)
+        card_av.pack_start(av_row, False, False, 2)
+
+        def _apply_avatar(img_arg: str) -> None:
+            btn_pick_av.set_sensitive(False)
+            btn_reset_av.set_sensitive(False)
+            av_status_lbl.set_text("Updating profile picture...")
+
+            def _done(ok: bool, err: str, _payload: dict[str, Any]) -> None:
+                btn_pick_av.set_sensitive(True)
+                btn_reset_av.set_sensitive(True)
+                self._login_avatar_pb = self._current_avatar_pixbuf(username, 72)
+                av_area.queue_draw()
+                if ok:
+                    av_status_lbl.set_text(
+                        "Reset to monogram fallback."
+                        if img_arg == "--reset"
+                        else f"Updated ~/.face and /var/lib/AccountsService/icons/{username}."
+                    )
+                else:
+                    av_status_lbl.set_text(f"Failed to update avatar: {err}")
+
+            self._run_greeter_admin_async(["set-avatar", username, img_arg], _done)
+
+        def _on_pick_avatar(_btn: Gtk.Button) -> None:
+            dlg = Gtk.FileChooserDialog(
+                title="Choose Profile Picture",
+                parent=self,
+                action=Gtk.FileChooserAction.OPEN,
+            )
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Use Picture", Gtk.ResponseType.OK)
+            flt = Gtk.FileFilter()
+            flt.set_name("Images (PNG, JPEG, WebP)")
+            for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.PNG", "*.JPG", "*.JPEG"):
+                flt.add_pattern(pat)
+            dlg.add_filter(flt)
+            resp = dlg.run()
+            chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if chosen:
+                _apply_avatar(chosen)
+
+        btn_pick_av.connect("clicked", _on_pick_avatar)
+        btn_reset_av.connect("clicked", lambda *_: _apply_avatar("--reset"))
+        wrap.pack_start(card_av, False, False, 0)
+
+        # --------------------------------------------------------------
+        # Card 3: Login Background & Theme (/etc/lunar-de/greeter.conf)
+        # --------------------------------------------------------------
+        card_bg, _ = self._make_card(
+            "Login Background & Theme",
+            "Saved to /etc/lunar-de/greeter.conf (custom user images are copied automatically so LightDM can read them).",
+        )
+
+        selected_wp = {"value": str(cfg.get("wallpaper", "sync"))}
+
+        # Sync with desktop wallpaper toggle
+        sync_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        sync_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        sync_t = Gtk.Label(xalign=0)
+        sync_t.set_markup("<b>Sync with Desktop Wallpaper</b>")
+        sync_s = Gtk.Label(label="Automatically mirror your active Lunar DE desktop wallpaper on the login screen.", xalign=0)
+        sync_s.get_style_context().add_class("lunar-subtitle")
+        sync_s.set_line_wrap(True)
+        sync_txt.pack_start(sync_t, False, False, 0)
+        sync_txt.pack_start(sync_s, False, False, 0)
+        sw_sync_wp = Gtk.Switch()
+        sw_sync_wp.set_valign(Gtk.Align.CENTER)
+        sw_sync_wp.set_active(selected_wp["value"].lower() == "sync")
+        sync_row.pack_start(sync_txt, True, True, 0)
+        sync_row.pack_end(sw_sync_wp, False, False, 0)
+        card_bg.pack_start(sync_row, False, False, 2)
+
+        # Bundled wallpaper combo + custom image chooser
+        wp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        wp_lbl = Gtk.Label(label="Wallpaper Image", xalign=0)
+        wp_combo = Gtk.ComboBoxText()
+        bundled_paths = collect_wallpaper_paths()
+        # Prefer system /usr/share path if a bundled file exists in both repo and /usr/share
+        norm_wps: list[Path] = []
+        for p in bundled_paths:
+            sys_equiv = Path("/usr/share/lunar-de/assets/wallpapers") / p.name
+            norm_wps.append(sys_equiv if sys_equiv.is_file() else p)
+        wp_combo.append("__none__", "— Select Bundled Lunar Wallpaper —")
+        matched_bundled = False
+        for p in norm_wps:
+            nice = p.stem.replace("_", " ").replace("-", " ").title()
+            wp_combo.append(str(p), nice)
+            if str(p) == selected_wp["value"]:
+                matched_bundled = True
+        wp_combo.set_active_id(selected_wp["value"] if matched_bundled else "__none__")
+
+        btn_custom_wp = Gtk.Button(label="Choose Custom Image…")
+        wp_row.pack_start(wp_lbl, False, False, 0)
+        wp_row.pack_start(wp_combo, True, True, 0)
+        wp_row.pack_end(btn_custom_wp, False, False, 0)
+        card_bg.pack_start(wp_row, False, False, 2)
+
+        wp_cur_lbl = Gtk.Label(xalign=0)
+        wp_cur_lbl.get_style_context().add_class("lunar-subtitle")
+        wp_cur_lbl.set_line_wrap(True)
+        card_bg.pack_start(wp_cur_lbl, False, False, 0)
+
+        def _update_wp_label() -> None:
+            v = selected_wp["value"]
+            if sw_sync_wp.get_active() or v.lower() == "sync":
+                wp_cur_lbl.set_text("Selected background: Sync with Desktop Wallpaper")
+            else:
+                wp_cur_lbl.set_text(f"Selected background: {v}")
+
+        def _on_sync_toggled(sw: Gtk.Switch, _pspec: Any) -> None:
+            if sw.get_active():
+                selected_wp["value"] = "sync"
+            elif selected_wp["value"].lower() == "sync":
+                cid = wp_combo.get_active_id()
+                if cid and cid != "__none__":
+                    selected_wp["value"] = cid
+                elif norm_wps:
+                    selected_wp["value"] = str(norm_wps[0])
+                    wp_combo.set_active_id(str(norm_wps[0]))
+            _update_wp_label()
+
+        def _on_bundled_changed(cb: Gtk.ComboBoxText) -> None:
+            cid = cb.get_active_id()
+            if cid and cid != "__none__":
+                selected_wp["value"] = cid
+                if sw_sync_wp.get_active():
+                    sw_sync_wp.set_active(False)
+                _update_wp_label()
+
+        def _on_pick_custom_wp(_btn: Gtk.Button) -> None:
+            dlg = Gtk.FileChooserDialog(
+                title="Choose Login Screen Wallpaper",
+                parent=self,
+                action=Gtk.FileChooserAction.OPEN,
+            )
+            dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.OK)
+            flt = Gtk.FileFilter()
+            flt.set_name("Images (PNG, JPEG, WebP)")
+            for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.PNG", "*.JPG", "*.JPEG"):
+                flt.add_pattern(pat)
+            dlg.add_filter(flt)
+            resp = dlg.run()
+            chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if chosen:
+                selected_wp["value"] = chosen
+                wp_combo.set_active_id("__none__")
+                if sw_sync_wp.get_active():
+                    sw_sync_wp.set_active(False)
+                _update_wp_label()
+
+        sw_sync_wp.connect("notify::active", _on_sync_toggled)
+        wp_combo.connect("changed", _on_bundled_changed)
+        btn_custom_wp.connect("clicked", _on_pick_custom_wp)
+        _update_wp_label()
+
+        # Accent color
+        acc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        acc_row.pack_start(Gtk.Label(label="Accent Color", xalign=0), True, True, 0)
+        acc_combo = Gtk.ComboBoxText()
+        cur_acc = str(cfg.get("accent_color", "sky")).lower()
+        known_accs = [a[0] for a in ACCENTS]
+        for aid, alabel, pri_hex, _ in ACCENTS:
+            acc_combo.append(aid, f"{alabel} ({pri_hex})")
+        if cur_acc not in known_accs and cur_acc.startswith("#"):
+            acc_combo.append(cur_acc, f"Custom ({cur_acc})")
+        acc_combo.set_active_id(cur_acc if (cur_acc in known_accs or cur_acc.startswith("#")) else "sky")
+        acc_row.pack_end(acc_combo, False, False, 0)
+        card_bg.pack_start(acc_row, False, False, 2)
+
+        # Blur radius slider (0..48)
+        blur_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        blur_row.pack_start(Gtk.Label(label="Background Blur Radius (px)", xalign=0), False, False, 0)
+        blur_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 48, 1)
+        blur_scale.set_digits(0)
+        blur_scale.set_value(int(cfg.get("blur_radius", 14)))
+        blur_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        blur_row.pack_start(blur_scale, True, True, 0)
+        card_bg.pack_start(blur_row, False, False, 2)
+
+        # Dim opacity slider (0..90%)
+        dim_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        dim_row.pack_start(Gtk.Label(label="Backdrop Dim Opacity (%)", xalign=0), False, False, 0)
+        dim_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 90, 1)
+        dim_scale.set_digits(0)
+        dim_scale.set_value(int(round(float(cfg.get("dim_opacity", 0.46)) * 100)))
+        dim_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        dim_row.pack_start(dim_scale, True, True, 0)
+        card_bg.pack_start(dim_row, False, False, 2)
+
+        # Card opacity slider (35..98%)
+        card_op_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        card_op_row.pack_start(Gtk.Label(label="Login Card Glass Opacity (%)", xalign=0), False, False, 0)
+        card_op_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 35, 98, 1)
+        card_op_scale.set_digits(0)
+        card_op_scale.set_value(int(round(float(cfg.get("card_opacity", 0.84)) * 100)))
+        card_op_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        card_op_row.pack_start(card_op_scale, True, True, 0)
+        card_bg.pack_start(card_op_row, False, False, 2)
+
+        # Clock format
+        clk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        clk_row.pack_start(Gtk.Label(label="Top Bar Clock Format", xalign=0), True, True, 0)
+        clk_combo = Gtk.ComboBoxText()
+        clk_combo.append("24h", "24-Hour (19:30)")
+        clk_combo.append("12h", "12-Hour (7:30 PM)")
+        clk_combo.set_active_id("12h" if cfg.get("clock_format") == "12h" else "24h")
+        clk_row.pack_end(clk_combo, False, False, 0)
+        card_bg.pack_start(clk_row, False, False, 2)
+
+        # Power actions toggle
+        pwr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        pwr_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        pwr_t = Gtk.Label(xalign=0)
+        pwr_t.set_markup("<b>Show Power Buttons</b>")
+        pwr_s = Gtk.Label(label="Allow Sleep, Restart, and Shut Down directly from the login screen top bar.", xalign=0)
+        pwr_s.get_style_context().add_class("lunar-subtitle")
+        pwr_txt.pack_start(pwr_t, False, False, 0)
+        pwr_txt.pack_start(pwr_s, False, False, 0)
+        sw_pwr = Gtk.Switch()
+        sw_pwr.set_valign(Gtk.Align.CENTER)
+        sw_pwr.set_active(bool(cfg.get("allow_power_actions", True)))
+        pwr_row.pack_start(pwr_txt, True, True, 0)
+        pwr_row.pack_end(sw_pwr, False, False, 0)
+        card_bg.pack_start(pwr_row, False, False, 2)
+
+        # Unknown DE grouping mode
+        unk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        unk_row.pack_start(Gtk.Label(label="Other Desktop Sessions Grouping", xalign=0), True, True, 0)
+        unk_combo = Gtk.ComboBoxText()
+        unk_combo.append("custom", "Custom Tab (Group all other DEs together)")
+        unk_combo.append("auto", "Auto Headers (Create tabs from DesktopNames)")
+        unk_combo.set_active_id("auto" if cfg.get("unknown_de_mode") == "auto" else "custom")
+        unk_row.pack_end(unk_combo, False, False, 0)
+        card_bg.pack_start(unk_row, False, False, 2)
+
+        # Save bar + status
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_save_grt = Gtk.Button(label="Save Login Screen Settings")
+        btn_save_grt.get_style_context().add_class("suggested-action")
+        grt_save_status = Gtk.Label(label="", xalign=0)
+        grt_save_status.get_style_context().add_class("lunar-subtitle")
+        grt_save_status.set_line_wrap(True)
+        save_row.pack_start(btn_save_grt, False, False, 0)
+        save_row.pack_start(grt_save_status, True, True, 0)
+        card_bg.pack_start(save_row, False, False, 6)
+
+        def _on_save_greeter(_btn: Gtk.Button) -> None:
+            btn_save_grt.set_sensitive(False)
+            grt_save_status.set_text("Saving /etc/lunar-de/greeter.conf...")
+            desk_wp = ""
+            wp_file = config_dir() / "wallpaper"
+            if wp_file.is_file():
+                raw_wp = wp_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw_wp and raw_wp != "CYCLE_ALL" and Path(raw_wp).is_file():
+                    desk_wp = raw_wp
+            payload = {
+                "wallpaper": "sync" if sw_sync_wp.get_active() else selected_wp["value"],
+                "desktop_wallpaper": desk_wp,
+                "accent_color": acc_combo.get_active_id() or "sky",
+                "blur_radius": int(round(blur_scale.get_value())),
+                "dim_opacity": round(dim_scale.get_value() / 100.0, 2),
+                "card_opacity": round(card_op_scale.get_value() / 100.0, 2),
+                "clock_format": clk_combo.get_active_id() or "24h",
+                "unknown_de_mode": unk_combo.get_active_id() or "custom",
+                "allow_power_actions": bool(sw_pwr.get_active()),
+            }
+            tmp_path = ""
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix="lunar-greeter-cfg-", suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                os.chmod(tmp_path, 0o644)
+            except OSError as exc:
+                btn_save_grt.set_sensitive(True)
+                grt_save_status.set_text(f"Failed to prepare config payload: {exc}")
+                return
+
+            def _done(ok: bool, err: str, _res: dict[str, Any]) -> None:
+                btn_save_grt.set_sensitive(True)
+                if ok:
+                    grt_save_status.set_text("Saved to /etc/lunar-de/greeter.conf! Click 'Preview Lunar Greeter' to test.")
+                else:
+                    grt_save_status.set_text(f"Save failed: {err}")
+
+            self._run_greeter_admin_async(["write-config", tmp_path], _done, cleanup_paths=[tmp_path])
+
+        btn_save_grt.connect("clicked", _on_save_greeter)
+        wrap.pack_start(card_bg, False, False, 0)
+        return wrap
 
     # ------------------------------------------------------------------
     # Page 3: Desktop & Windows
@@ -2961,7 +3550,7 @@ class LunarSettingsWindow(Gtk.Window):
 
     def _build_about_page(self) -> Gtk.Box:
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        ver = "1.0.33"
+        ver = "1.1.4"
         try:
             r = subprocess.run(
                 ["dpkg-query", "-W", "-f=${Version}", "lunar-de"],
@@ -2974,19 +3563,25 @@ class LunarSettingsWindow(Gtk.Window):
 
         card_about, _ = self._make_card(
             "About Lunar DE",
-            f"Lunar DE v{ver} — Custom C++20 X11 Window Manager, Panel, Luna Shell & Notification Daemon.",
+            f"Lunar DE v{ver} — Custom C++20 X11 Window Manager, Panel, Luna Shell, Lunar Greeter & Notification Daemon.",
         )
         info_lbl = Gtk.Label(
-            label=f"v{ver} includes the C++20 libxcb lunar-wm & lunar-panel, Luna C++20 shell, true unfocused per-window MPX scripting (lunar-win), 4 EWMH Virtual Workspaces, ARGB Alt+Tab switcher, Alt+F2 Command Palette Help, D-Bus lunar-notify + Notification Center, Lunar DE Connect companion, and 40 WebGL/HiDPI Live Wallpapers.",
+            label=f"v{ver} includes the C++20 libxcb lunar-wm & lunar-panel, Luna C++20 shell, true unfocused per-window MPX scripting (lunar-win), unlimited dynamic EWMH workspaces, collapsible system tray, optional Lunar Greeter (LightDM), D-Bus lunar-notify + Notification Center, Lunar DE Connect companion, and 32 WebGL/HiDPI Live Wallpapers.",
             xalign=0,
         )
         info_lbl.set_line_wrap(True)
         info_lbl.get_style_context().add_class("lunar-subtitle")
         card_about.pack_start(info_lbl, False, False, 0)
 
+        about_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        wn_btn = Gtk.Button(label="What's New in Lunar DE")
+        wn_btn.get_style_context().add_class("suggested-action")
+        wn_btn.connect("clicked", lambda *_: subprocess.Popen([resolve_lunar_tool("lunar-whats-new")], start_new_session=True))
         reset_btn = Gtk.Button(label="Reset All Settings to Defaults")
         reset_btn.connect("clicked", self._on_reset_defaults)
-        card_about.pack_start(reset_btn, False, False, 4)
+        about_btns.pack_start(wn_btn, False, False, 0)
+        about_btns.pack_end(reset_btn, False, False, 0)
+        card_about.pack_start(about_btns, False, False, 4)
         wrap.pack_start(card_about, False, False, 0)
         return wrap
 

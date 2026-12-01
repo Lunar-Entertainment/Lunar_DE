@@ -44,7 +44,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
-Depends: lightdm, gir1.2-lightdm-1, liblightdm-gobject-1-0, python3, python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-3.0
+Depends: lightdm, gir1.2-lightdm-1, liblightdm-gobject-1-0, xserver-xorg-input-libinput, x11-xserver-utils, python3, python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-3.0
 Recommends: python3-pil, x11-xkb-utils, accountsservice, lunar-de
 Description: Fast dark glassmorphism GTK3 LightDM login screen for Lunar DE
  Lunar Greeter is an optional standalone LightDM greeter built with native

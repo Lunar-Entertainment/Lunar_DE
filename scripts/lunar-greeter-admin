@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""lunar-greeter-admin — Privileged helper for Lunar Settings Login Screen management.
+
+Invoked via pkexec /usr/bin/lunar-greeter-admin <command> ...
+Polkit rule 49-lunar-de-greeter.rules allows active local desktop users to
+manage /etc/lunar-de/greeter.conf, their own AccountsService avatar, and
+switching between LightDM (Lunar Greeter) and GDM3 (Zorin / GNOME).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+GREETER_CONF = Path("/etc/lunar-de/greeter.conf")
+CURRENT_WP_PTR = Path("/etc/lunar-de/current-wallpaper")
+ACCOUNTS_ICONS_DIR = Path("/var/lib/AccountsService/icons")
+ACCOUNTS_USERS_DIR = Path("/var/lib/AccountsService/users")
+DEFAULT_DM_FILE = Path("/etc/X11/default-display-manager")
+DM_SERVICE_LINK = Path("/etc/systemd/system/display-manager.service")
+
+VALID_ACCENTS = {"sky", "blue", "indigo", "violet", "emerald", "rose", "amber", "cyan"}
+
+
+def _atomic_write(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _detect_current_dm() -> str:
+    try:
+        if DEFAULT_DM_FILE.is_file():
+            raw = DEFAULT_DM_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+            if "lightdm" in raw:
+                return "lightdm"
+            if "gdm" in raw:
+                return "gdm3"
+    except OSError:
+        pass
+    try:
+        if DM_SERVICE_LINK.is_symlink():
+            tgt = os.readlink(DM_SERVICE_LINK)
+            if "lightdm" in tgt:
+                return "lightdm"
+            if "gdm" in tgt:
+                return "gdm3"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _calling_username() -> str:
+    pk_uid = os.environ.get("PKEXEC_UID", "").strip()
+    if pk_uid.isdigit():
+        try:
+            return pwd.getpwuid(int(pk_uid)).pw_name
+        except KeyError:
+            pass
+    sudo_u = os.environ.get("SUDO_USER", "").strip()
+    if sudo_u:
+        return sudo_u
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _copy_readable_wallpaper(src: Path, dest_stem: str) -> str:
+    """Copy a user-owned wallpaper into /etc/lunar-de/ so the lightdm user can always read it."""
+    if not src.is_file():
+        return str(src)
+    # System-wide paths under /usr/share are already world-readable
+    try:
+        resolved = src.resolve()
+        if str(resolved).startswith(("/usr/share/", "/etc/lunar-de/")):
+            return str(resolved)
+    except OSError:
+        resolved = src
+
+    ext = resolved.suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    dst_dir = Path("/etc/lunar-de")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / f"{dest_stem}{ext}"
+    tmp = dst_dir / f".{dest_stem}.tmp.{os.getpid()}{ext}"
+    shutil.copyfile(resolved, tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+    return str(dst)
+
+
+def cmd_write_config(json_path: str) -> int:
+    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid config payload")
+
+    wp = str(data.get("wallpaper", "sync")).strip() or "sync"
+    desktop_wp = str(data.get("desktop_wallpaper", "")).strip()
+    if wp.lower() == "sync":
+        if desktop_wp and Path(desktop_wp).is_file():
+            readable = _copy_readable_wallpaper(Path(desktop_wp), "synced-wallpaper")
+            _atomic_write(CURRENT_WP_PTR, readable + "\n", 0o644)
+        wp_val = "sync"
+    else:
+        wp_p = Path(wp)
+        if not wp_p.is_file():
+            raise ValueError(f"Wallpaper file not found: {wp}")
+        wp_val = _copy_readable_wallpaper(wp_p, "greeter-wallpaper")
+
+    acc = str(data.get("accent_color", "sky")).strip().lower()
+    if acc not in VALID_ACCENTS and not re.fullmatch(r"#[0-9a-f]{6}", acc):
+        acc = "sky"
+
+    blur = max(0, min(48, int(round(float(data.get("blur_radius", 14))))))
+    dim = max(0.0, min(0.90, float(data.get("dim_opacity", 0.46))))
+    card = max(0.35, min(0.98, float(data.get("card_opacity", 0.84))))
+    clock_fmt = "12h" if str(data.get("clock_format", "24h")).strip().lower() in ("12", "12h") else "24h"
+    unk_mode = "auto" if str(data.get("unknown_de_mode", "custom")).strip().lower() == "auto" else "custom"
+    allow_pwr = bool(data.get("allow_power_actions", True))
+
+    lines = [
+        "# Lunar Greeter Configuration (/etc/lunar-de/greeter.conf)",
+        "# Managed by Lunar Settings (lunar-greeter-admin)",
+        "",
+        "[greeter]",
+        f"wallpaper={wp_val}",
+        f"accent_color={acc}",
+        f"blur_radius={blur}",
+        f"dim_opacity={dim:.2f}",
+        f"card_opacity={card:.2f}",
+        f"clock_format={clock_fmt}",
+        f"unknown_de_mode={unk_mode}",
+        f"allow_power_actions={'true' if allow_pwr else 'false'}",
+        "",
+    ]
+    _atomic_write(GREETER_CONF, "\n".join(lines), 0o644)
+    print(json.dumps({"ok": True, "path": str(GREETER_CONF), "wallpaper": wp_val}))
+    return 0
+
+
+def cmd_set_avatar(username: str, image_path: str) -> int:
+    caller = _calling_username()
+    target = username.strip() or caller
+    # Security: non-root callers invoked via pkexec may only modify their own avatar
+    if os.environ.get("PKEXEC_UID") and target != caller:
+        raise PermissionError(f"Caller '{caller}' cannot modify avatar for '{target}'")
+    pw = pwd.getpwnam(target)
+    if pw.pw_uid < 1000 or pw.pw_uid >= 65534:
+        raise PermissionError("Cannot modify system user avatar")
+
+    face_path = Path(pw.pw_dir) / ".face"
+    icon_dst = ACCOUNTS_ICONS_DIR / target
+    user_file = ACCOUNTS_USERS_DIR / target
+
+    def _update_accounts_user_file(icon_value: str | None) -> None:
+        ACCOUNTS_USERS_DIR.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        if user_file.is_file():
+            lines = user_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out: list[str] = []
+        in_user = False
+        has_user_sec = False
+        wrote_icon = False
+        for ln in lines:
+            st = ln.strip()
+            if st.startswith("["):
+                if in_user and not wrote_icon and icon_value:
+                    out.append(f"Icon={icon_value}")
+                    wrote_icon = True
+                in_user = (st == "[User]")
+                if in_user:
+                    has_user_sec = True
+                out.append(ln)
+                continue
+            if in_user and st.startswith("Icon="):
+                if icon_value:
+                    out.append(f"Icon={icon_value}")
+                    wrote_icon = True
+                continue
+            out.append(ln)
+        if in_user and not wrote_icon and icon_value:
+            out.append(f"Icon={icon_value}")
+            wrote_icon = True
+        if not has_user_sec:
+            if out and out[-1] != "":
+                out.append("")
+            out.append("[User]")
+            if icon_value:
+                out.append(f"Icon={icon_value}")
+        _atomic_write(user_file, "\n".join(out) + "\n", 0o644)
+
+    if not image_path or image_path == "--reset":
+        for p in (face_path, icon_dst):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _update_accounts_user_file(None)
+        print(json.dumps({"ok": True, "username": target, "avatar": ""}))
+        return 0
+
+    src = Path(image_path)
+    if not src.is_file():
+        raise ValueError(f"Avatar image not found: {image_path}")
+
+    ACCOUNTS_ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_icon = ACCOUNTS_ICONS_DIR / f".{target}.tmp.{os.getpid()}.png"
+    wrote_pil = False
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            im = ImageOps.fit(im, (256, 256), method=Image.Resampling.LANCZOS)
+            im.save(tmp_icon, format="PNG")
+            wrote_pil = True
+    except Exception:
+        wrote_pil = False
+
+    if not wrote_pil:
+        shutil.copyfile(src, tmp_icon)
+
+    os.chmod(tmp_icon, 0o644)
+    os.replace(tmp_icon, icon_dst)
+
+    # Mirror to ~/.face owned by user
+    try:
+        tmp_face = Path(pw.pw_dir) / f".face.tmp.{os.getpid()}"
+        shutil.copyfile(icon_dst, tmp_face)
+        os.chown(tmp_face, pw.pw_uid, pw.pw_gid)
+        os.chmod(tmp_face, 0o644)
+        os.replace(tmp_face, face_path)
+    except OSError:
+        pass
+
+    _update_accounts_user_file(str(icon_dst))
+    print(json.dumps({"ok": True, "username": target, "avatar": str(icon_dst)}))
+    return 0
+
+
+def cmd_set_dm(dm_name: str) -> int:
+    dm = dm_name.strip().lower()
+    if dm not in ("lightdm", "gdm3"):
+        raise ValueError("Supported display managers: lightdm, gdm3")
+
+    if dm == "lightdm":
+        dm_bin = "/usr/sbin/lightdm"
+        svc_candidates = (
+            Path("/usr/lib/systemd/system/lightdm.service"),
+            Path("/lib/systemd/system/lightdm.service"),
+        )
+        debconf_val = "lightdm"
+    else:
+        dm_bin = "/usr/sbin/gdm3"
+        svc_candidates = (
+            Path("/usr/lib/systemd/system/gdm.service"),
+            Path("/lib/systemd/system/gdm.service"),
+            Path("/usr/lib/systemd/system/gdm3.service"),
+            Path("/lib/systemd/system/gdm3.service"),
+        )
+        debconf_val = "gdm3"
+
+    if not os.path.exists(dm_bin):
+        raise RuntimeError(f"{dm} is not installed ({dm_bin} missing). Install it first via apt.")
+
+    svc_target = next((p for p in svc_candidates if p.exists()), None)
+    if svc_target is None:
+        raise RuntimeError(f"systemd service unit for {dm} not found.")
+
+    _atomic_write(DEFAULT_DM_FILE, dm_bin + "\n", 0o644)
+
+    DM_SERVICE_LINK.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = DM_SERVICE_LINK.with_name(f".display-manager.service.tmp.{os.getpid()}")
+    tmp_link.unlink(missing_ok=True)
+    os.symlink(str(svc_target), tmp_link)
+    os.replace(tmp_link, DM_SERVICE_LINK)
+
+    # Keep debconf database in sync so future apt upgrades preserve the user's choice
+    if shutil.which("debconf-set-selections"):
+        sel = f"shared/default-x-display-manager select {debconf_val}\n"
+        for pkg in ("lightdm", "gdm3"):
+            subprocess.run(
+                ["debconf-set-selections"],
+                input=f"{pkg} {sel}",
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+    if shutil.which("systemctl") and Path("/run/systemd/system").is_dir():
+        subprocess.run(["systemctl", "daemon-reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    print(json.dumps({"ok": True, "dm": dm, "service": str(svc_target)}))
+    return 0
+
+
+def cmd_status() -> int:
+    print(json.dumps({
+        "current_dm": _detect_current_dm(),
+        "lightdm_installed": os.path.exists("/usr/sbin/lightdm"),
+        "gdm3_installed": os.path.exists("/usr/sbin/gdm3"),
+        "greeter_installed": os.path.exists("/usr/share/xgreeters/lunar-greeter.desktop"),
+        "config_path": str(GREETER_CONF),
+    }))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        print("Usage: lunar-greeter-admin <status|write-config <json>|set-avatar <user> <img|--reset>|set-dm <lightdm|gdm3>>", file=sys.stderr)
+        return 2
+    cmd = args[0]
+    try:
+        if cmd == "status":
+            return cmd_status()
+        if cmd == "write-config" and len(args) >= 2:
+            return cmd_write_config(args[1])
+        if cmd == "set-avatar" and len(args) >= 3:
+            return cmd_set_avatar(args[1], args[2])
+        if cmd == "set-dm" and len(args) >= 2:
+            return cmd_set_dm(args[1])
+        print(f"Unknown or incomplete command: {args}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
