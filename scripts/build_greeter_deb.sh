@@ -7,7 +7,7 @@ STAGE_DIR="$(mktemp -d /tmp/lunar-greeter-pkg-XXXXXX)"
 chmod 0755 "${STAGE_DIR}"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
-VERSION="${1:-1.1.3}"
+VERSION="${1:-1.1.6}"
 PKG_NAME="lunar-greeter"
 ARCH="all"
 
@@ -18,18 +18,21 @@ mkdir -p \
     "${STAGE_DIR}/usr/bin" \
     "${STAGE_DIR}/usr/share/xgreeters" \
     "${STAGE_DIR}/etc/lunar-de" \
-    "${STAGE_DIR}/etc/lightdm/lightdm.conf.d"
+    "${STAGE_DIR}/etc/lightdm/lightdm.conf.d" \
+    "${STAGE_DIR}/etc/systemd/system/lightdm.service.d"
 
 install -m 0755 "${ROOT_DIR}/scripts/lunar-greeter" "${STAGE_DIR}/usr/bin/lunar-greeter"
 install -m 0644 "${ROOT_DIR}/config/lunar-greeter.desktop" "${STAGE_DIR}/usr/share/xgreeters/lunar-greeter.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-greeter.conf" "${STAGE_DIR}/etc/lunar-de/greeter.conf"
 install -m 0644 "${ROOT_DIR}/config/greeter-categories.ini" "${STAGE_DIR}/etc/lunar-de/greeter-categories.ini"
 install -m 0644 "${ROOT_DIR}/config/50-lunar-greeter.conf" "${STAGE_DIR}/etc/lightdm/lightdm.conf.d/50-lunar-greeter.conf"
+install -m 0644 "${ROOT_DIR}/config/10-lunar-plymouth.conf" "${STAGE_DIR}/etc/systemd/system/lightdm.service.d/10-lunar-plymouth.conf"
 
 cat > "${STAGE_DIR}/DEBIAN/conffiles" <<'EOF'
 /etc/lunar-de/greeter.conf
 /etc/lunar-de/greeter-categories.ini
 /etc/lightdm/lightdm.conf.d/50-lunar-greeter.conf
+/etc/systemd/system/lightdm.service.d/10-lunar-plymouth.conf
 EOF
 chmod 0644 "${STAGE_DIR}/DEBIAN/conffiles"
 
@@ -44,7 +47,7 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
-Depends: lightdm, gir1.2-lightdm-1, liblightdm-gobject-1-0, xserver-xorg-input-libinput, x11-xserver-utils, python3, python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-3.0
+Depends: lightdm, gir1.2-lightdm-1, liblightdm-gobject-1-0, xserver-xorg-core, xserver-xorg-video-amdgpu, libgl1-mesa-dri, xserver-xorg-input-libinput, x11-xserver-utils, python3, python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-3.0
 Recommends: python3-pil, x11-xkb-utils, accountsservice, lunar-de
 Description: Fast dark glassmorphism GTK3 LightDM login screen for Lunar DE
  Lunar Greeter is an optional standalone LightDM greeter built with native
@@ -66,6 +69,9 @@ chmod 0644 "${STAGE_DIR}/DEBIAN/control"
 cat > "${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
 echo "[lunar-greeter] Installed Lunar Greeter (/usr/bin/lunar-greeter)."
 echo "[lunar-greeter] Config: /etc/lunar-de/greeter.conf & /etc/lunar-de/greeter-categories.ini"
 echo "[lunar-greeter] To switch between gdm3 and LightDM (Lunar Greeter), run:"
@@ -73,6 +79,16 @@ echo "  sudo dpkg-reconfigure lightdm"
 exit 0
 EOF
 chmod 0755 "${STAGE_DIR}/DEBIAN/postinst"
+
+cat > "${STAGE_DIR}/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+chmod 0755 "${STAGE_DIR}/DEBIAN/postrm"
 
 mkdir -p "${DIST_DIR}"
 DEB_OUT="${DIST_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"

@@ -13,10 +13,12 @@ import math
 import os
 import pwd
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -297,33 +299,47 @@ def discover_users(lightdm_mod: Any = None) -> list[UserAccount]:
 
     if not users:
         logged_in = _query_logged_in_users()
-        for entry in pwd.getpwall():
-            if entry.pw_uid < 1000 or entry.pw_uid >= 65534:
+        try:
+            pw_entries = pwd.getpwall()
+        except Exception:
+            pw_entries = []
+        for entry in pw_entries:
+            try:
+                if entry.pw_uid < 1000 or entry.pw_uid >= 65534:
+                    continue
+                if entry.pw_name in ("nobody", "nfsnobody") or entry.pw_name in seen:
+                    continue
+                shell = (entry.pw_shell or "").strip()
+                if shell.endswith(("nologin", "/false", "/sync", "/halt", "/shutdown")):
+                    continue
+                seen.add(entry.pw_name)
+                gecos_name = (entry.pw_gecos or "").split(",", 1)[0].strip()
+                as_info = _read_accountsservice_user(entry.pw_name)
+                sess = as_info.get("XSession") or as_info.get("Session") or _read_dmrc_session(entry.pw_dir)
+                users.append(UserAccount(
+                    username=entry.pw_name,
+                    display_name=gecos_name or entry.pw_name,
+                    avatar_path=_resolve_user_avatar(entry.pw_name, entry.pw_dir),
+                    last_session=sess,
+                    logged_in=(entry.pw_name in logged_in),
+                    home_dir=entry.pw_dir,
+                ))
+            except Exception:
                 continue
-            if entry.pw_name in ("nobody", "nfsnobody") or entry.pw_name in seen:
-                continue
-            shell = (entry.pw_shell or "").strip()
-            if shell.endswith(("nologin", "/false", "/sync", "/halt", "/shutdown")):
-                continue
-            seen.add(entry.pw_name)
-            gecos_name = (entry.pw_gecos or "").split(",", 1)[0].strip()
-            as_info = _read_accountsservice_user(entry.pw_name)
-            sess = as_info.get("XSession") or as_info.get("Session") or _read_dmrc_session(entry.pw_dir)
-            users.append(UserAccount(
-                username=entry.pw_name,
-                display_name=gecos_name or entry.pw_name,
-                avatar_path=_resolve_user_avatar(entry.pw_name, entry.pw_dir),
-                last_session=sess,
-                logged_in=(entry.pw_name in logged_in),
-                home_dir=entry.pw_dir,
-            ))
+
+    try:
+        cur_user = getpass.getuser()
+    except Exception:
+        cur_user = os.environ.get("USER") or "user"
 
     if not users:
-        cur = getpass.getuser()
-        users.append(UserAccount(username=cur, display_name=cur, logged_in=True, home_dir=str(Path.home())))
+        try:
+            home_str = str(Path.home())
+        except Exception:
+            home_str = ""
+        users.append(UserAccount(username=cur_user, display_name=cur_user, logged_in=True, home_dir=home_str))
 
     # Prefer logged-in user or current user first, then alphabetical
-    cur_user = getpass.getuser()
     users.sort(key=lambda u: (0 if u.username == cur_user else (1 if u.logged_in else 2), u.display_name.lower()))
     return users
 
@@ -432,9 +448,13 @@ def discover_sessions(
             scan_dirs.append((ed, "x11"))
 
     for d, stype in scan_dirs:
-        if not d.is_dir():
+        try:
+            if not d.is_dir():
+                continue
+            entries = sorted(d.glob("*.desktop"))
+        except OSError:
             continue
-        for p in sorted(d.glob("*.desktop")):
+        for p in entries:
             entry = _parse_session_desktop_file(p, stype)
             if entry is not None:
                 raw_entries.append(entry)
@@ -514,22 +534,31 @@ def group_sessions_by_category(sessions: list[SessionEntry]) -> list[tuple[str, 
 # ---------------------------------------------------------------------------
 
 def resolve_wallpaper_path(cfg: GreeterConfig, selected_user: UserAccount | None = None) -> Path | None:
-    wp_spec = cfg.wallpaper.strip()
+    wp_spec = (cfg.wallpaper or "").strip()
     if wp_spec and wp_spec.lower() != "sync":
-        p = Path(wp_spec).expanduser()
-        if p.is_file() and os.access(p, os.R_OK):
-            return p
+        try:
+            p = Path(wp_spec).expanduser()
+            if p.is_file() and os.access(p, os.R_OK):
+                return p
+        except OSError:
+            pass
 
     # "sync" mode: check Lunar DE wallpaper pointers first
     pointer_candidates: list[Path] = []
     if selected_user and selected_user.home_dir:
         pointer_candidates.append(Path(selected_user.home_dir) / ".config" / "lunar-de" / "wallpaper")
     pointer_candidates.append(Path("/etc/lunar-de/current-wallpaper"))
-    pointer_candidates.append(Path.home() / ".config" / "lunar-de" / "wallpaper")
+    try:
+        pointer_candidates.append(Path.home() / ".config" / "lunar-de" / "wallpaper")
+    except Exception:
+        pass
     for ptr in pointer_candidates:
         try:
             if ptr.is_file() and os.access(ptr, os.R_OK):
-                target = Path(ptr.read_text(encoding="utf-8", errors="ignore").strip()).expanduser()
+                raw_target = ptr.read_text(encoding="utf-8", errors="ignore").strip()
+                if not raw_target or raw_target == "CYCLE_ALL":
+                    continue
+                target = Path(raw_target).expanduser()
                 if target.is_file() and os.access(target, os.R_OK):
                     return target
         except OSError:
@@ -547,16 +576,20 @@ def resolve_wallpaper_path(cfg: GreeterConfig, selected_user: UserAccount | None
         "40_crystalline_aurora_wave.png",
     )
     for d in wp_dirs:
-        if not d.is_dir():
+        try:
+            if not d.is_dir():
+                continue
+            for pref in preferred_names:
+                cand = d / pref
+                if cand.is_file() and os.access(cand, os.R_OK):
+                    return cand
+            for ext in ("*.png", "*.jpg", "*.jpeg"):
+                found = sorted(d.glob(ext))
+                for cand in found:
+                    if cand.is_file() and os.access(cand, os.R_OK):
+                        return cand
+        except OSError:
             continue
-        for pref in preferred_names:
-            cand = d / pref
-            if cand.is_file() and os.access(cand, os.R_OK):
-                return cand
-        for ext in ("*.png", "*.jpg", "*.jpeg"):
-            found = sorted(d.glob(ext))
-            if found:
-                return found[0]
     return None
 
 
@@ -827,12 +860,22 @@ class LunarGreeterApp:
         return self.sessions[0]
 
     def _get_backdrop_surface(self, width: int, height: int) -> Any:
-        wp = resolve_wallpaper_path(self.cfg, self.selected_user)
+        width = max(1, int(width))
+        height = max(1, int(height))
+        try:
+            wp = resolve_wallpaper_path(self.cfg, self.selected_user)
+        except Exception:
+            wp = None
         key = (width, height, str(wp) if wp else "")
         if key not in self.backdrop_surfaces:
-            self.backdrop_surfaces[key] = build_backdrop_cairo_surface(
-                wp, width, height, self.cfg.blur_radius, self.cfg.dim_opacity, self.cfg.accent_color
-            )
+            try:
+                self.backdrop_surfaces[key] = build_backdrop_cairo_surface(
+                    wp, width, height, self.cfg.blur_radius, self.cfg.dim_opacity, self.cfg.accent_color
+                )
+            except Exception:
+                self.backdrop_surfaces[key] = build_backdrop_cairo_surface(
+                    None, width, height, 0, self.cfg.dim_opacity, self.cfg.accent_color
+                )
         return self.backdrop_surfaces[key]
 
     def _apply_css(self) -> None:
@@ -840,8 +883,12 @@ class LunarGreeterApp:
 
         acc = self.cfg.accent_color
         card_a = f"{self.cfg.card_opacity:.2f}"
-        css = Gtk.CssProvider()
-        css.load_from_data(f"""
+        try:
+            screen = Gdk.Screen.get_default()
+            if screen is None:
+                return
+            css = Gtk.CssProvider()
+            css.load_from_data(f"""
             window {{
                 background-color: #070b14;
                 color: #f8fafc;
@@ -1083,9 +1130,11 @@ class LunarGreeterApp:
                 color: #ffffff;
             }}
         """.encode("utf-8"))
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
-        )
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+            )
+        except Exception as exc:
+            sys.stderr.write(f"lunar-greeter: CSS load warning ({exc})\n")
 
     def _ensure_left_ptr_cursor(self, display: Any) -> Any:
         """Guarantee a visible standard left_ptr mouse cursor on X11 root & all greeter windows."""
@@ -1104,25 +1153,29 @@ class LunarGreeterApp:
             x11.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
             x11.XFlush.argtypes = [ctypes.c_void_p]
             x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            dpy = x11.XOpenDisplay((os.environ.get("DISPLAY") or ":0").encode("utf-8"))
+            disp_name = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
+            dpy = x11.XOpenDisplay(disp_name)
             if dpy:
                 try:
                     root = x11.XDefaultRootWindow(dpy)
                     cur = x11.XCreateFontCursor(dpy, 68)  # XC_left_ptr
-                    x11.XDefineCursor(dpy, root, cur)
-                    x11.XFlush(dpy)
+                    if root and cur:
+                        x11.XDefineCursor(dpy, root, cur)
+                        x11.XFlush(dpy)
                 finally:
                     x11.XCloseDisplay(dpy)
         except Exception:
             pass
 
-        try:
-            subprocess.Popen(
-                ["xsetroot", "-cursor_name", "left_ptr"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
+        xsetroot_bin = shutil.which("xsetroot")
+        if xsetroot_bin:
+            try:
+                subprocess.Popen(
+                    [xsetroot_bin, "-cursor_name", "left_ptr"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
 
         # 2. Create GDK left_ptr cursor and set it on the GDK root window
         gdk_cursor = None
@@ -1140,52 +1193,101 @@ class LunarGreeterApp:
                 gdk_cursor = None
         return gdk_cursor
 
+    def _query_monitor_geometries(self, display: Any) -> tuple[list[tuple[int, int, int, int]], int]:
+        """Return ([(x, y, w, h), ...], primary_idx) safely even on settling AMD/modesetting outputs."""
+        geoms: list[tuple[int, int, int, int]] = []
+        primary_idx = 0
+        fallback_w, fallback_h = 1280, 720
+
+        if display is not None:
+            try:
+                n_mons = int(display.get_n_monitors() or 0)
+            except Exception:
+                n_mons = 0
+            try:
+                primary_mon = display.get_primary_monitor()
+            except Exception:
+                primary_mon = None
+
+            for idx in range(n_mons):
+                try:
+                    mon = display.get_monitor(idx)
+                    if mon is None:
+                        continue
+                    geo = mon.get_geometry()
+                    gx = int(getattr(geo, "x", 0))
+                    gy = int(getattr(geo, "y", 0))
+                    gw = int(getattr(geo, "width", 0))
+                    gh = int(getattr(geo, "height", 0))
+                    if gw < 320 or gh < 240:
+                        gw, gh = fallback_w, fallback_h
+                    if primary_mon is not None and mon == primary_mon:
+                        primary_idx = len(geoms)
+                    geoms.append((gx, gy, gw, gh))
+                except Exception:
+                    continue
+
+            if not geoms:
+                try:
+                    screen = display.get_default_screen()
+                    if screen is not None:
+                        rwin = screen.get_root_window()
+                        if rwin is not None:
+                            sw = int(rwin.get_width() or 0)
+                            sh = int(rwin.get_height() or 0)
+                            if sw >= 320 and sh >= 240:
+                                fallback_w, fallback_h = sw, sh
+                except Exception:
+                    pass
+
+        if not geoms:
+            geoms.append((0, 0, fallback_w, fallback_h))
+            primary_idx = 0
+        primary_idx = max(0, min(primary_idx, len(geoms) - 1))
+        return geoms, primary_idx
+
     def _build_windows(self) -> None:
         from gi.repository import Gdk, Gtk
 
         display = Gdk.Display.get_default()
         gdk_cursor = self._ensure_left_ptr_cursor(display)
-        n_mons = display.get_n_monitors() if display else 1
-        primary_mon = display.get_primary_monitor() if display else None
+        geoms, primary_idx = self._query_monitor_geometries(display)
 
-        primary_idx = 0
-        if primary_mon is not None:
-            for i in range(n_mons):
-                if display.get_monitor(i) == primary_mon:
-                    primary_idx = i
-                    break
-
-        for idx in range(max(1, n_mons)):
-            mon = display.get_monitor(idx) if display else None
-            geo = mon.get_geometry() if mon else Gdk.Rectangle()
-            if mon is None:
-                geo.x, geo.y, geo.width, geo.height = 0, 0, 1280, 720
-
+        for idx, (gx, gy, gw, gh) in enumerate(geoms):
             is_primary = (idx == primary_idx)
             w = Gtk.Window(title="Lunar Greeter")
             w.set_decorated(False)
             w.set_resizable(False)
-            w.set_default_size(geo.width, geo.height)
-            w.set_size_request(geo.width, geo.height)
-            w.move(geo.x, geo.y)
+            w.set_default_size(gw, gh)
+            w.set_size_request(gw, gh)
+            w.move(gx, gy)
             if not self.test_mode:
-                w.set_type_hint(Gdk.WindowTypeHint.DESKTOP if not is_primary else Gdk.WindowTypeHint.NORMAL)
-                w.set_skip_taskbar_hint(True)
-                w.set_skip_pager_hint(True)
+                try:
+                    w.set_type_hint(Gdk.WindowTypeHint.DESKTOP if not is_primary else Gdk.WindowTypeHint.NORMAL)
+                    w.set_skip_taskbar_hint(True)
+                    w.set_skip_pager_hint(True)
+                except Exception:
+                    pass
 
             overlay = Gtk.Overlay()
             bg_area = Gtk.DrawingArea()
-            bg_area.set_size_request(geo.width, geo.height)
+            bg_area.set_size_request(gw, gh)
 
-            def _draw_bg(_da: Any, cr: Any, mw: int = geo.width, mh: int = geo.height) -> bool:
-                surf = self._get_backdrop_surface(mw, mh)
-                cr.set_source_surface(surf, 0, 0)
-                cr.paint()
+            def _draw_bg(da: Any, cr: Any, mw: int = gw, mh: int = gh) -> bool:
+                try:
+                    aw = max(1, int(da.get_allocated_width() or mw))
+                    ah = max(1, int(da.get_allocated_height() or mh))
+                    surf = self._get_backdrop_surface(aw, ah)
+                    cr.set_source_surface(surf, 0, 0)
+                    cr.paint()
+                except Exception:
+                    cr.set_source_rgb(0.03, 0.05, 0.10)
+                    cr.paint()
                 return False
 
             bg_area.connect("draw", _draw_bg)
             overlay.add(bg_area)
-            self.backdrop_areas.append((bg_area, geo.width, geo.height))
+            self.backdrop_areas.append((bg_area, gw, gh))
 
             if is_primary:
                 overlay.add_overlay(self._build_primary_ui())
@@ -1196,16 +1298,23 @@ class LunarGreeterApp:
             w.add(overlay)
             w.show_all()
             if gdk_cursor is not None:
-                gwin = w.get_window()
-                if gwin is not None:
-                    gwin.set_cursor(gdk_cursor)
+                try:
+                    gwin = w.get_window()
+                    if gwin is not None:
+                        gwin.set_cursor(gdk_cursor)
+                except Exception:
+                    pass
             if is_primary:
                 self._refresh_caps_lock()
             self.windows.append(w)
 
-        if self.windows and self.pw_entry is not None:
-            self.windows[primary_idx].present()
-            self.pw_entry.grab_focus()
+        if self.windows and 0 <= primary_idx < len(self.windows):
+            try:
+                self.windows[primary_idx].present()
+                if self.pw_entry is not None:
+                    self.pw_entry.grab_focus()
+            except Exception:
+                pass
 
     def _build_primary_ui(self) -> Any:
         from gi.repository import Gtk
@@ -1216,7 +1325,11 @@ class LunarGreeterApp:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         bar.get_style_context().add_class("top-bar")
 
-        host_lbl = Gtk.Label(label=f"☾  {socket.gethostname()}", xalign=0)
+        try:
+            hostname = socket.gethostname() or "lunar"
+        except Exception:
+            hostname = "lunar"
+        host_lbl = Gtk.Label(label=f"☾  {hostname}", xalign=0)
         host_lbl.get_style_context().add_class("top-host")
         bar.pack_start(host_lbl, False, False, 0)
 
@@ -1786,6 +1899,14 @@ def main(argv: list[str] | None = None) -> int:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    # Wait briefly if Xorg is still completing AMD/modesetting KMS handoff
+    for _ in range(15):
+        ok, _ = Gtk.init_check([])
+        if ok and Gdk.Display.get_default() is not None:
+            break
+        time.sleep(0.1)
 
     app = LunarGreeterApp(cfg, overrides, test_mode=args.test, extra_session_dirs=extra_dirs)
     return app.run()

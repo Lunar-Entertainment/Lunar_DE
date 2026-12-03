@@ -2003,15 +2003,11 @@ void WindowManager::update_client_click_grab(xcb_window_t win) {
         const uint32_t xi_mask = (1u << kXiEvButtonPress);
         for (uint32_t btn : {1u, 3u}) {
             if (want_grab) {
-                const uint32_t grab_seq = xi.passive_grab(
-                    conn_, XCB_CURRENT_TIME, win, XCB_CURSOR_NONE,
-                    btn, kCorePointerDeviceId,
-                    static_cast<uint16_t>(mods.size()), 1,
-                    kXiGrabTypeButton, kXiGrabModeSync,
-                    kXiGrabModeAsync, 0, &xi_mask, mods.data());
-                if (grab_seq != 0) {
-                    xcb_discard_reply(conn_, grab_seq);
-                }
+                xi.passive_grab(conn_, XCB_CURRENT_TIME, win, XCB_CURSOR_NONE,
+                                btn, kCorePointerDeviceId,
+                                static_cast<uint16_t>(mods.size()), 1,
+                                kXiGrabTypeButton, kXiGrabModeSync,
+                                kXiGrabModeAsync, 0, &xi_mask, mods.data());
             } else {
                 xi.passive_ungrab(conn_, win, btn, kCorePointerDeviceId,
                                   static_cast<uint16_t>(mods.size()),
@@ -3957,12 +3953,6 @@ void WindowManager::on_xi_button_press(const xcb_ge_generic_event_t* ge) {
     has_last_super_tap_ = false;
     auto it = clients_.find(ev_win);
     if (it != clients_.end()) {
-        // Always restore ClientPointer -> Virtual core pointer (2) on real user clicks
-        // so the user's real keyboard & mouse are never blocked by a background script seat.
-        xi_set_client_pointer(ev_win, kCorePointerDeviceId);
-        if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != ev_win) {
-            xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
-        }
         send_panel_action(ipc::kPanelDismissPopups);
         focus_window(ev_win);
         if (!(ev_win == raised_window_ && it->second.fullscreen && !stacking_dirty_)) {
@@ -5648,14 +5638,7 @@ void WindowManager::update_wm_state_property(xcb_window_t win, const ClientWindo
 void WindowManager::focus_window(xcb_window_t win) {
     auto it = clients_.find(win);
     if (it == clients_.end() || it->second.minimized) return;
-    if (win == focused_window_) {
-        // Even if already focused, always ensure ClientPointer is restored to core pointer (2)
-        xi_set_client_pointer(win, kCorePointerDeviceId);
-        if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != win) {
-            xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
-        }
-        return;
-    }
+    if (win == focused_window_) return;
 
     const xcb_window_t prev = focused_window_;
     bool prev_fs = false;
@@ -6085,12 +6068,6 @@ void WindowManager::finish_alt_tab(bool commit) {
             focus_window(chosen);
             raise_client(chosen);
             raise_docks();
-        }
-    }
-    // Alt+Tab grabbed the keyboard (emitting FocusOut to apps); reassert background script seats
-    for (auto& [w, cw] : clients_) {
-        if (cw.bg_input_active && w != focused_window_) {
-            reassert_bg_input_focus(w, cw);
         }
     }
     xcb_flush(conn_);

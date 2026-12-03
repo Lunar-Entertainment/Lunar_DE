@@ -248,9 +248,6 @@ def main(argv: list[str] | None = None) -> int:
     p_tg = sub.add_parser("toggle")
     p_tg.add_argument("id")
 
-    p_log = sub.add_parser("logs")
-    p_log.add_argument("id")
-
     sub.add_parser("stop-all")
 
     args = p.parse_args(argv)
@@ -335,12 +332,6 @@ def main(argv: list[str] | None = None) -> int:
         res = stop_script(target_item) if get_running_pid(target_item["id"]) else start_script(target_item)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-
-    if args.cmd == "logs":
-        lf = _log_file(str(target_item["id"]))
-        if lf.is_file():
-            sys.stdout.write(lf.read_text(encoding="utf-8", errors="ignore"))
-        return 0
 
     return 0
 
