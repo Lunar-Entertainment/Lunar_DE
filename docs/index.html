@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.1.5 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.1.5: Modular C++20 libxcb X11 desktop environment with zero-lockup background scripting (kernel /dev/uinput virtual Xbox 360 gamepad for Sober/games + XSendEvent/atomic focus-restore), instant boot-to-login, Lunar Greeter, Login Settings, Unlimited Workspaces, and Luna Shell.">
+<title>Lunar DE v1.1.6 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.1.6: Modular C++20 libxcb X11 desktop environment with AMD GPU Plymouth/LightDM boot fix in Lunar Greeter, restored v1.1.0 per-window scripting, Login Settings, Unlimited Workspaces, Collapsible Icon System Tray, and Luna Shell.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.1.5</span>
+      <span class="version-pill">v1.1.6</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.5 • ZERO-LOCKUP BACKGROUND SCRIPTS • UINPUT GAMEPAD • INSTANT BOOT</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.6 • AMD GPU BOOT FIX • HARDENED GREETER • RESTORED AUTO-SCRIPTS</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.1.6</strong></td><td><strong>AMD GPU Boot Hang Fix in Lunar Greeter</strong>: added <code>[LightDM] logind-check-graphical=true</code> to <code>/etc/lightdm/lightdm.conf.d/50-lunar-greeter.conf</code> so LightDM waits for <code>simpledrm</code> → <code>amdgpu</code> KMS readiness before launching Xorg, packaged systemd drop-in <code>/etc/systemd/system/lightdm.service.d/10-lunar-plymouth.conf</code> (cycle-free Plymouth DRM-master handoff via <code>ExecStartPre=-plymouth quit --wait</code> + <code>OnFailure=plymouth-quit.service</code> + <code>RestartSec=1s</code>), added <code>xserver-xorg-core</code>, <code>xserver-xorg-video-amdgpu</code>, and <code>libgl1-mesa-dri</code> to <code>lunar-greeter</code> package dependencies, and hardened <code>lunar-greeter</code> startup across cursor setup, monitor geometry queries, wallpaper loading, and LightDM/AccountsService lookups with display-init retry so it never exits non-zero on AMD or multi-monitor setups. <strong>Per-Window Auto-Script Rollback</strong>: restored <code>lunar-win</code>, <code>lunar-scripts</code>, and the scripting hooks in <code>lunar-settings</code> and <code>lunar-wm</code> back to the working <code>v1.1.0</code> (<code>aefdc05</code>) implementation while keeping the collapsible icon System Tray, unlimited workspaces, and Login Screen settings intact.</td></tr>
           <tr><td><strong>v1.1.5</strong></td><td><strong>Per-Window Background Scripting Overhaul (Zero Mouse/Keyboard Lockup)</strong>: replaced MPX master-seat creation in <code>lunar-win --mode auto</code> (which triggered Chromium/Electron <code>DeviceDataManagerX11</code> keyboard &amp; mouse freezes in Antigravity/Brave/Discord and spawned ghost cursors) with smart zero-MPX routing: <strong>Kernel Virtual Xbox 360 Gamepad</strong> (<code>/dev/uinput</code> with full <code>xpad</code> buttons/triggers/sticks/D-Pad + udev settle) automatically drives <strong>Sober / Roblox</strong> &amp; gamepad-enabled games while completely unfocused, occluded, or on another workspace (leveraging Sober's <code>SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1</code>); <strong>Enhanced XSendEvent</strong> drives core X11/GLFW/Qt/Terminal windows with zero focus steal; and <strong>Atomic Focus-Restore</strong> handles XI2-only GTK3/Chromium windows cleanly without ever creating extra master devices. <strong>Script Manager &amp; WM Fixes</strong>: fixed <code>lunar-win</code> <code>click</code> accidentally spawning MPX seats in <code>sendevent</code> mode, added backend startup logging &amp; <code>lunar-scripts logs</code>, fixed wrong millisecond placeholder units in <code>lunar-settings</code> (plus added a Mode selector), and discarded unread <code>xcb_input_xi_passive_grab_device</code> reply cookies in <code>lunar-wm</code>.</td></tr>
           <tr><td><strong>v1.1.4</strong></td><td><strong>Instant Boot-to-Login &amp; Faster Session Startup</strong>: removed boot-blocking <code>Before=display-manager.service</code> and <code>network-online.target</code> waits from <code>lunar-de-autoupdate.service</code> (now triggered asynchronously after boot via <code>lunar-de-autoupdate.timer</code>) to eliminate the ~17s Plymouth stall &amp; TTY flash, and parallelized non-blocking post-login tasks in <code>lunar-session</code> so <code>lunar-wm</code> and <code>lunar-panel</code> appear immediately. <strong>Lunar Greeter Mouse Cursor &amp; Input Fix</strong>: explicitly applied the standard <code>left_ptr</code> cursor on both the X11 root window and all greeter windows in <code>lunar-greeter</code> and added <code>xserver-xorg-input-libinput</code> to package dependencies. <strong>Login Screen, Avatar &amp; Display Manager Settings</strong>: added a dedicated <em>Login Screen</em> page in <code>lunar-settings</code> (backed by polkit-authorized <code>lunar-greeter-admin</code>) to configure login wallpaper (bundled, custom, or Sync with Desktop), blur/dim/card opacity, accent color, clock format, power buttons, and session grouping, manage user profile pictures (<code>~/.face</code> &amp; AccountsService), and switch cleanly between <strong>Lunar Greeter (LightDM)</strong> and <strong>Zorin / GNOME (GDM3)</strong>. <strong>What's New Update Popup</strong>: added <code>lunar-whats-new</code> (GTK3 dark glassmorphism release highlights window + <code>What's New in Lunar DE</code> App Menu entry) that automatically launches once after updating to a new version.</td></tr>
           <tr><td><strong>v1.1.3</strong></td><td><strong>Lunar Greeter (Optional LightDM Login Screen Package)</strong>: added standalone <code>lunar-greeter</code> package (<code>sudo apt install lunar-greeter</code>) published in the APT repository without forcibly replacing <code>gdm3</code>. Built with fast native GTK3 + Cairo dark glassmorphism matching <code>lunar-lock</code>: multi-monitor blurred wallpaper backdrops, all local user accounts with circular avatars &amp; active indicators, clickable current-DE pill directly beneath the password input opening an extensible categorized DE picker (<strong>Lunar</strong> / <strong>Zorin</strong> / <strong>Custom</strong> + <code>X-Lunar-Category</code> &amp; <code>/etc/lunar-de/greeter-categories.ini</code> + <code>unknown_de_mode=auto|custom</code>), top bar with clock/date, Caps Lock badge, keyboard layout switcher, and Sleep/Restart/Shut Down power menu, customizable via <code>/etc/lunar-de/greeter.conf</code>, with safe <code>--test</code> preview mode and Preview button in <code>lunar-settings</code>.</td></tr>
@@ -1245,7 +1246,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.1.5 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.1.6 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1305,7 +1306,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.1.5 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.1.6 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1407,7 +1408,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.5 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.6 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();
