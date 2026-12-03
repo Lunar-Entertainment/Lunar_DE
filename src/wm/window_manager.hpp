@@ -60,6 +60,9 @@ struct ClientWindow {
     bool click_grabbed = false;
     bool bg_input_active = false;
     bool parked_offscreen = false;
+    bool rule_borderless_set = false;
+    bool rule_borderless = false;
+    float rule_opacity = 1.0f;
     uint16_t bg_seat_ptr = 0;
     uint16_t bg_seat_kbd = 0;
     xcb_window_t bg_key_wid = XCB_WINDOW_NONE;
@@ -106,12 +109,22 @@ private:
         Workspace2,
         Workspace3,
         Workspace4,
+        Workspace5,
+        Workspace6,
+        Workspace7,
+        Workspace8,
+        Workspace9,
         WorkspacePrev,
         WorkspaceNext,
         MoveWorkspace1,
         MoveWorkspace2,
         MoveWorkspace3,
         MoveWorkspace4,
+        MoveWorkspace5,
+        MoveWorkspace6,
+        MoveWorkspace7,
+        MoveWorkspace8,
+        MoveWorkspace9,
         LockScreen,
         ClipboardHistory,
         WorkspaceOverview,
@@ -128,12 +141,13 @@ private:
 
     struct WindowRule {
         std::string match; // case-insensitive substring matching WM_CLASS or title
-        int desktop = -1;  // -1=unchanged, 0..3=workspace, 99=sticky
+        int desktop = -1;  // -1=unchanged, >=0=0-based workspace index
+        bool sticky = false;
         bool has_borderless = false;
         bool borderless = false;
         bool fullscreen = false;
         bool maximized = false;
-        float opacity = 0.0f; // 0.0=unchanged, else 0.3..1.0
+        float opacity = 0.0f; // 0.0=unchanged, else 0.20..1.0
     };
 
     struct KeyBinding {
@@ -163,6 +177,7 @@ private:
 
     struct WpFadeAnim {
         bool active = false;
+        bool stepped = false;
         std::chrono::steady_clock::time_point start_time{};
         std::chrono::steady_clock::time_point last_step_time{};
         float duration_sec = 0.55f;
@@ -286,7 +301,7 @@ private:
 
     void manage_desktop(xcb_window_t win);
     void manage_dock(xcb_window_t win);
-    void manage_client(xcb_window_t win);
+    void manage_client(xcb_window_t win, bool start_minimized = false);
     void unmanage_window(xcb_window_t win, bool destroyed = false);
 
     void recompute_workarea();
@@ -471,6 +486,8 @@ private:
     uint32_t num_desktops_ = 4;
 
     bool alt_tab_active_ = false;
+    uint16_t alt_tab_mod_mask_ = XCB_MOD_MASK_1;
+    xcb_keysym_t alt_tab_keysym_ = XK_Tab;
     std::vector<xcb_window_t> alt_tab_list_;
     size_t alt_tab_idx_ = 0;
     xcb_window_t alt_tab_win_ = XCB_WINDOW_NONE;
@@ -526,6 +543,7 @@ private:
 
     volatile sig_atomic_t running_ = 0;
     volatile sig_atomic_t restart_requested_ = 0;
+    bool pid_file_written_ = false;
     std::string display_tag_ = "0";
     std::time_t last_panel_spawn_time_ = 0;
     std::time_t last_picom_spawn_time_ = 0;

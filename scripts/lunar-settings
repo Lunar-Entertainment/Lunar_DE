@@ -88,10 +88,22 @@ SHORTCUT_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
             ("shortcut_workspace_2", "Switch to Workspace 2"),
             ("shortcut_workspace_3", "Switch to Workspace 3"),
             ("shortcut_workspace_4", "Switch to Workspace 4"),
+            ("shortcut_workspace_5", "Switch to Workspace 5"),
+            ("shortcut_workspace_6", "Switch to Workspace 6"),
+            ("shortcut_workspace_7", "Switch to Workspace 7"),
+            ("shortcut_workspace_8", "Switch to Workspace 8"),
+            ("shortcut_workspace_9", "Switch to Workspace 9"),
+            ("shortcut_workspace_prev", "Switch to Previous Workspace"),
+            ("shortcut_workspace_next", "Switch to Next Workspace"),
             ("shortcut_move_workspace_1", "Move Window to Workspace 1"),
             ("shortcut_move_workspace_2", "Move Window to Workspace 2"),
             ("shortcut_move_workspace_3", "Move Window to Workspace 3"),
             ("shortcut_move_workspace_4", "Move Window to Workspace 4"),
+            ("shortcut_move_workspace_5", "Move Window to Workspace 5"),
+            ("shortcut_move_workspace_6", "Move Window to Workspace 6"),
+            ("shortcut_move_workspace_7", "Move Window to Workspace 7"),
+            ("shortcut_move_workspace_8", "Move Window to Workspace 8"),
+            ("shortcut_move_workspace_9", "Move Window to Workspace 9"),
         ],
     ),
 ]
@@ -119,10 +131,22 @@ SHORTCUT_DEFAULTS: dict[str, str] = {
     "shortcut_workspace_2": "Super+2",
     "shortcut_workspace_3": "Super+3",
     "shortcut_workspace_4": "Super+4",
+    "shortcut_workspace_5": "Super+5",
+    "shortcut_workspace_6": "Super+6",
+    "shortcut_workspace_7": "Super+7",
+    "shortcut_workspace_8": "Super+8",
+    "shortcut_workspace_9": "Super+9",
+    "shortcut_workspace_prev": "Super+Ctrl+Left",
+    "shortcut_workspace_next": "Super+Ctrl+Right",
     "shortcut_move_workspace_1": "Super+Shift+1",
     "shortcut_move_workspace_2": "Super+Shift+2",
     "shortcut_move_workspace_3": "Super+Shift+3",
     "shortcut_move_workspace_4": "Super+Shift+4",
+    "shortcut_move_workspace_5": "Super+Shift+5",
+    "shortcut_move_workspace_6": "Super+Shift+6",
+    "shortcut_move_workspace_7": "Super+Shift+7",
+    "shortcut_move_workspace_8": "Super+Shift+8",
+    "shortcut_move_workspace_9": "Super+Shift+9",
     "shortcut_exit_wm": "Super+Escape",
 }
 
@@ -430,6 +454,21 @@ def save_settings(s: dict[str, Any]) -> None:
     for sk in SHORTCUT_DEFAULTS:
         lines.append(f"{sk}={s.get(sk, SHORTCUT_DEFAULTS[sk])}")
     ini_path = cdir / "settings.ini"
+    managed_keys = {ln.split("=", 1)[0].strip().lower() for ln in lines if "=" in ln}
+    if ini_path.is_file():
+        try:
+            seen_extra: set[str] = set()
+            for raw in ini_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = raw.strip()
+                if not stripped or stripped.startswith(("#", ";", "[")) or "=" not in stripped:
+                    continue
+                ek, ev = stripped.split("=", 1)
+                ek_low = ek.strip().lower()
+                if ek_low and ek_low not in managed_keys and ek_low not in seen_extra:
+                    seen_extra.add(ek_low)
+                    lines.append(f"{ek.strip()}={ev.strip()}")
+        except OSError:
+            pass
     tmp_path = cdir / f"settings.ini.tmp.{os.getpid()}"
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, ini_path)
@@ -462,18 +501,12 @@ class _XEvent(ctypes.Union):
 
 
 _X11: Any = None
-_X11_ERR_CB: Any = None
 
 
 def _x11_lib() -> Any:
-    global _X11, _X11_ERR_CB
+    global _X11
     if _X11 is None:
         lib = ctypes.cdll.LoadLibrary("libX11.so.6")
-        err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-        _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
-        lib.XSetErrorHandler.argtypes = [err_cb_type]
-        lib.XSetErrorHandler.restype = ctypes.c_void_p
-        lib.XSetErrorHandler(_X11_ERR_CB)
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
         lib.XOpenDisplay.restype = ctypes.c_void_p
         lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
@@ -766,6 +799,11 @@ class LunarSettingsWindow(Gtk.Window):
         self.ws_buttons: dict[int, Gtk.Button] = {}
         self.wp_tiles: dict[str, Gtk.Button] = {}
         self.shortcut_buttons: dict[str, Gtk.Button] = {}
+        self.setting_switches: dict[str, Gtk.Switch] = {}
+        self.panel_opacity_scale: Gtk.Scale | None = None
+        self.desktop_icon_size_scale: Gtk.Scale | None = None
+        self.wp_cycle_sec_spin: Gtk.SpinButton | None = None
+        self.wp_fade_scale: Gtk.Scale | None = None
         self.super_full_switch: Gtk.Switch | None = None
         self.show_borders_switch: Gtk.Switch | None = None
         self.border_width_spin: Gtk.SpinButton | None = None
@@ -898,7 +936,12 @@ class LunarSettingsWindow(Gtk.Window):
 
         cur_ws = max(1, int(self.settings["workspaces"]))
         if getattr(self, "ws_spin", None) is not None and int(self.ws_spin.get_value()) != cur_ws:
-            self.ws_spin.set_value(cur_ws)
+            if not self.syncing_ui:
+                self.syncing_ui = True
+                self.ws_spin.set_value(cur_ws)
+                self.syncing_ui = False
+            else:
+                self.ws_spin.set_value(cur_ws)
         for n, btn in self.ws_buttons.items():
             ctx = btn.get_style_context()
             if n == cur_ws:
@@ -993,6 +1036,7 @@ class LunarSettingsWindow(Gtk.Window):
             self._apply_change(reload_wm=reload_wm, reload_panel=reload_panel)
 
         sw.connect("notify::active", on_notify)
+        self.setting_switches[key] = sw
         row.pack_start(labels, True, True, 0)
         row.pack_end(sw, False, False, 0)
         return row
@@ -1173,6 +1217,7 @@ class LunarSettingsWindow(Gtk.Window):
             self._apply_change(reload_wm=False, reload_panel=True)
 
         op_scale.connect("value-changed", on_op_changed)
+        self.panel_opacity_scale = op_scale
         op_row.pack_start(op_lbl, False, False, 0)
         op_row.pack_start(op_scale, True, True, 0)
         card_theme.pack_start(op_row, False, False, 4)
@@ -1202,30 +1247,45 @@ class LunarSettingsWindow(Gtk.Window):
         qlive_row.set_selection_mode(Gtk.SelectionMode.NONE)
         qlive_row.set_row_spacing(6)
         qlive_row.set_column_spacing(6)
-        data = call_live_tool(["list", "--json"])
-        q_items = data if isinstance(data, list) else []
-        for it in q_items[:6]:
-            wid = str(it.get("id", ""))
-            title = str(it.get("title", wid))
-            thumb = str(it.get("thumbnail", ""))
-            btn = Gtk.Button()
-            btn.get_style_context().add_class("wp-tile")
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            img = Gtk.Image()
-            img.set_size_request(112, 63)
-            if thumb and Path(thumb).is_file():
-                try:
-                    img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 112, 63, False))
-                except Exception:
-                    pass
-            lbl = Gtk.Label(label=title[:15], xalign=0)
-            lbl.get_style_context().add_class("lunar-subtitle")
-            vb.pack_start(img, False, False, 0)
-            vb.pack_start(lbl, False, False, 0)
-            btn.add(vb)
-            btn.connect("clicked", self._on_live_tile_clicked, wid)
-            self.app_live_tiles[wid] = btn
-            qlive_row.add(btn)
+        qlive_loading = Gtk.Label(label="Loading live wallpapers...", xalign=0)
+        qlive_loading.get_style_context().add_class("lunar-subtitle")
+        qlive_row.add(qlive_loading)
+
+        def _populate_qlive(data: Any) -> bool:
+            for ch in list(qlive_row.get_children()):
+                qlive_row.remove(ch)
+            self.app_live_tiles.clear()
+            q_items = data if isinstance(data, list) else []
+            live_on = bool(self.settings.get("live_wallpaper_enabled", False))
+            cur_live = str(self.settings.get("live_wallpaper_source", ""))
+            for it in q_items[:6]:
+                wid = str(it.get("id", ""))
+                title = str(it.get("title", wid))
+                thumb = str(it.get("thumbnail", ""))
+                btn = Gtk.Button()
+                btn.get_style_context().add_class("wp-tile")
+                if live_on and wid == cur_live:
+                    btn.get_style_context().add_class("active-choice")
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                img = Gtk.Image()
+                img.set_size_request(112, 63)
+                if thumb and Path(thumb).is_file():
+                    try:
+                        img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 112, 63, False))
+                    except Exception:
+                        pass
+                lbl = Gtk.Label(label=title[:15], xalign=0)
+                lbl.get_style_context().add_class("lunar-subtitle")
+                vb.pack_start(img, False, False, 0)
+                vb.pack_start(lbl, False, False, 0)
+                btn.add(vb)
+                btn.connect("clicked", self._on_live_tile_clicked, wid)
+                self.app_live_tiles[wid] = btn
+                qlive_row.add(btn)
+            qlive_row.show_all()
+            return False
+
+        self._run_live_tool_async(["list", "--json"], _populate_qlive, timeout=5.0)
         card_qlive.pack_start(qlive_row, False, False, 0)
 
         qlive_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -1423,6 +1483,7 @@ class LunarSettingsWindow(Gtk.Window):
             self._apply_change(reload_wm=False, reload_panel=True)
 
         sec_spin.connect("value-changed", on_sec_changed)
+        self.wp_cycle_sec_spin = sec_spin
         sec_row.pack_end(sec_spin, False, False, 0)
         card_cfg.pack_start(sec_row, False, False, 0)
 
@@ -1439,6 +1500,7 @@ class LunarSettingsWindow(Gtk.Window):
             self._apply_change(reload_wm=True, reload_panel=False)
 
         fade_scale.connect("value-changed", on_fade_changed)
+        self.wp_fade_scale = fade_scale
         fade_row.pack_start(fade_scale, True, True, 0)
         card_cfg.pack_start(fade_row, False, False, 0)
         wrap.pack_start(card_cfg, False, False, 0)
@@ -1501,68 +1563,88 @@ class LunarSettingsWindow(Gtk.Window):
         threading.Thread(target=worker, daemon=True).start()
         return False
 
+    def _run_live_tool_async(self, args: list[str], on_done: Any = None, timeout: float = 10.0) -> None:
+        def _worker() -> None:
+            res = call_live_tool(args, timeout=timeout)
+            if on_done is not None:
+                GLib.idle_add(on_done, res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _rebuild_live_gallery(self) -> None:
         if self.live_wp_flow is None:
             return
         for child in list(self.live_wp_flow.get_children()):
             self.live_wp_flow.remove(child)
         self.live_wp_tiles.clear()
-
-        items = call_live_tool(["list", "--json"])
-        if not isinstance(items, list) or not items:
-            lbl = Gtk.Label(label="No bundled or custom live wallpapers found.", xalign=0)
-            lbl.get_style_context().add_class("lunar-subtitle")
-            self.live_wp_flow.add(lbl)
-            self.live_wp_flow.show_all()
-            return
-
-        live_on = bool(self.settings.get("live_wallpaper_enabled", False))
-        cur_live = str(self.settings.get("live_wallpaper_source", ""))
-        for it in items:
-            wid = str(it.get("id", ""))
-            title = str(it.get("title", wid))
-            mtype = str(it.get("type", "html")).upper()
-            thumb = str(it.get("thumbnail", ""))
-            is_custom = bool(it.get("custom", False))
-
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            btn = Gtk.Button()
-            btn.get_style_context().add_class("wp-tile")
-            if live_on and wid == cur_live:
-                btn.get_style_context().add_class("active-choice")
-
-            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            img = Gtk.Image()
-            img.set_size_request(144, 81)
-            if thumb and Path(thumb).is_file():
-                try:
-                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 144, 81, False)
-                    img.set_from_pixbuf(pb)
-                except Exception:
-                    pass
-            vb.pack_start(img, False, False, 0)
-
-            meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            lbl = Gtk.Label(label=title[:18], xalign=0)
-            lbl.get_style_context().add_class("lunar-subtitle")
-            badge = Gtk.Label(label=mtype)
-            badge.get_style_context().add_class("lunar-key")
-            meta_row.pack_start(lbl, True, True, 0)
-            meta_row.pack_end(badge, False, False, 0)
-            vb.pack_start(meta_row, False, False, 0)
-
-            btn.add(vb)
-            btn.connect("clicked", self._on_live_tile_clicked, wid)
-            self.live_wp_tiles[wid] = btn
-            card.pack_start(btn, False, False, 0)
-
-            if is_custom:
-                rm_btn = Gtk.Button(label="Remove Custom")
-                rm_btn.connect("clicked", self._on_live_remove_clicked, wid)
-                card.pack_start(rm_btn, False, False, 0)
-
-            self.live_wp_flow.add(card)
+        loading = Gtk.Label(label="Loading live wallpapers...", xalign=0)
+        loading.get_style_context().add_class("lunar-subtitle")
+        self.live_wp_flow.add(loading)
         self.live_wp_flow.show_all()
+
+        def _apply_items(items: Any) -> bool:
+            if self.live_wp_flow is None:
+                return False
+            for child in list(self.live_wp_flow.get_children()):
+                self.live_wp_flow.remove(child)
+            self.live_wp_tiles.clear()
+            if not isinstance(items, list) or not items:
+                lbl = Gtk.Label(label="No bundled or custom live wallpapers found.", xalign=0)
+                lbl.get_style_context().add_class("lunar-subtitle")
+                self.live_wp_flow.add(lbl)
+                self.live_wp_flow.show_all()
+                return False
+
+            live_on = bool(self.settings.get("live_wallpaper_enabled", False))
+            cur_live = str(self.settings.get("live_wallpaper_source", ""))
+            for it in items:
+                wid = str(it.get("id", ""))
+                title = str(it.get("title", wid))
+                mtype = str(it.get("type", "html")).upper()
+                thumb = str(it.get("thumbnail", ""))
+                is_custom = bool(it.get("custom", False))
+
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                btn = Gtk.Button()
+                btn.get_style_context().add_class("wp-tile")
+                if live_on and wid == cur_live:
+                    btn.get_style_context().add_class("active-choice")
+
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                img = Gtk.Image()
+                img.set_size_request(144, 81)
+                if thumb and Path(thumb).is_file():
+                    try:
+                        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(thumb, 144, 81, False)
+                        img.set_from_pixbuf(pb)
+                    except Exception:
+                        pass
+                vb.pack_start(img, False, False, 0)
+
+                meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                lbl = Gtk.Label(label=title[:18], xalign=0)
+                lbl.get_style_context().add_class("lunar-subtitle")
+                badge = Gtk.Label(label=mtype)
+                badge.get_style_context().add_class("lunar-key")
+                meta_row.pack_start(lbl, True, True, 0)
+                meta_row.pack_end(badge, False, False, 0)
+                vb.pack_start(meta_row, False, False, 0)
+
+                btn.add(vb)
+                btn.connect("clicked", self._on_live_tile_clicked, wid)
+                self.live_wp_tiles[wid] = btn
+                card.pack_start(btn, False, False, 0)
+
+                if is_custom:
+                    rm_btn = Gtk.Button(label="Remove Custom")
+                    rm_btn.connect("clicked", self._on_live_remove_clicked, wid)
+                    card.pack_start(rm_btn, False, False, 0)
+
+                self.live_wp_flow.add(card)
+            self.live_wp_flow.show_all()
+            return False
+
+        self._run_live_tool_async(["list", "--json"], _apply_items, timeout=5.0)
 
     def _sync_live_status_from_disk(self) -> None:
         fresh = load_settings()
@@ -1585,27 +1667,26 @@ class LunarSettingsWindow(Gtk.Window):
         if sw.get_active():
             src = str(self.settings.get("live_wallpaper_source", "") or "")
             args = ["set", src] if src else ["start"]
-            call_live_tool(args)
         else:
-            call_live_tool(["stop"])
-        self._sync_live_status_from_disk()
+            args = ["stop"]
+        self._run_live_tool_async(args, lambda _r: (self._sync_live_status_from_disk(), False)[1])
 
     def _on_live_tile_clicked(self, _btn: Gtk.Button, wid: str) -> None:
-        call_live_tool(["set", wid])
-        self._sync_live_status_from_disk()
+        self._run_live_tool_async(["set", wid], lambda _r: (self._sync_live_status_from_disk(), False)[1])
 
     def _on_live_next_clicked(self, _btn: Gtk.Button) -> None:
-        call_live_tool(["next"])
-        self._sync_live_status_from_disk()
+        self._run_live_tool_async(["next"], lambda _r: (self._sync_live_status_from_disk(), False)[1])
 
     def _on_live_stop_clicked(self, _btn: Gtk.Button) -> None:
-        call_live_tool(["stop"])
-        self._sync_live_status_from_disk()
+        self._run_live_tool_async(["stop"], lambda _r: (self._sync_live_status_from_disk(), False)[1])
 
     def _on_live_remove_clicked(self, _btn: Gtk.Button, wid: str) -> None:
-        call_live_tool(["remove", wid])
-        self._sync_live_status_from_disk()
-        self._rebuild_live_gallery()
+        def _done(_r: Any) -> bool:
+            self._sync_live_status_from_disk()
+            self._rebuild_live_gallery()
+            return False
+
+        self._run_live_tool_async(["remove", wid], _done)
 
     def _on_live_option_changed(self, *_args: Any) -> None:
         if self.syncing_ui:
@@ -1619,8 +1700,10 @@ class LunarSettingsWindow(Gtk.Window):
         save_settings(self.settings)
         if self.settings.get("live_wallpaper_enabled"):
             src = str(self.settings.get("live_wallpaper_source", "") or "")
-            call_live_tool(["set", src] if src else ["start"])
-            self._sync_live_status_from_disk()
+            self._run_live_tool_async(
+                ["set", src] if src else ["start"],
+                lambda _r: (self._sync_live_status_from_disk(), False)[1],
+            )
 
     def _on_live_add_clicked(self, _btn: Gtk.Button) -> None:
         dlg = Gtk.FileChooserDialog(
@@ -1650,10 +1733,14 @@ class LunarSettingsWindow(Gtk.Window):
         dlg.destroy()
         if not chosen:
             return
-        res = call_live_tool(["add", chosen, "--apply"])
-        if isinstance(res, dict) and res.get("ok"):
-            self._sync_live_status_from_disk()
-            self._rebuild_live_gallery()
+
+        def _after_add(res: Any) -> bool:
+            if isinstance(res, dict) and res.get("ok"):
+                self._sync_live_status_from_disk()
+                self._rebuild_live_gallery()
+            return False
+
+        self._run_live_tool_async(["add", chosen, "--apply"], _after_add, timeout=15.0)
 
     def _load_next_thumb_batch(self) -> bool:
         for _ in range(3):
@@ -1668,21 +1755,27 @@ class LunarSettingsWindow(Gtk.Window):
         return bool(self.wp_queue)
 
     def _apply_wallpaper_value(self, value: str) -> None:
+        def _finish_static(sync_live: bool = False) -> bool:
+            if sync_live:
+                self._sync_live_status_from_disk()
+            cdir = config_dir()
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "wallpaper").write_text(value + "\n", encoding="utf-8")
+            if hasattr(self, "wp_status_label"):
+                self.wp_status_label.set_text(f"Active: {value}")
+            for p_str, btn in self.wp_tiles.items():
+                ctx = btn.get_style_context()
+                if p_str == value:
+                    ctx.add_class("active-choice")
+                else:
+                    ctx.remove_class("active-choice")
+            send_lunar_ipc(reload_wm=True, reload_panel=True, reload_wallpaper=True)
+            return False
+
         if self.settings.get("live_wallpaper_enabled"):
-            call_live_tool(["stop"])
-            self._sync_live_status_from_disk()
-        cdir = config_dir()
-        cdir.mkdir(parents=True, exist_ok=True)
-        (cdir / "wallpaper").write_text(value + "\n", encoding="utf-8")
-        if hasattr(self, "wp_status_label"):
-            self.wp_status_label.set_text(f"Active: {value}")
-        for p_str, btn in self.wp_tiles.items():
-            ctx = btn.get_style_context()
-            if p_str == value:
-                ctx.add_class("active-choice")
-            else:
-                ctx.remove_class("active-choice")
-        send_lunar_ipc(reload_wm=True, reload_panel=True, reload_wallpaper=True)
+            self._run_live_tool_async(["stop"], lambda _r: _finish_static(True), timeout=6.0)
+        else:
+            _finish_static(False)
 
     def _on_wp_cycle_toggled(self, sw: Gtk.Switch, _pspec: Any) -> None:
         if self.syncing_ui:
@@ -2312,6 +2405,7 @@ class LunarSettingsWindow(Gtk.Window):
             self._apply_change(reload_wm=True, reload_panel=False)
 
         sz_scale.connect("value-changed", on_sz_changed)
+        self.desktop_icon_size_scale = sz_scale
         sz_row.pack_start(sz_scale, True, True, 0)
         card_desk.pack_start(sz_row, False, False, 4)
         wrap.pack_start(card_desk, False, False, 0)
@@ -2501,7 +2595,7 @@ class LunarSettingsWindow(Gtk.Window):
 
         def save_rules_lines(items: list[dict[str, str]]) -> None:
             config_dir().mkdir(parents=True, exist_ok=True)
-            lines = ["# match|desktop(0-3 or -1)|borderless(0/1)|fullscreen(0/1)|maximized(0/1)|opacity(0 or 20-100)"]
+            lines = ["# match|desktop(1-N, sticky, or -1)|borderless(0/1)|fullscreen(0/1)|maximized(0/1)|opacity(0 or 0.30-1.0 / 20-100)"]
             for it in items:
                 lines.append(
                     f"{it['match']}|{it['desktop']}|{it['borderless']}|{it['fullscreen']}|{it['maximized']}|{it['opacity']}"
@@ -2519,18 +2613,30 @@ class LunarSettingsWindow(Gtk.Window):
                 rules_list_box.pack_start(empty, False, False, 0)
             for idx, it in enumerate(items):
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                ws_num = int(it["desktop"]) if it["desktop"].lstrip("-").isdigit() else -1
+                desk_raw = it["desktop"].strip().lower()
                 tags = []
-                if ws_num >= 0:
-                    tags.append(f"WS {ws_num + 1}")
+                if desk_raw in ("sticky", "all"):
+                    tags.append("Sticky (All WS)")
+                elif desk_raw.lstrip("-").isdigit():
+                    ws_num = int(desk_raw)
+                    if ws_num >= 1:
+                        tags.append(f"WS {ws_num}")
                 if it["borderless"] == "1":
                     tags.append("Borderless")
                 if it["fullscreen"] == "1":
                     tags.append("Fullscreen")
                 if it["maximized"] == "1":
                     tags.append("Maximized")
-                if it["opacity"].isdigit() and int(it["opacity"]) > 0:
-                    tags.append(f"Opacity {it['opacity']}%")
+                op_raw = it["opacity"].strip()
+                if op_raw:
+                    try:
+                        op_f = float(op_raw)
+                        if 0.0 < op_f <= 1.0:
+                            tags.append(f"Opacity {int(round(op_f * 100))}%")
+                        elif op_f > 1.0:
+                            tags.append(f"Opacity {int(round(op_f))}%")
+                    except ValueError:
+                        pass
                 summary = ", ".join(tags) if tags else "Default"
                 lbl = Gtk.Label(label=f"{it['match']}  →  {summary}", xalign=0)
                 row.pack_start(lbl, True, True, 0)
@@ -2550,7 +2656,13 @@ class LunarSettingsWindow(Gtk.Window):
         rule_match_entry = Gtk.Entry()
         rule_match_entry.set_placeholder_text("App class/title (e.g. discord, spotify, sober)")
         rule_ws_combo = Gtk.ComboBoxText()
-        for label_txt, val in [("Any WS", "-1"), ("WS 1", "0"), ("WS 2", "1"), ("WS 3", "2"), ("WS 4", "3")]:
+        cur_ws = max(4, min(32, int(self.settings.get("workspaces", 4))))
+        ws_choices = (
+            [("Any WS", "-1")]
+            + [(f"WS {i}", str(i)) for i in range(1, cur_ws + 1)]
+            + [("Sticky (All WS)", "sticky")]
+        )
+        for label_txt, val in ws_choices:
             rule_ws_combo.append(val, label_txt)
         rule_ws_combo.set_active_id("-1")
         rule_borderless_cb = Gtk.CheckButton(label="Borderless")
@@ -2611,6 +2723,16 @@ class LunarSettingsWindow(Gtk.Window):
         wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         scripts_bin = self._find_lunar_scripts_bin()
 
+        def _run_scripts_cmd_async(cmd: list[str], timeout: float = 5.0) -> None:
+            def _worker() -> None:
+                try:
+                    subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+                except Exception:
+                    pass
+                GLib.idle_add(refresh_scripts_list)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         card_presets, _ = self._make_card(
             "One-Click Background Script Presets",
             "Run per-window macros in the background via Lunar MPX seats without stealing your keyboard or mouse focus.",
@@ -2623,14 +2745,12 @@ class LunarSettingsWindow(Gtk.Window):
         ]:
             b = Gtk.Button(label=label)
             def _add_preset(_btn: Gtk.Button, pk: str = preset_key) -> None:
-                subprocess.run([scripts_bin, "add-preset", pk], check=False)
-                refresh_scripts_list()
+                _run_scripts_cmd_async([scripts_bin, "add-preset", pk], timeout=5.0)
             b.connect("clicked", _add_preset)
             preset_row.pack_start(b, False, False, 0)
         stop_all_btn = Gtk.Button(label="Stop All")
         def _stop_all(_btn: Gtk.Button) -> None:
-            subprocess.run([scripts_bin, "stop-all"], check=False)
-            refresh_scripts_list()
+            _run_scripts_cmd_async([scripts_bin, "stop-all"], timeout=5.0)
         stop_all_btn.connect("clicked", _stop_all)
         preset_row.pack_end(stop_all_btn, False, False, 0)
         card_presets.pack_start(preset_row, False, False, 4)
@@ -2643,22 +2763,9 @@ class LunarSettingsWindow(Gtk.Window):
         list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card_list.pack_start(list_box, False, False, 4)
 
-        def refresh_scripts_list() -> None:
-            for ch in list_box.get_children():
+        def _render_scripts_list(items: list[dict[str, Any]]) -> bool:
+            for ch in list(list_box.get_children()):
                 list_box.remove(ch)
-            items: list[dict[str, Any]] = []
-            try:
-                cp = subprocess.run(
-                    [scripts_bin, "list", "--json"],
-                    capture_output=True, text=True, timeout=3, check=False,
-                )
-                if cp.returncode == 0 and cp.stdout.strip():
-                    data = json.loads(cp.stdout)
-                    if isinstance(data, list):
-                        items = data
-            except Exception:
-                items = []
-
             if not items:
                 lbl = Gtk.Label(
                     label="No scripts configured yet. Click a preset above or create a custom script below.",
@@ -2690,20 +2797,37 @@ class LunarSettingsWindow(Gtk.Window):
                 if not running:
                     toggle_btn.get_style_context().add_class("lunar-accent-btn")
                 def _on_toggle(_b: Gtk.Button, script_id: str = sid, is_run: bool = running) -> None:
-                    subprocess.run([scripts_bin, "stop" if is_run else "start", script_id], check=False)
-                    refresh_scripts_list()
+                    _run_scripts_cmd_async([scripts_bin, "stop" if is_run else "start", script_id], timeout=5.0)
                 toggle_btn.connect("clicked", _on_toggle)
 
                 rm_btn = Gtk.Button(label="Delete")
                 def _on_rm(_b: Gtk.Button, script_id: str = sid) -> None:
-                    subprocess.run([scripts_bin, "remove", script_id], check=False)
-                    refresh_scripts_list()
+                    _run_scripts_cmd_async([scripts_bin, "remove", script_id], timeout=5.0)
                 rm_btn.connect("clicked", _on_rm)
 
                 row.pack_end(rm_btn, False, False, 0)
                 row.pack_end(toggle_btn, False, False, 0)
                 list_box.pack_start(row, False, False, 0)
             list_box.show_all()
+            return False
+
+        def refresh_scripts_list() -> None:
+            def _worker() -> None:
+                items: list[dict[str, Any]] = []
+                try:
+                    cp = subprocess.run(
+                        [scripts_bin, "list", "--json"],
+                        capture_output=True, text=True, timeout=3.0, check=False,
+                    )
+                    if cp.returncode == 0 and cp.stdout.strip():
+                        data = json.loads(cp.stdout)
+                        if isinstance(data, list):
+                            items = data
+                except Exception:
+                    items = []
+                GLib.idle_add(_render_scripts_list, items)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         refresh_btn = Gtk.Button(label="Refresh Status")
         refresh_btn.connect("clicked", lambda _b: refresh_scripts_list())
@@ -2746,11 +2870,10 @@ class LunarSettingsWindow(Gtk.Window):
             ]
             if not cb_loop.get_active():
                 cmd.append("--no-loop")
-            subprocess.run(cmd, check=False)
             e_name.set_text("")
             e_target.set_text("")
             e_script.set_text("")
-            refresh_scripts_list()
+            _run_scripts_cmd_async(cmd, timeout=5.0)
 
         add_btn.connect("clicked", _on_create)
         grid.attach(Gtk.Label(label="Name:", xalign=0), 0, 0, 1, 1)
@@ -3214,10 +3337,34 @@ class LunarSettingsWindow(Gtk.Window):
             pass
         return []
 
+    def _run_connect_cmd_async(self, args: list[str], timeout: float = 5.0) -> None:
+        def _worker() -> None:
+            try:
+                subprocess.run(
+                    [script_tool_path("lunar-connect"), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=timeout,
+                )
+            except Exception:
+                pass
+            GLib.idle_add(self._refresh_connect_info)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_connect_info(self) -> None:
-        info = call_script_json("lunar-connect", ["pair-info", "--json"], timeout=3.0)
-        if not isinstance(info, dict):
-            return
+        def _worker() -> None:
+            info = call_script_json("lunar-connect", ["pair-info", "--json"], timeout=3.0)
+            if not isinstance(info, dict):
+                return
+            uri = str(info.get("uri", ""))
+            qr_mat = self._compute_qr_matrix(uri) if uri else []
+            GLib.idle_add(self._apply_connect_info, info, qr_mat)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_connect_info(self, info: dict[str, Any], qr_mat: list[list[bool]]) -> bool:
         uri = str(info.get("uri", ""))
         ts_uri = str(info.get("tailscale_uri", "") or "")
         pin = str(info.get("pin", "------"))
@@ -3233,7 +3380,7 @@ class LunarSettingsWindow(Gtk.Window):
         self.connect_current_uri = uri
         self.connect_ts_uri = ts_uri
         if uri:
-            self.connect_qr_matrix = self._compute_qr_matrix(uri)
+            self.connect_qr_matrix = qr_mat
         if self.connect_pin_lbl is not None:
             self.connect_pin_lbl.set_markup(f"Pairing PIN: <b><big>{GLib.markup_escape_text(pin)}</big></b>")
         if self.connect_uri_lbl is not None:
@@ -3267,6 +3414,7 @@ class LunarSettingsWindow(Gtk.Window):
             self.connect_status_lbl.set_text(f"Daemon Status: {st}")
         if self.connect_qr_area is not None:
             self.connect_qr_area.queue_draw()
+        return False
 
     def _draw_connect_qr(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
         w = widget.get_allocated_width()
@@ -3317,9 +3465,9 @@ class LunarSettingsWindow(Gtk.Window):
         self.connect_status_lbl = Gtk.Label(label="Daemon Status: Checking...", xalign=0)
         btn_start = Gtk.Button(label="Start Daemon")
         btn_start.get_style_context().add_class("suggested-action")
-        btn_start.connect("clicked", lambda *_: (call_script_json("lunar-connect", ["start"]), self._refresh_connect_info()))
+        btn_start.connect("clicked", lambda *_: self._run_connect_cmd_async(["start"], timeout=5.0))
         btn_stop = Gtk.Button(label="Stop")
-        btn_stop.connect("clicked", lambda *_: (call_script_json("lunar-connect", ["stop"]), self._refresh_connect_info()))
+        btn_stop.connect("clicked", lambda *_: self._run_connect_cmd_async(["stop"], timeout=5.0))
         ctrl_row.pack_start(self.connect_status_lbl, True, True, 0)
         ctrl_row.pack_end(btn_stop, False, False, 0)
         ctrl_row.pack_end(btn_start, False, False, 0)
@@ -3347,7 +3495,7 @@ class LunarSettingsWindow(Gtk.Window):
         hint.get_style_context().add_class("lunar-subtitle")
         act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_rot = Gtk.Button(label="Rotate PIN")
-        btn_rot.connect("clicked", lambda *_: (subprocess.run([script_tool_path("lunar-connect"), "rotate-pin"], check=False), self._refresh_connect_info()))
+        btn_rot.connect("clicked", lambda *_: self._run_connect_cmd_async(["rotate-pin"], timeout=5.0))
         btn_copy = Gtk.Button(label="Copy Pair URI")
         def _copy_uri(_b: Gtk.Button) -> None:
             if self.connect_current_uri:
@@ -3589,8 +3737,38 @@ class LunarSettingsWindow(Gtk.Window):
         self.syncing_ui = True
         self.settings.clear()
         self.settings.update(DEFAULT_SETTINGS)
+        for key, sw in self.setting_switches.items():
+            if key in self.settings:
+                sw.set_active(bool(self.settings[key]))
+        if self.panel_opacity_scale is not None:
+            self.panel_opacity_scale.set_value(int(self.settings["panel_opacity"]))
+        if self.term_opacity_scale is not None:
+            self.term_opacity_scale.set_value(int(self.settings["terminal_opacity"]))
+        if self.desktop_icon_size_scale is not None:
+            self.desktop_icon_size_scale.set_value(int(self.settings["desktop_icon_size"]))
+        if self.wp_cycle_sec_spin is not None:
+            self.wp_cycle_sec_spin.set_value(int(self.settings["wallpaper_cycle_seconds"]))
+        if self.wp_fade_scale is not None:
+            self.wp_fade_scale.set_value(int(self.settings["wallpaper_fade_ms"]))
+        if getattr(self, "ws_spin", None) is not None:
+            self.ws_spin.set_value(max(1, int(self.settings["workspaces"])))
+        if self.live_wp_switch is not None:
+            self.live_wp_switch.set_active(bool(self.settings["live_wallpaper_enabled"]))
+        if self.live_mute_switch is not None:
+            self.live_mute_switch.set_active(bool(self.settings["live_wallpaper_mute"]))
+        if self.live_pause_fs_switch is not None:
+            self.live_pause_fs_switch.set_active(bool(self.settings["live_wallpaper_pause_fullscreen"]))
+        if self.live_engine_combo is not None:
+            self.live_engine_combo.set_active_id(str(self.settings["live_wallpaper_engine"]))
+        if self.live_wp_status_label is not None:
+            st = "Enabled" if self.settings["live_wallpaper_enabled"] else "Disabled"
+            src = self.settings["live_wallpaper_source"] or "None"
+            self.live_wp_status_label.set_text(f"Service: {st} — Source: {src}")
+        if self.connect_remote_entry is not None:
+            self.connect_remote_entry.set_text(str(self.settings.get("connect_remote_url", "") or ""))
         self.syncing_ui = False
         self._apply_change(reload_wm=True, reload_panel=True)
+        self._refresh_connect_info()
 
 
 def main() -> int:

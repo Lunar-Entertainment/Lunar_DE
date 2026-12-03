@@ -375,6 +375,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 
 
 _CAPTURE_LOCK = threading.Lock()
+_GDK_DISPLAY_CACHE: dict[str, Any] = {}
 _X11_INIT_THREADS_DONE = False
 _KEY_ALIASES = {
     "enter": "Return",
@@ -1049,17 +1050,26 @@ def capture_screen_jpeg(
             rx, ry, rw, rh = chosen_mon["x"], chosen_mon["y"], chosen_mon["width"], chosen_mon["height"]
 
     jpg_bytes: bytes | None = None
-    # Fast path: in-process Gdk capture
+    # Fast path: in-process Gdk capture (cached Gdk.Display per display string; never mutate os.environ)
     with _CAPTURE_LOCK:
         try:
-            old_disp = os.environ.get("DISPLAY")
-            os.environ["DISPLAY"] = display
             import gi
 
             gi.require_version("Gdk", "3.0")
             from gi.repository import Gdk
 
-            gdk_disp = Gdk.Display.open(display) or Gdk.Display.get_default()
+            gdk_disp = _GDK_DISPLAY_CACHE.get(display)
+            if gdk_disp is not None and hasattr(gdk_disp, "is_closed") and gdk_disp.is_closed():
+                _GDK_DISPLAY_CACHE.pop(display, None)
+                gdk_disp = None
+            if gdk_disp is None:
+                default_disp = Gdk.Display.get_default()
+                if default_disp is not None and default_disp.get_name() == display and not default_disp.is_closed():
+                    gdk_disp = default_disp
+                else:
+                    gdk_disp = Gdk.Display.open(display)
+                if gdk_disp is not None:
+                    _GDK_DISPLAY_CACHE[display] = gdk_disp
             if gdk_disp:
                 screen = gdk_disp.get_default_screen()
                 root = screen.get_root_window()
@@ -1079,9 +1089,6 @@ def capture_screen_jpeg(
                         jpg_bytes = bytes(buf)
         except Exception:
             jpg_bytes = None
-        finally:
-            if old_disp is not None:
-                os.environ["DISPLAY"] = old_disp
 
     # Reliable fallback: ffmpeg x11grab
     if jpg_bytes is None:
@@ -1219,7 +1226,6 @@ def _set_wallpaper(query: str, display: str) -> dict[str, Any]:
     cfg_dir = get_config_dir()
     cfg_dir.mkdir(parents=True, exist_ok=True)
     if q.upper() == "CYCLE_ALL" or q.lower() == "cycle":
-        (cfg_dir / "wallpaper").write_text("CYCLE_ALL\n", encoding="utf-8")
         target_str = "CYCLE_ALL"
     else:
         all_wps = find_wallpapers()
@@ -1234,7 +1240,24 @@ def _set_wallpaper(query: str, display: str) -> dict[str, Any]:
         if not matched:
             return {"ok": False, "error": f"No wallpaper matching '{q}' found."}
         target_str = str(matched)
-        (cfg_dir / "wallpaper").write_text(target_str + "\n", encoding="utf-8")
+
+    # Stop any active live wallpaper first so static wallpaper changes appear immediately
+    lw_bin = next(
+        (
+            str(p)
+            for p in (
+                Path(__file__).resolve().parent / "lunar-live-wallpaper",
+                Path("/usr/local/bin/lunar-live-wallpaper"),
+                Path("/usr/bin/lunar-live-wallpaper"),
+            )
+            if p.is_file()
+        ),
+        shutil.which("lunar-live-wallpaper") or "",
+    )
+    if lw_bin:
+        run_cmd_sync([lw_bin, "stop"], display=display, timeout=4.0)
+
+    (cfg_dir / "wallpaper").write_text(target_str + "\n", encoding="utf-8")
 
     # Notify lunar-wm (kWmReloadWallpaper = 2) and lunar-panel (kPanelReloadWallpaper = 6)
     send_x11_client_message(display, 0, "_LUNAR_WM_ACTION", 2, propagate_to_root=True)
@@ -1357,11 +1380,22 @@ class LunarLiveDaemon:
     def poll_commands(self) -> None:
         if not CMD_PATH.exists():
             return
+        tmp_cmd = CMD_PATH.with_name(f".{CMD_PATH.name}.{os.getpid()}.{time.monotonic_ns()}.proc")
         try:
-            cmds = CMD_PATH.read_text(encoding="utf-8").splitlines()
-            CMD_PATH.unlink(missing_ok=True)
-        except Exception:
+            os.replace(CMD_PATH, tmp_cmd)
+        except FileNotFoundError:
             return
+        except OSError:
+            return
+        try:
+            cmds = tmp_cmd.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            cmds = []
+        finally:
+            try:
+                tmp_cmd.unlink(missing_ok=True)
+            except OSError:
+                pass
         for raw in cmds:
             cmd = raw.strip()
             if not cmd:
@@ -1640,7 +1674,7 @@ class LunarLiveDaemon:
                     "move_to_workspace_1": "Super_L+Shift+1",
                     "move_to_workspace_2": "Super_L+Shift+2",
                 }
-                await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", key_map[action]], disp, 3.0)
+                await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--", key_map[action]], disp, 3.0)
             elif action == "center":
                 mons = await asyncio.to_thread(parse_monitors, disp)
                 mx, my, mw, mh = (0, 0, 1920, 1080)
@@ -1748,6 +1782,7 @@ class LunarLiveDaemon:
                     return {"ok": False, "error": "Missing text for action='type'."}
                 if ("\n" in text or not text.isascii()) and shutil.which("xclip"):
                     def _xclip_copy(val_s: str) -> tuple[int, str]:
+                        p: subprocess.Popen[bytes] | None = None
                         try:
                             p = subprocess.Popen(
                                 ["xclip", "-i", "-selection", "clipboard"],
@@ -1758,11 +1793,19 @@ class LunarLiveDaemon:
                             )
                             p.communicate(val_s.encode("utf-8"), timeout=2.0)
                             return p.returncode or 0, ""
+                        except subprocess.TimeoutExpired:
+                            if p is not None:
+                                p.kill()
+                                try:
+                                    p.wait(timeout=1.0)
+                                except Exception:
+                                    pass
+                            return 1, "xclip timed out"
                         except Exception as exc:
                             return 1, str(exc)
 
                     await asyncio.to_thread(_xclip_copy, text)
-                    await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--clearmodifiers", "ctrl+v"], disp, 3.0)
+                    await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--clearmodifiers", "--", "ctrl+v"], disp, 3.0)
                 else:
                     await asyncio.to_thread(
                         run_cmd_sync,
@@ -1777,7 +1820,7 @@ class LunarLiveDaemon:
                 if not key_raw:
                     return {"ok": False, "error": "Missing key for action='key'."}
                 chord = _normalize_key_chord(key_raw)
-                await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--clearmodifiers", chord], disp, 3.0)
+                await asyncio.to_thread(run_cmd_sync, ["xdotool", "key", "--clearmodifiers", "--", chord], disp, 3.0)
                 return {"ok": True, "action": "key", "key": chord}
 
             if action in ("scroll_up", "scroll_down"):
@@ -1868,7 +1911,7 @@ class LunarLiveDaemon:
                                 2.0,
                             )
                         return f"mpris:{players[0]}"
-                    run_cmd_sync(["xdotool", "key", xkey], disp, 2.0)
+                    run_cmd_sync(["xdotool", "key", "--", xkey], disp, 2.0)
                     return f"key:{xkey}"
 
                 via = await asyncio.to_thread(_mpris_or_key)
@@ -1879,22 +1922,37 @@ class LunarLiveDaemon:
             action = str(args.get("action", "")).strip()
             val = str(args.get("value", "")).strip()
             if action == "switch_workspace":
+                def _read_root_cardinal(atom: str, default: int) -> int:
+                    rc_p, out_p, _ = run_cmd_sync(["xprop", "-display", disp, "-root", atom], disp, 2.0)
+                    if rc_p == 0 and "=" in out_p:
+                        m = re.search(r"(\d+)", out_p.split("=", 1)[1])
+                        if m:
+                            return int(m.group(1))
+                    return default
+
+                num_desks = max(1, min(16, await asyncio.to_thread(_read_root_cardinal, "_NET_NUMBER_OF_DESKTOPS", 4)))
+                cur_desk = await asyncio.to_thread(_read_root_cardinal, "_NET_CURRENT_DESKTOP", 0)
                 vlow = val.lower()
-                if vlow in ("1", "0", "workspace 1", "first"):
+                if vlow == "next":
+                    idx = (cur_desk + 1) % num_desks
+                elif vlow in ("prev", "previous"):
+                    idx = (cur_desk + num_desks - 1) % num_desks
+                elif vlow in ("1", "0", "workspace 1", "first"):
                     idx = 0
-                elif vlow in ("2", "workspace 2", "second", "next"):
-                    idx = 1
+                elif vlow in ("2", "workspace 2", "second"):
+                    idx = min(num_desks - 1, 1)
                 elif vlow in ("3", "workspace 3", "third"):
-                    idx = 2
+                    idx = min(num_desks - 1, 2)
                 elif vlow in ("4", "workspace 4", "fourth"):
-                    idx = 3
+                    idx = min(num_desks - 1, 3)
                 else:
-                    try:
-                        idx = max(0, min(3, int(vlow) - 1))
-                    except Exception:
-                        idx = 0
+                    m_num = re.search(r"(\d+)", vlow)
+                    if m_num:
+                        idx = max(0, min(num_desks - 1, int(m_num.group(1)) - 1))
+                    else:
+                        return {"ok": False, "error": f"Invalid workspace '{val}' (valid 1..{num_desks}, 'next', 'prev')"}
                 send_x11_client_message(disp, 0, "_NET_CURRENT_DESKTOP", idx, 0, propagate_to_root=True)
-                return {"ok": True, "workspace": idx + 1}
+                return {"ok": True, "workspace": idx + 1, "num_workspaces": num_desks}
             if action == "set_wallpaper":
                 return await asyncio.to_thread(_set_wallpaper, val, disp)
             if action == "set_bar_layout":
@@ -1909,15 +1967,18 @@ class LunarLiveDaemon:
                 replaced = False
                 if ini_path.exists():
                     for line in ini_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if line.strip().lower().startswith("panel_layout="):
+                        if re.match(r"^\s*panel_layout\s*=", line, re.IGNORECASE):
                             ini_lines.append(f"panel_layout={layout}")
                             replaced = True
                         else:
                             ini_lines.append(line)
                 if not replaced:
-                    ini_lines.insert(0, f"panel_layout={layout}")
-                ini_path.write_text("\n".join(ini_lines) + "\n", encoding="utf-8")
+                    ini_lines.append(f"panel_layout={layout}")
+                tmp = ini_path.with_name(f"{ini_path.name}.tmp.{os.getpid()}")
+                tmp.write_text("\n".join(ini_lines) + "\n", encoding="utf-8")
+                os.replace(tmp, ini_path)
                 (cfg_dir / "panel_layout").write_text(layout + "\n", encoding="utf-8")
+                send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 6, 0, propagate_to_root=True)
                 panel_win = get_root_window_prop_win(disp, "_LUNAR_PANEL_WINDOW")
                 if panel_win:
                     send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 12)
@@ -1961,6 +2022,7 @@ class LunarLiveDaemon:
                 return {"ok": True, "clipboard": out[:2000]}
             if action == "set_clipboard":
                 def _xclip_set(val_s: str) -> tuple[int, str]:
+                    p: subprocess.Popen[bytes] | None = None
                     try:
                         p = subprocess.Popen(
                             ["xclip", "-i", "-selection", "clipboard"],
@@ -1971,12 +2033,28 @@ class LunarLiveDaemon:
                         )
                         p.communicate(val_s.encode("utf-8"), timeout=2.0)
                         return p.returncode or 0, ""
+                    except subprocess.TimeoutExpired:
+                        if p is not None:
+                            p.kill()
+                            try:
+                                p.wait(timeout=1.0)
+                            except Exception:
+                                pass
+                        return 1, "xclip timed out"
                     except Exception as exc:
                         return 1, str(exc)
 
                 rc, err = await asyncio.to_thread(_xclip_set, val)
                 return {"ok": rc == 0, "error": err} if rc != 0 else {"ok": True, "chars": len(val)}
             if action == "run_command":
+                if os.environ.get("LUNAR_LIVE_ALLOW_SHELL", "").strip() != "1":
+                    return {
+                        "ok": False,
+                        "error": (
+                            "Arbitrary shell commands are disabled for safety when Screen Vision is available. "
+                            "Set LUNAR_LIVE_ALLOW_SHELL=1 to explicitly opt in."
+                        ),
+                    }
                 if not val:
                     return {"ok": False, "error": "Empty command."}
                 proc = await asyncio.create_subprocess_shell(
@@ -2054,6 +2132,7 @@ class LunarLiveDaemon:
             # Fallback: focus/launch Antigravity desktop IDE and copy prompt to clipboard
             if shutil.which("xclip"):
                 def _xclip_prompt(val_s: str) -> None:
+                    p: subprocess.Popen[bytes] | None = None
                     try:
                         p = subprocess.Popen(
                             ["xclip", "-i", "-selection", "clipboard"],
@@ -2063,6 +2142,13 @@ class LunarLiveDaemon:
                             stderr=subprocess.DEVNULL,
                         )
                         p.communicate(val_s.encode("utf-8"), timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        if p is not None:
+                            p.kill()
+                            try:
+                                p.wait(timeout=1.0)
+                            except Exception:
+                                pass
                     except Exception:
                         pass
 
@@ -2177,28 +2263,55 @@ class LunarLiveDaemon:
             if act == "list":
                 uid = os.getuid()
                 rc, out, _ = await asyncio.to_thread(
-                    run_cmd_sync, ["ps", "-u", str(uid), "-o", "pid=,comm=,%mem="], disp, 3.0
+                    run_cmd_sync, ["ps", "-u", str(uid), "-o", "pid=,%mem=,comm="], disp, 3.0
                 )
                 procs = []
                 for line in out.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        procs.append({"pid": int(parts[0]), "name": parts[1], "mem": parts[2] if len(parts) > 2 else ""})
-                return {"ok": True, "processes": procs[:40]}
+                    parts = line.strip().split(None, 2)
+                    if len(parts) >= 3:
+                        try:
+                            pid_val = int(parts[0])
+                        except ValueError:
+                            continue
+                        procs.append({"pid": pid_val, "name": parts[2], "mem": parts[1]})
+                return {"ok": rc == 0, "processes": procs[:40]}
             sig = signal.SIGKILL if args.get("force") else signal.SIGTERM
+            protected = {
+                "lunar-wm",
+                "lunar-panel",
+                "lunar-session",
+                "xorg",
+                "picom",
+                "systemd",
+                "dbus-daemon",
+                "lunar-notify",
+            }
             pid_arg = args.get("pid")
             killed = []
-            if pid_arg:
+            if pid_arg is not None:
                 try:
-                    os.kill(int(pid_arg), sig)
-                    killed.append(int(pid_arg))
+                    p = int(pid_arg)
+                except (ValueError, TypeError):
+                    return {"ok": False, "error": f"Invalid pid: {pid_arg}"}
+                if p <= 1:
+                    return {"ok": False, "error": f"Refusing to terminate invalid/system PID {p}."}
+                if p == os.getpid():
+                    return {"ok": False, "error": "Refusing to terminate lunar-live daemon process."}
+                try:
+                    comm = Path(f"/proc/{p}/comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                except OSError:
+                    comm = ""
+                if comm in protected:
+                    return {"ok": False, "error": f"Refusing to terminate protected daemon '{comm}' (PID {p})."}
+                try:
+                    os.kill(p, sig)
+                    killed.append(p)
                 except OSError as exc:
                     return {"ok": False, "error": str(exc)}
             elif args.get("name"):
                 nm = str(args["name"]).strip().lower()
                 if not nm:
                     return {"ok": False, "error": "Missing process name."}
-                protected = {"lunar-wm", "lunar-panel", "lunar-session", "xorg", "picom", "systemd", "dbus-daemon"}
                 rc, out, _ = await asyncio.to_thread(run_cmd_sync, ["ps", "-u", str(os.getuid()), "-o", "pid=,comm="], disp, 2.0)
                 for line in out.splitlines():
                     parts = line.split(None, 1)
@@ -2209,7 +2322,7 @@ class LunarLiveDaemon:
                     except ValueError:
                         continue
                     comm = parts[1].strip().lower()
-                    if p == os.getpid() or comm in protected:
+                    if p <= 1 or p == os.getpid() or comm in protected:
                         continue
                     if comm == nm or (len(nm) >= 3 and nm in comm):
                         try:
@@ -2374,13 +2487,29 @@ class LunarLiveDaemon:
                         pass
                     ws = None
 
+        async def reap_proc(proc: asyncio.subprocess.Process | None) -> None:
+            if proc is None:
+                return
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.8)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
         if not ws:
             rec_proc, play_proc = await audio_pipes_task
             for p in (rec_proc, play_proc):
-                try:
-                    p.terminate()
-                except ProcessLookupError:
-                    pass
+                await reap_proc(p)
             self.status = "error"
             self.last_error = last_exc or "Failed to connect to Gemini Live"
             self.sync_state(force=True)
@@ -2450,20 +2579,19 @@ class LunarLiveDaemon:
                 if pcm_out is None:
                     break
                 if len(pcm_out) == 0:
-                    # Flush sentinel on barge-in: swap to clean paplay pipe
-                    try:
-                        play_proc.terminate()
-                    except ProcessLookupError:
-                        pass
+                    # Flush sentinel on barge-in: reap old paplay and swap to clean pipe
+                    await reap_proc(play_proc)
                     play_proc = await spawn_fresh_paplay()
                     continue
                 if play_proc.stdin is None or play_proc.returncode is not None:
+                    await reap_proc(play_proc)
                     play_proc = await spawn_fresh_paplay()
                 try:
                     assert play_proc.stdin is not None
                     play_proc.stdin.write(pcm_out)
                     await play_proc.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError):
+                    await reap_proc(play_proc)
                     play_proc = await spawn_fresh_paplay()
 
         async def stream_vision() -> None:

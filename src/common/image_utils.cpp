@@ -428,28 +428,20 @@ ImageBuffer cover_scale_rgb(const std::vector<uint8_t>& src_rgb, uint32_t src_w,
     return result;
 }
 
-ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
-    ImageBuffer result;
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return result;
+namespace {
 
+bool decode_png_rgb_into(FILE* fp, std::vector<uint8_t>& rgb, std::vector<png_bytep>& rows,
+                         uint32_t& out_w, uint32_t& out_h) {
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_quiet_warning_cb);
-    if (!png) {
-        std::fclose(fp);
-        return result;
-    }
+    if (!png) return false;
     png_infop info = png_create_info_struct(png);
     if (!info) {
         png_destroy_read_struct(&png, nullptr, nullptr);
-        std::fclose(fp);
-        return result;
+        return false;
     }
-    std::vector<uint8_t> rgb;
-    std::vector<png_bytep> rows;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
-        std::fclose(fp);
-        return result;
+        return false;
     }
 
     png_init_io(png, fp);
@@ -474,8 +466,7 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
     png_read_update_info(png, info);
     if (src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192) {
         png_destroy_read_struct(&png, &info, nullptr);
-        std::fclose(fp);
-        return result;
+        return false;
     }
 
     rgb.resize(static_cast<size_t>(src_w) * src_h * 3);
@@ -485,7 +476,24 @@ ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, ui
     }
     png_read_image(png, rows.data());
     png_destroy_read_struct(&png, &info, nullptr);
+    out_w = src_w;
+    out_h = src_h;
+    return true;
+}
+
+} // namespace
+
+ImageBuffer load_png_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
+    ImageBuffer result;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return result;
+
+    std::vector<uint8_t> rgb;
+    std::vector<png_bytep> rows;
+    uint32_t src_w = 0, src_h = 0;
+    const bool ok = decode_png_rgb_into(fp, rgb, rows, src_w, src_h);
     std::fclose(fp);
+    if (!ok) return result;
 
     return cover_scale_rgb(rgb, src_w, src_h, 3, target_w, target_h);
 }
@@ -893,16 +901,61 @@ std::vector<WallpaperEntry> collect_wallpapers() {
     return entries;
 }
 
+namespace {
+
+std::vector<fs::path> live_wallpaper_runtime_dirs() {
+    std::vector<fs::path> dirs;
+    std::error_code ec;
+    if (const char* lt = std::getenv("LUNAR_LIVE_TMP_DIR"); lt && *lt && fs::is_directory(lt, ec)) {
+        dirs.emplace_back(lt);
+    }
+    if (const char* rt = std::getenv("XDG_RUNTIME_DIR"); rt && *rt && fs::is_directory(rt, ec)) {
+        fs::path p(rt);
+        if (std::find(dirs.begin(), dirs.end(), p) == dirs.end()) dirs.push_back(std::move(p));
+    }
+    fs::path uid_tmp("/tmp/lunar-de-" + std::to_string(static_cast<unsigned long>(getuid())));
+    if (fs::is_directory(uid_tmp, ec) && std::find(dirs.begin(), dirs.end(), uid_tmp) == dirs.end()) {
+        dirs.push_back(std::move(uid_tmp));
+    }
+    dirs.emplace_back("/tmp");
+    return dirs;
+}
+
+bool is_live_pid_running(pid_t pid) {
+    if (pid <= 1) return false;
+    if (::kill(pid, 0) != 0) return false;
+    std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (std::getline(st, line)) {
+        const size_t rp = line.rfind(')');
+        if (rp != std::string::npos && rp + 2 < line.size()) {
+            const char state = line[rp + 2];
+            if (state == 'Z' || state == 'X') return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 ActiveLiveWallpaper read_active_live_wallpaper() {
     ActiveLiveWallpaper res;
     const std::string tag = live_display_tag();
-    const fs::path pid_file = "/tmp/lunar-live-wallpaper-" + tag + ".pid";
-    std::ifstream pin(pid_file);
-    long pid_val = 0;
-    if (!(pin >> pid_val) || pid_val <= 1) return res;
-    if (::kill(static_cast<pid_t>(pid_val), 0) != 0) return res;
+    fs::path st_file;
+    for (const auto& dir : live_wallpaper_runtime_dirs()) {
+        const fs::path pid_file = dir / ("lunar-live-wallpaper-" + tag + ".pid");
+        std::ifstream pin(pid_file);
+        long pid_val = 0;
+        if (!(pin >> pid_val) || !is_live_pid_running(static_cast<pid_t>(pid_val))) continue;
+        const fs::path cand_json = dir / ("lunar-live-wallpaper-" + tag + ".json");
+        std::error_code ec;
+        if (fs::is_regular_file(cand_json, ec)) {
+            st_file = cand_json;
+            break;
+        }
+    }
+    if (st_file.empty()) return res;
 
-    const fs::path st_file = "/tmp/lunar-live-wallpaper-" + tag + ".json";
     std::ifstream jin(st_file);
     if (!jin.is_open()) return res;
     std::string raw((std::istreambuf_iterator<char>(jin)), std::istreambuf_iterator<char>());
@@ -955,23 +1008,19 @@ void safe_jpeg_error_exit(j_common_ptr cinfo) {
 }
 } // namespace
 
-ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
-    ImageBuffer result;
-    if (path.empty() || target_w == 0 || target_h == 0) return result;
+namespace {
 
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return result;
-
+bool decode_jpeg_raw_into(FILE* fp, uint16_t target_w, uint16_t target_h,
+                          std::vector<uint8_t>& src_buf, uint32_t& out_w, uint32_t& out_h,
+                          uint32_t& out_comps) {
     jpeg_decompress_struct cinfo{};
     SafeJpegErrorMgr jerr{};
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = safe_jpeg_error_exit;
 
-    std::vector<uint8_t> src_rgb;
     if (setjmp(jerr.env)) {
         jpeg_destroy_decompress(&cinfo);
-        std::fclose(fp);
-        return {};
+        return false;
     }
 
     jpeg_create_decompress(&cinfo);
@@ -979,8 +1028,7 @@ ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, u
 
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         jpeg_destroy_decompress(&cinfo);
-        std::fclose(fp);
-        return result;
+        return false;
     }
 
     cinfo.out_color_space = JCS_RGB;
@@ -1001,20 +1049,50 @@ ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, u
     if (src_w == 0 || src_h == 0 || src_w > 16384 || src_h > 16384 ||
         static_cast<uint64_t>(src_w) * src_h > 64000000ULL || (comps != 3 && comps != 1)) {
         jpeg_destroy_decompress(&cinfo);
-        std::fclose(fp);
-        return result;
+        return false;
     }
 
-    src_rgb.resize(static_cast<size_t>(src_w) * src_h * comps);
+    src_buf.resize(static_cast<size_t>(src_w) * src_h * comps);
     while (cinfo.output_scanline < src_h) {
-        uint8_t* row_ptr = src_rgb.data() + static_cast<size_t>(cinfo.output_scanline) * src_w * comps;
+        uint8_t* row_ptr = src_buf.data() + static_cast<size_t>(cinfo.output_scanline) * src_w * comps;
         jpeg_read_scanlines(&cinfo, &row_ptr, 1);
     }
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
-    std::fclose(fp);
+    out_w = src_w;
+    out_h = src_h;
+    out_comps = comps;
+    return true;
+}
 
-    return cover_scale_rgb(src_rgb, src_w, src_h, comps, target_w, target_h);
+} // namespace
+
+ImageBuffer load_jpeg_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
+    ImageBuffer result;
+    if (path.empty() || target_w == 0 || target_h == 0) return result;
+
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return result;
+
+    std::vector<uint8_t> src_buf;
+    uint32_t src_w = 0, src_h = 0, comps = 0;
+    const bool ok = decode_jpeg_raw_into(fp, target_w, target_h, src_buf, src_w, src_h, comps);
+    std::fclose(fp);
+    if (!ok) return result;
+
+    if (comps == 1) {
+        std::vector<uint8_t> rgb(static_cast<size_t>(src_w) * src_h * 3);
+        const size_t n = static_cast<size_t>(src_w) * src_h;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t v = src_buf[i];
+            rgb[i * 3] = v;
+            rgb[i * 3 + 1] = v;
+            rgb[i * 3 + 2] = v;
+        }
+        return cover_scale_rgb(rgb, src_w, src_h, 3, target_w, target_h);
+    }
+
+    return cover_scale_rgb(src_buf, src_w, src_h, comps, target_w, target_h);
 }
 
 ImageBuffer load_image_cover_scaled(const std::string& path, uint16_t target_w, uint16_t target_h) {
@@ -1406,13 +1484,31 @@ struct FontRenderer::Impl {
         cg.w = static_cast<uint16_t>(g->bitmap.width);
         cg.h = static_cast<uint16_t>(g->bitmap.rows);
         if (cg.w > 0 && cg.h > 0 && g->bitmap.buffer) {
-            cg.cov.resize(static_cast<size_t>(cg.w) * cg.h);
             const int pitch = g->bitmap.pitch;
-            for (uint16_t row = 0; row < cg.h; ++row) {
-                const uint8_t* src_row = (pitch >= 0)
-                    ? (g->bitmap.buffer + static_cast<size_t>(row) * pitch)
-                    : (g->bitmap.buffer + static_cast<size_t>(cg.h - 1 - row) * (-pitch));
-                std::memcpy(cg.cov.data() + static_cast<size_t>(row) * cg.w, src_row, cg.w);
+            const int abs_pitch = std::abs(pitch);
+            if (g->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY && abs_pitch >= static_cast<int>(cg.w)) {
+                cg.cov.resize(static_cast<size_t>(cg.w) * cg.h);
+                for (uint16_t row = 0; row < cg.h; ++row) {
+                    const uint8_t* src_row = (pitch >= 0)
+                        ? (g->bitmap.buffer + static_cast<size_t>(row) * static_cast<size_t>(abs_pitch))
+                        : (g->bitmap.buffer + static_cast<size_t>(cg.h - 1 - row) * static_cast<size_t>(abs_pitch));
+                    std::memcpy(cg.cov.data() + static_cast<size_t>(row) * cg.w, src_row, cg.w);
+                }
+            } else if (g->bitmap.pixel_mode == FT_PIXEL_MODE_MONO &&
+                       abs_pitch >= static_cast<int>((cg.w + 7u) / 8u)) {
+                cg.cov.resize(static_cast<size_t>(cg.w) * cg.h, 0);
+                for (uint16_t row = 0; row < cg.h; ++row) {
+                    const uint8_t* src_row = (pitch >= 0)
+                        ? (g->bitmap.buffer + static_cast<size_t>(row) * static_cast<size_t>(abs_pitch))
+                        : (g->bitmap.buffer + static_cast<size_t>(cg.h - 1 - row) * static_cast<size_t>(abs_pitch));
+                    uint8_t* dst_row = cg.cov.data() + static_cast<size_t>(row) * cg.w;
+                    for (uint16_t col = 0; col < cg.w; ++col) {
+                        dst_row[col] = (src_row[col >> 3] & (0x80u >> (col & 7u))) ? 255u : 0u;
+                    }
+                }
+            } else {
+                cg.w = 0;
+                cg.h = 0;
             }
         }
         auto [ins_it, ok] = cache.emplace(key, std::move(cg));
@@ -1494,51 +1590,82 @@ std::vector<std::string> FontRenderer::wrap_text_lines(const std::string& utf8, 
                                                      int max_px, int max_lines) const {
     std::vector<std::string> lines;
     if (utf8.empty() || max_lines <= 0) return lines;
+
+    // Normalize line breaks into paragraphs (strip \r, split on \n)
+    std::vector<std::string> paragraphs;
+    size_t pstart = 0;
+    while (pstart <= utf8.size()) {
+        size_t nl = utf8.find('\n', pstart);
+        std::string para = (nl == std::string::npos)
+            ? utf8.substr(pstart)
+            : utf8.substr(pstart, nl - pstart);
+        para.erase(std::remove(para.begin(), para.end(), '\r'), para.end());
+        paragraphs.push_back(std::move(para));
+        if (nl == std::string::npos) break;
+        pstart = nl + 1;
+    }
+
     if (max_lines == 1) {
-        lines.push_back(ellipsize_text(utf8, px_size, max_px));
+        std::string flat;
+        for (const auto& p : paragraphs) {
+            if (!p.empty()) {
+                if (!flat.empty()) flat.push_back(' ');
+                flat += p;
+            }
+        }
+        if (!flat.empty()) lines.push_back(ellipsize_text(flat, px_size, max_px));
         return lines;
     }
 
-    // Split into words first; preserve clean word boundaries
-    std::vector<std::string> words;
-    size_t pos = 0;
-    while (pos < utf8.size()) {
-        while (pos < utf8.size() && utf8[pos] == ' ') ++pos;
-        if (pos >= utf8.size()) break;
-        const size_t start = pos;
-        while (pos < utf8.size() && utf8[pos] != ' ') ++pos;
-        words.push_back(utf8.substr(start, pos - start));
-    }
-    if (words.empty()) return lines;
+    for (size_t pi = 0; pi < paragraphs.size() && static_cast<int>(lines.size()) < max_lines; ++pi) {
+        const std::string& para = paragraphs[pi];
+        std::vector<std::string> words;
+        size_t pos = 0;
+        while (pos < para.size()) {
+            while (pos < para.size() && (para[pos] == ' ' || para[pos] == '\t')) ++pos;
+            if (pos >= para.size()) break;
+            const size_t start = pos;
+            while (pos < para.size() && para[pos] != ' ' && para[pos] != '\t') ++pos;
+            words.push_back(para.substr(start, pos - start));
+        }
+        if (words.empty()) continue;
 
-    std::string cur;
-    size_t wi = 0;
-    while (wi < words.size() && static_cast<int>(lines.size()) < max_lines - 1) {
-        const std::string cand = cur.empty() ? words[wi] : (cur + " " + words[wi]);
-        if (measure_text(cand, px_size) <= max_px) {
-            cur = cand;
-            ++wi;
-        } else if (cur.empty()) {
-            lines.push_back(ellipsize_text(words[wi], px_size, max_px));
-            ++wi;
-        } else {
+        std::string cur;
+        size_t wi = 0;
+        while (wi < words.size() && static_cast<int>(lines.size()) < max_lines - 1) {
+            const std::string cand = cur.empty() ? words[wi] : (cur + " " + words[wi]);
+            if (measure_text(cand, px_size) <= max_px) {
+                cur = cand;
+                ++wi;
+            } else if (cur.empty()) {
+                lines.push_back(ellipsize_text(words[wi], px_size, max_px));
+                ++wi;
+            } else {
+                lines.push_back(cur);
+                cur.clear();
+            }
+        }
+        if (!cur.empty() && static_cast<int>(lines.size()) < max_lines - 1) {
             lines.push_back(cur);
             cur.clear();
         }
-    }
-    if (!cur.empty() && static_cast<int>(lines.size()) < max_lines - 1) {
-        lines.push_back(cur);
-        cur.clear();
-    }
-
-    // Remaining words go onto final line and get ellipsized
-    std::string rem;
-    for (size_t j = wi; j < words.size(); ++j) {
-        if (!rem.empty()) rem.push_back(' ');
-        rem += words[j];
-    }
-    if (!rem.empty()) {
-        lines.push_back(ellipsize_text(rem, px_size, max_px));
+        if (wi < words.size() && static_cast<int>(lines.size()) == max_lines - 1) {
+            std::string rem = cur;
+            for (size_t j = wi; j < words.size(); ++j) {
+                if (!rem.empty()) rem.push_back(' ');
+                rem += words[j];
+            }
+            for (size_t pj = pi + 1; pj < paragraphs.size(); ++pj) {
+                if (!paragraphs[pj].empty()) {
+                    if (!rem.empty()) rem.push_back(' ');
+                    rem += paragraphs[pj];
+                }
+            }
+            if (!rem.empty()) {
+                lines.push_back(ellipsize_text(rem, px_size, max_px));
+            }
+            break;
+        }
     }
     return lines;
 }
@@ -1572,10 +1699,10 @@ void FontRenderer::draw_text(ImageBuffer& target, int x, int baseline_y, const s
         if (rx0 >= rx1 || ry0 >= ry1) continue;
 
         for (int py = ry0; py < ry1; ++py) {
-            const uint8_t* cov_row = cg->cov.data() + static_cast<size_t>(py - gy) * cg->w - gx;
+            const uint8_t* cov_row = cg->cov.data() + static_cast<size_t>(py - gy) * cg->w;
             uint32_t* dst_row = target.pixels.data() + static_cast<size_t>(py) * tw;
             for (int px = rx0; px < rx1; ++px) {
-                const uint32_t cov = cov_row[px];
+                const uint32_t cov = cov_row[px - gx];
                 if (cov == 0) continue;
                 if (cov == 255) {
                     dst_row[px] = rgb & 0x00FFFFFF;
@@ -1931,7 +2058,7 @@ void draw_arc_aa(ImageBuffer& buf, float cx, float cy, float r,
             if (cov <= 0.0f) continue;
 
             float deg = std::atan2(dy, dx) / kDegToRad;
-            if (deg < start_deg - 180.0f) deg += 360.0f;
+            while (deg < start_deg) deg += 360.0f;
             if (deg >= start_deg && deg <= end_deg) {
                 blend_pixel(buf, px, py, rgb, alpha * cov);
             }

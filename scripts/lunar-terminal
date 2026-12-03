@@ -503,11 +503,22 @@ def main(argv: list[str] | None = None) -> int:
         return [shell], envp
 
     def close_page_widget(scroll: Gtk.ScrolledWindow, term: Vte.Terminal) -> None:
+        if getattr(scroll, "_lunar_closing", False):
+            return
+        scroll._lunar_closing = True  # type: ignore[attr-defined]
         if term in terminals:
             terminals.remove(term)
         idx = notebook.page_num(scroll)
         if idx >= 0:
             notebook.remove_page(idx)
+        try:
+            term.destroy()
+        except Exception:
+            pass
+        try:
+            scroll.destroy()
+        except Exception:
+            pass
         update_tab_bar_visibility()
         if notebook.get_n_pages() == 0:
             Gtk.main_quit()
@@ -563,6 +574,19 @@ def main(argv: list[str] | None = None) -> int:
                         wd = cand_wd
             except Exception:
                 pass
+        def on_spawn_done(t: Any, pid: int, err: Any, *_extra: Any) -> None:
+            if err is not None or pid < 0:
+                msg = getattr(err, "message", None) or (str(err) if err is not None else f"Failed to start {argv_cmd[0]}")
+                sys.stderr.write(f"lunar-terminal: spawn failed: {msg}\n")
+                if t in terminals:
+                    try:
+                        t.feed(
+                            f"\r\n\x1b[1;31m[Lunar Terminal] Failed to start command:\x1b[0m {msg}\r\n"
+                            "Press Ctrl+Shift+W to close this tab.\r\n".encode("utf-8")
+                        )
+                    except Exception:
+                        close_page_widget(scroll, term)
+
         term.spawn_async(
             Vte.PtyFlags.DEFAULT,
             wd,
@@ -573,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
             None,
             -1,
             None,
-            lambda *_: None,
+            on_spawn_done,
         )
 
     def current_term() -> Vte.Terminal | None:
@@ -640,6 +664,15 @@ def main(argv: list[str] | None = None) -> int:
         if t is not None:
             t.grab_focus()
 
+    def on_switch_page(_nb: Gtk.Notebook, page: Gtk.Widget, _page_num: int) -> None:
+        t = page.get_child() if isinstance(page, Gtk.Bin) else None
+        if isinstance(t, Vte.Terminal):
+            ttl = t.get_window_title() or "Lunar Terminal"
+            win.set_title(f"{ttl} — Lunar Terminal" if ttl != "Lunar Terminal" else "Lunar Terminal")
+            t.grab_focus()
+            GLib.idle_add(lambda term_ref=t: (term_ref.grab_focus() if term_ref in terminals else None, False)[1])
+
+    notebook.connect("switch-page", on_switch_page)
     op_minus.connect("clicked", lambda *_: change_opacity(-5))
     op_plus.connect("clicked", lambda *_: change_opacity(+5))
     new_tab_btn.connect("clicked", lambda *_: add_tab())

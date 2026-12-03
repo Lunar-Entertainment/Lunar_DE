@@ -22,7 +22,7 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 
 HEADER_RE = re.compile(
-    r"^(\S+)\s+connected\s+(primary\s+)?(?:(\d+)x(\d+)\+(\d+)\+(\d+)\s+(?:(normal|left|inverted|right)\s+)?)?\("
+    r"^(\S+)\s+connected\s+(primary\s+)?(?:(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+(?:(normal|left|inverted|right)\s+)?(?:(?:x and y|x|y)\s+axis\s+)?)?\("
 )
 DISCONNECTED_RE = re.compile(r"^(\S+)\s+disconnected\b")
 MODE_LINE_RE = re.compile(r"^\s+(\d+x\d+)\s+(.*)$")
@@ -265,6 +265,7 @@ class MonitorCanvas(Gtk.DrawingArea):
         self.connect("button-release-event", self.on_button_release)
 
         self._scale = 0.1
+        self._drag_scale = 0.1
         self._off_x = 0.0
         self._off_y = 0.0
         self._rects: dict[str, tuple[float, float, float, float]] = {}
@@ -401,6 +402,7 @@ class MonitorCanvas(Gtk.DrawingArea):
                 mon = self.app.get_selected()
                 if mon and mon.enabled:
                     self._drag_name = name
+                    self._drag_scale = self._scale if self._scale > 0 else 0.1
                     self._drag_start_px = (ev.x, ev.y)
                     self._drag_orig_pos = (mon.x, mon.y)
                 self.queue_draw()
@@ -408,14 +410,14 @@ class MonitorCanvas(Gtk.DrawingArea):
         return False
 
     def on_motion(self, _widget: Gtk.Widget, ev: Gdk.EventMotion) -> bool:
-        if not self._drag_name or self._scale <= 0:
+        if not self._drag_name or self._drag_scale <= 0:
             return False
         mon = self.app.find_monitor(self._drag_name)
         if not mon:
             return False
 
-        dx = round((ev.x - self._drag_start_px[0]) / self._scale)
-        dy = round((ev.y - self._drag_start_px[1]) / self._scale)
+        dx = round((ev.x - self._drag_start_px[0]) / self._drag_scale)
+        dy = round((ev.y - self._drag_start_px[1]) / self._drag_scale)
         cand_x = self._drag_orig_pos[0] + dx
         cand_y = self._drag_orig_pos[1] + dy
 
@@ -476,6 +478,7 @@ class DisplaySettingsApp(Gtk.Window):
 
         self._build_ui()
         self._populate_controls()
+        self.connect("delete-event", self._on_delete_event)
 
     def find_monitor(self, name: str) -> MonitorState | None:
         return next((m for m in self.monitors if m.name == name), None)
@@ -595,8 +598,8 @@ class DisplaySettingsApp(Gtk.Window):
 
         add_label("Position (X, Y):", 2, 2)
         pos_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.spin_x = Gtk.SpinButton.new_with_range(0, 16384, 1)
-        self.spin_y = Gtk.SpinButton.new_with_range(0, 16384, 1)
+        self.spin_x = Gtk.SpinButton.new_with_range(-16384, 16384, 1)
+        self.spin_y = Gtk.SpinButton.new_with_range(-16384, 16384, 1)
         self.spin_x.connect("value-changed", self._on_pos_changed)
         self.spin_y.connect("value-changed", self._on_pos_changed)
         pos_box.pack_start(self.spin_x, True, True, 0)
@@ -610,7 +613,7 @@ class DisplaySettingsApp(Gtk.Window):
         btn_reset = Gtk.Button(label="Reset Auto")
         btn_reset.connect("clicked", self._on_reset_auto)
         btn_close = Gtk.Button(label="Close")
-        btn_close.connect("clicked", lambda *_: Gtk.main_quit())
+        btn_close.connect("clicked", self._on_close_clicked)
         btn_apply = Gtk.Button(label="Apply")
         btn_apply.get_style_context().add_class("suggested-action")
         btn_apply.connect("clicked", self._on_apply)
@@ -855,13 +858,27 @@ class DisplaySettingsApp(Gtk.Window):
             GLib.source_remove(self._revert_timer_id)
             self._revert_timer_id = 0
 
+    def _on_delete_event(self, _widget: Gtk.Widget, _ev: Gdk.Event) -> bool:
+        if self._revert_timer_id and self._revert_cmd:
+            self._revert_now()
+        return False
+
+    def _on_close_clicked(self, _btn: Gtk.Button) -> None:
+        if self._revert_timer_id and self._revert_cmd:
+            self._revert_now()
+        Gtk.main_quit()
+
     def _on_apply(self, _btn: Gtk.Button) -> None:
-        live_before = parse_xrandr()
-        self._revert_cmd = build_xrandr_command(live_before)
+        had_active_countdown = bool(self._revert_timer_id and self._revert_cmd)
+        if not had_active_countdown:
+            live_before = parse_xrandr()
+            self._revert_cmd = build_xrandr_command(live_before)
         cmd = build_xrandr_command(self.monitors)
 
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
+            if not had_active_countdown:
+                self._revert_cmd = None
             self.status_label.set_text(f"Apply failed: {res.stderr.strip() or res.returncode}")
             return
 
@@ -890,6 +907,7 @@ class DisplaySettingsApp(Gtk.Window):
 
     def _keep_changes(self) -> None:
         self._cancel_timer()
+        self._revert_cmd = None
         self.banner.hide()
         cmd = getattr(self, "_last_applied_cmd", None) or build_xrandr_command(self.monitors)
         saved = save_monitor_layout(cmd)

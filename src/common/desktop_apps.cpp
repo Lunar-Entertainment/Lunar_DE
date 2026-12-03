@@ -530,32 +530,19 @@ bool parse_desktop_file(const fs::path& path, DesktopApp& out) {
     return true;
 }
 
-RgbaIcon load_png_scaled(const std::string& path, int target_size) {
-    RgbaIcon out;
-    out.attempted = true;
-    if (path.empty() || target_size <= 0) return out;
-
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return out;
-
+bool decode_png_rgba_into(FILE* fp, std::vector<uint8_t>& rgba, std::vector<png_bytep>& row_ptrs,
+                          png_uint_32& out_w, png_uint_32& out_h) {
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_quiet_warning_cb);
-    if (!png) {
-        std::fclose(fp);
-        return out;
-    }
+    if (!png) return false;
     png_infop info = png_create_info_struct(png);
     if (!info) {
         png_destroy_read_struct(&png, nullptr, nullptr);
-        std::fclose(fp);
-        return out;
+        return false;
     }
 
-    std::vector<uint8_t> rgba;
-    std::vector<png_bytep> row_ptrs;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
-        std::fclose(fp);
-        return out;
+        return false;
     }
 
     png_init_io(png, fp);
@@ -581,8 +568,7 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
     png_read_update_info(png, info);
     if (src_w == 0 || src_h == 0 || src_w > 4096 || src_h > 4096) {
         png_destroy_read_struct(&png, &info, nullptr);
-        std::fclose(fp);
-        return out;
+        return false;
     }
 
     rgba.resize(static_cast<size_t>(src_w) * src_h * 4);
@@ -592,7 +578,25 @@ RgbaIcon load_png_scaled(const std::string& path, int target_size) {
     }
     png_read_image(png, row_ptrs.data());
     png_destroy_read_struct(&png, &info, nullptr);
+    out_w = src_w;
+    out_h = src_h;
+    return true;
+}
+
+RgbaIcon load_png_scaled(const std::string& path, int target_size) {
+    RgbaIcon out;
+    out.attempted = true;
+    if (path.empty() || target_size <= 0) return out;
+
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return out;
+
+    std::vector<uint8_t> rgba;
+    std::vector<png_bytep> row_ptrs;
+    png_uint_32 src_w = 0, src_h = 0;
+    const bool ok = decode_png_rgba_into(fp, rgba, row_ptrs, src_w, src_h);
     std::fclose(fp);
+    if (!ok) return out;
 
     out.width = static_cast<uint16_t>(target_size);
     out.height = static_cast<uint16_t>(target_size);
@@ -1570,6 +1574,7 @@ void open_desktop_item(const DesktopItem& item) {
             if (log_fd > STDERR_FILENO) close(log_fd);
         }
         prepare_x11_app_env();
+        close_inherited_fds_fast();
         const char* argv[] = {"xdg-open", item.path.c_str(), nullptr};
         execvp(argv[0], const_cast<char* const*>(argv));
         if (item.kind == DesktopItemKind::Folder) {

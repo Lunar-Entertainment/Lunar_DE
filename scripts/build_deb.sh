@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.0.23}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.1.7}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -225,9 +225,9 @@ for item in raw:
     if b"=" in item:
         k, v = item.split(b"=", 1)
         ks = k.decode("utf-8", "ignore")
-        if ks in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME", "PATH"):
+        if ks in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME", "PATH", "LUNAR_XEPHYR"):
             env[ks] = v.decode("utf-8", "ignore")
-if env.get("DISPLAY") and not env.get("LUNAR_XEPHYR"):
+if env.get("DISPLAY") and env.get("LUNAR_XEPHYR", "0") in ("", "0"):
     pw = pwd.getpwnam(user)
     cmd = ["runuser", "-u", user, "--", "env"]
     for k, v in env.items():

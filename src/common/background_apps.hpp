@@ -802,6 +802,9 @@ inline void terminate_background_app(const BgAppEntry& entry, bool force_kill) {
                 dup2(devnull, STDERR_FILENO);
                 if (devnull > 2) close(devnull);
             }
+            for (int fd = 3; fd < 256; ++fd) {
+                close(fd);
+            }
             const std::string bin = bg_detail::resolve_lunar_live_wallpaper_bin();
             execlp(bin.c_str(), bin.c_str(), "stop", nullptr);
             _exit(127);

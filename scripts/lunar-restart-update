@@ -102,6 +102,7 @@ EOF
             XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
             SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
             GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
+            ${LUNAR_LIVE_TMP_DIR:+LUNAR_LIVE_TMP_DIR} \
             ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
             2>/dev/null || true
     fi
@@ -122,7 +123,7 @@ WM_PID_FILE="/tmp/lunar-wm-${DISP_NUM}.pid"
 LOCK_FILE="/tmp/lunar-restarting-${DISP_NUM}.lock"
 PANEL_LOG="/tmp/lunar-panel-${UID_TAG}.log"
 if [[ "${LUNAR_XEPHYR:-0}" == "1" ]]; then
-    PANEL_LOG="/tmp/lunar-x2-panel.log"
+    PANEL_LOG="/tmp/lunar-x2-panel-${UID_TAG}.log"
 fi
 
 touch "${LOCK_FILE}"
@@ -286,6 +287,11 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     fi
     if [[ -n "${TRAY_WATCHER}" && -x "${TRAY_WATCHER}" ]]; then
         pkill -u "${UID_TAG}" -TERM -f '[l]unar-tray-watcher' 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            pgrep -u "${UID_TAG}" -f '[l]unar-tray-watcher' >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        pkill -u "${UID_TAG}" -KILL -f '[l]unar-tray-watcher' 2>/dev/null || true
         setsid "${TRAY_WATCHER}" </dev/null >"/tmp/lunar-tray-${UID_TAG}.log" 2>&1 &
         echo "$!" >> "${PID_FILE}"
     fi
@@ -296,6 +302,11 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     fi
     if [[ -n "${CLIP_DAEMON}" && -x "${CLIP_DAEMON}" ]]; then
         pkill -u "${UID_TAG}" -TERM -f '[l]unar-clip daemon' 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            pgrep -u "${UID_TAG}" -f '[l]unar-clip daemon' >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        pkill -u "${UID_TAG}" -KILL -f '[l]unar-clip daemon' 2>/dev/null || true
         setsid "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
         echo "$!" >> "${PID_FILE}"
     fi

@@ -9,6 +9,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -344,10 +346,121 @@ std::string resolve_lunar_tool(const char* tool_name) {
     return tool_name;
 }
 
+std::string resolve_executable_in_path(const std::string& name) {
+    if (name.empty()) return {};
+    if (name.find('/') != std::string::npos) {
+        return (::access(name.c_str(), X_OK) == 0) ? name : std::string{};
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env || !*path_env) return {};
+    const std::string_view pv(path_env);
+    size_t pos = 0;
+    while (pos <= pv.size()) {
+        const size_t colon = pv.find(':', pos);
+        const std::string_view dir = (colon == std::string_view::npos)
+            ? pv.substr(pos)
+            : pv.substr(pos, colon - pos);
+        std::string cand = dir.empty() ? name : (std::string(dir) + "/" + name);
+        if (::access(cand.c_str(), X_OK) == 0) {
+            return cand;
+        }
+        if (colon == std::string_view::npos) break;
+        pos = colon + 1;
+    }
+    return {};
+}
+
+bool has_lunar_tool(const std::string& resolved) {
+    return !resolve_executable_in_path(resolved).empty();
+}
+
+void build_x11_app_env(bool force_gnome_desktop,
+                       std::vector<std::string>& storage,
+                       std::vector<char*>& envp) {
+    static constexpr std::array<const char*, 19> kDropOrOverrideKeys = {
+        "WAYLAND_DISPLAY",
+        "SESSION_MANAGER",
+        "GNOME_DESKTOP_SESSION_ID",
+        "GNOME_SHELL_SESSION_MODE",
+        "GTK_MODULES",
+        "GTK3_MODULES",
+        "QT_ACCESSIBILITY",
+        "GIO_USE_VFS",
+        "GDK_BACKEND",
+        "QT_QPA_PLATFORM",
+        "SDL_VIDEODRIVER",
+        "SDL_VIDEO_DRIVER",
+        "SDL_MOUSE_FOCUS_CLICKTHROUGH",
+        "CLUTTER_BACKEND",
+        "ELECTRON_OZONE_PLATFORM_HINT",
+        "GTK_USE_PORTAL",
+        "NO_AT_BRIDGE",
+        "GTK_A11Y",
+        "XDG_CURRENT_DESKTOP",
+    };
+    auto is_dropped = [](std::string_view key) -> bool {
+        for (const char* k : kDropOrOverrideKeys) {
+            if (key == k) return true;
+        }
+        return false;
+    };
+
+    storage.clear();
+    envp.clear();
+    bool has_webkit_dmabuf = false;
+    if (environ) {
+        for (char** p = environ; *p; ++p) {
+            const std::string_view entry(*p);
+            const size_t eq = entry.find('=');
+            if (eq == std::string_view::npos) continue;
+            const std::string_view key = entry.substr(0, eq);
+            if (is_dropped(key)) continue;
+            if (key == "WEBKIT_DISABLE_DMABUF_RENDERER") {
+                has_webkit_dmabuf = true;
+            }
+            storage.emplace_back(entry);
+        }
+    }
+    storage.emplace_back("GDK_BACKEND=x11");
+    storage.emplace_back("QT_QPA_PLATFORM=xcb");
+    storage.emplace_back("SDL_VIDEODRIVER=x11");
+    storage.emplace_back("SDL_VIDEO_DRIVER=x11");
+    storage.emplace_back("SDL_MOUSE_FOCUS_CLICKTHROUGH=1");
+    storage.emplace_back("CLUTTER_BACKEND=x11");
+    storage.emplace_back("ELECTRON_OZONE_PLATFORM_HINT=x11");
+    storage.emplace_back("GTK_USE_PORTAL=0");
+    storage.emplace_back("NO_AT_BRIDGE=1");
+    storage.emplace_back("GTK_A11Y=none");
+    if (has_nvidia_gpu() && !has_webkit_dmabuf) {
+        storage.emplace_back("WEBKIT_DISABLE_DMABUF_RENDERER=1");
+    }
+    storage.emplace_back(force_gnome_desktop ? "XDG_CURRENT_DESKTOP=GNOME"
+                                             : "XDG_CURRENT_DESKTOP=Lunar");
+
+    envp.reserve(storage.size() + 1);
+    for (std::string& s : storage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+}
+
+void close_inherited_fds_async_safe(int max_fd_fallback) noexcept {
+#ifdef SYS_close_range
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    for (int fd = 3; fd < max_fd_fallback; ++fd) {
+        ::close(fd);
+    }
+}
+
 void spawn_argv_detached(std::initializer_list<const char*> args) {
     std::vector<const char*> argv(args);
     if (argv.empty()) return;
     if (argv.back() != nullptr) argv.push_back(nullptr);
+    const long open_max = ::sysconf(_SC_OPEN_MAX);
+    const int fd_limit = (open_max > 3 && open_max <= 65536) ? static_cast<int>(open_max) : 4096;
     const pid_t pid = fork();
     if (pid == 0) {
         std::signal(SIGPIPE, SIG_DFL);
@@ -359,6 +472,7 @@ void spawn_argv_detached(std::initializer_list<const char*> args) {
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
+        close_inherited_fds_async_safe(fd_limit);
         execvp(argv[0], const_cast<char* const*>(argv.data()));
         _exit(127);
     }
@@ -507,7 +621,7 @@ bool Panel::init(const char* display_name) {
     wallpapers_ = collect_wallpapers();
     wallpaper_cycle_ = is_wallpaper_cycle_enabled();
     if (wallpaper_cycle_) {
-        last_cycle_time_ = std::time(nullptr);
+        last_cycle_time_ = std::chrono::steady_clock::now();
         for (size_t i = 0; i < wallpapers_.size(); ++i) {
             if (!wallpapers_[i].is_live && !wallpapers_[i].path.empty() &&
                 wallpapers_[i].path != kWallpaperCycleToken) {
@@ -641,12 +755,14 @@ void Panel::apply_panel_window_geometry() {
     }
 }
 
-void Panel::rebuild_background_strip(bool animate) {
+void Panel::rebuild_background_strip(bool animate, bool refresh_live_wp) {
     std::vector<uint32_t> next_pixels(static_cast<size_t>(width_) * height_, theme::kPanelBg);
 
     settings_ = load_lunar_settings();
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
-    active_live_wp_ = read_active_live_wallpaper();
+    if (refresh_live_wp) {
+        active_live_wp_ = read_active_live_wallpaper();
+    }
 
     const std::string wp_path = resolve_wallpaper_path();
     current_wp_path_ = wallpaper_cycle_ ? kWallpaperCycleToken : wp_path;
@@ -851,14 +967,13 @@ void Panel::publish_dock_properties() {
 
 int Panel::run() {
     running_ = true;
+    panel_dirty_ = false;
+    popup_dirty_ = false;
     const int xfd = xcb_get_file_descriptor(conn_);
     auto prev_tick = std::chrono::steady_clock::now();
     UniqueMalloc<xcb_generic_event_t> next_ev;
 
     while (running_) {
-        panel_dirty_ = false;
-        popup_dirty_ = false;
-
         UniqueMalloc<xcb_generic_event_t> pending_motion;
         while (xcb_generic_event_t* raw_ev =
                    next_ev ? next_ev.release() : xcb_poll_for_event(conn_)) {
@@ -901,12 +1016,15 @@ int Panel::run() {
             if (refresh_tray_items()) {
                 panel_dirty_ = true;
             }
-            if (notify_fd_ < 0 && now_s - last_notify_retry_sec_ >= 1) {
-                last_notify_retry_sec_ = now_s;
+            if (notify_fd_ < 0 &&
+                (last_notify_retry_time_ == std::chrono::steady_clock::time_point{} ||
+                 std::chrono::duration_cast<std::chrono::seconds>(tick_now - last_notify_retry_time_).count() >= 1)) {
+                last_notify_retry_time_ = tick_now;
                 connect_notify_daemon();
             }
-            const std::time_t bg_interval = (popup_kind_ == PopupKind::BackgroundApps) ? 2 : 4;
-            if (now_s - last_bg_scan_sec_ >= bg_interval) {
+            const int64_t bg_interval = (popup_kind_ == PopupKind::BackgroundApps) ? 2 : 4;
+            if (last_bg_scan_time_ == std::chrono::steady_clock::time_point{} ||
+                std::chrono::duration_cast<std::chrono::seconds>(tick_now - last_bg_scan_time_).count() >= bg_interval) {
                 const int prev_bg_only = bg_only_count_;
                 const size_t prev_bg_total = bg_apps_.size();
                 refresh_background_apps();
@@ -926,6 +1044,10 @@ int Panel::run() {
             if (popup_kind_ == PopupKind::BackgroundApps) {
                 popup_dirty_ = true;
             }
+        }
+        if (quick_pending_refresh_ && tick_now >= quick_pending_refresh_at_) {
+            quick_pending_refresh_ = false;
+            refresh_quick_status();
         }
         if (refresh_live_status(false)) {
             panel_dirty_ = true;
@@ -950,8 +1072,9 @@ int Panel::run() {
         }
         if (wallpaper_cycle_) {
             const int interval = std::max(5, settings_.wallpaper_cycle_seconds);
-            if (now_s - last_cycle_time_ >= interval) {
-                last_cycle_time_ = now_s;
+            if (last_cycle_time_ == std::chrono::steady_clock::time_point{} ||
+                std::chrono::duration_cast<std::chrono::seconds>(tick_now - last_cycle_time_).count() >= interval) {
+                last_cycle_time_ = tick_now;
                 advance_cycle_wallpaper();
                 panel_dirty_ = true;
             }
@@ -1002,6 +1125,8 @@ int Panel::run() {
             redraw_popup();
             popup_dirty_ = false;
             need_flush = true;
+        } else if (popup_kind_ == PopupKind::None) {
+            popup_dirty_ = false;
         }
         if (need_flush) {
             xcb_flush(conn_);
@@ -1024,7 +1149,7 @@ int Panel::run() {
         pfds[0].events = POLLIN;
         if (notify_fd_ >= 0) {
             pfds[1].fd = notify_fd_;
-            pfds[1].events = POLLIN;
+            pfds[1].events = static_cast<short>(POLLIN | (!notify_tx_buf_.empty() ? POLLOUT : 0));
             nfds = 2;
         }
         int poll_ms = 500;
@@ -1037,15 +1162,34 @@ int Panel::run() {
         } else if (popup_kind_ != PopupKind::None || recording_active_) {
             poll_ms = 250;
         }
+        if (quick_pending_refresh_) {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                quick_pending_refresh_at_ - std::chrono::steady_clock::now()).count();
+            poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<long long>(rem, 10, 150)));
+        }
         int ret = poll(pfds, nfds, poll_ms);
         if (ret < 0 && errno != EINTR) {
             break;
         }
-        if (ret > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            if (poll_notify_ipc()) {
-                panel_dirty_ = true;
-                if (popup_kind_ == PopupKind::NotificationCenter) {
-                    popup_dirty_ = true;
+        if (ret > 0 && nfds == 2) {
+            if (notify_fd_ >= 0 && (pfds[1].revents & POLLOUT)) {
+                int so_err = 0;
+                socklen_t so_len = sizeof(so_err);
+                if (getsockopt(notify_fd_, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) {
+                    close(notify_fd_);
+                    notify_fd_ = -1;
+                    notify_rx_buf_.clear();
+                    notify_tx_buf_.clear();
+                } else {
+                    flush_notify_tx();
+                }
+            }
+            if (notify_fd_ >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (poll_notify_ipc()) {
+                    panel_dirty_ = true;
+                    if (popup_kind_ == PopupKind::NotificationCenter) {
+                        popup_dirty_ = true;
+                    }
                 }
             }
         }
@@ -1138,6 +1282,9 @@ void Panel::on_property_notify(const xcb_property_notify_event_t* ev) {
         } else if (ev->atom == ewmh_._NET_CURRENT_DESKTOP ||
                    ev->atom == ewmh_._NET_NUMBER_OF_DESKTOPS) {
             refresh_current_desktop();
+            if (ev->atom == ewmh_._NET_NUMBER_OF_DESKTOPS) {
+                refresh_client_list();
+            }
             panel_dirty_ = true;
             if (popup_kind_ == PopupKind::GnomeAppGrid) {
                 popup_dirty_ = true;
@@ -1426,7 +1573,14 @@ void Panel::on_button_press(const xcb_button_press_event_t* ev) {
 }
 
 void Panel::on_button_release(const xcb_button_release_event_t* ev) {
-    dragging_volume_ = false;
+    if (dragging_volume_) {
+        dragging_volume_ = false;
+        if (pending_drag_volume_ >= 0) {
+            const int final_pct = pending_drag_volume_;
+            pending_drag_volume_ = -1;
+            set_system_volume(final_pct);
+        }
+    }
     if (task_drag_kind_ == TaskDragKind::None) return;
 
     xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
@@ -1585,7 +1739,17 @@ void Panel::on_motion_notify(const xcb_motion_notify_event_t* ev) {
         const int pct = std::clamp(
             ((ev->event_x - kSliderX) * 100) / std::max(1, kSliderW), 0, 100);
         if (pct != quick_status_.volume_pct) {
-            set_system_volume(pct);
+            quick_status_.volume_pct = pct;
+            if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - last_vol_apply_time_).count() >= 50) {
+                set_system_volume(pct);
+                last_vol_apply_time_ = now;
+                pending_drag_volume_ = -1;
+            } else {
+                pending_drag_volume_ = pct;
+            }
             popup_dirty_ = true;
         }
     }
@@ -1658,7 +1822,8 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
             save_gemini_api_key(api_key_input_);
             editing_api_key_ = false;
             popup_dirty_ = true;
-        } else if (ks >= 0x20 && ks <= 0x7E) {
+        } else if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_4)) &&
+                   ks >= 0x20 && ks <= 0x7E) {
             if (api_key_input_.size() < 128) {
                 api_key_input_.push_back(static_cast<char>(ks));
                 popup_dirty_ = true;
@@ -1915,7 +2080,7 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
     case ipc::kPanelReloadWallpaper:
         wallpaper_cycle_ = is_wallpaper_cycle_enabled();
         if (wallpaper_cycle_) {
-            last_cycle_time_ = std::time(nullptr);
+            last_cycle_time_ = std::chrono::steady_clock::now();
             std::error_code ec;
             if (!std::filesystem::exists(kCycleActiveFile, ec)) {
                 advance_cycle_wallpaper();
@@ -2174,7 +2339,17 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
             }
         }
         if (y >= kCatRowY && y <= kCatRowY + kCatRowH) {
-            return 200 + x / 48;
+            const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+            int cx = kAppPadX;
+            for (size_t i = 0; i < kCategories.size(); ++i) {
+                const int chip_w = f_bold.measure_text(kCategories[i], 11) + 18;
+                if (cx + chip_w > popup_w_ - kAppPadX) break;
+                if (x >= cx && x <= cx + chip_w) {
+                    return 200 + static_cast<int>(i);
+                }
+                cx += chip_w + 6;
+            }
+            return 0;
         }
         if (y >= kGridTopY && y < kGridTopY + kAppVisibleRows * kCellH &&
             x >= kAppPadX && x < kAppPadX + kAppCols * kCellW) {
@@ -2196,7 +2371,22 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
             x >= gl.search_x + gl.search_w - 38 && x <= gl.search_x + gl.search_w) {
             return 11;
         }
-        if (y >= gl.cat_y && y <= gl.cat_y + gl.cat_h) return 100 + x / 60;
+        if (y >= gl.cat_y && y <= gl.cat_y + gl.cat_h) {
+            const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+            int total_cw = 0;
+            for (size_t i = 0; i < kCategories.size(); ++i) {
+                total_cw += f_bold.measure_text(kCategories[i], 11) + 20 + (i + 1 < kCategories.size() ? 8 : 0);
+            }
+            int cx = (static_cast<int>(popup_w_) - total_cw) / 2;
+            for (size_t i = 0; i < kCategories.size(); ++i) {
+                const int cw = f_bold.measure_text(kCategories[i], 11) + 20;
+                if (x >= cx && x <= cx + cw) {
+                    return 100 + static_cast<int>(i);
+                }
+                cx += cw + 8;
+            }
+            return 0;
+        }
         if (x >= gl.grid_x && x < gl.grid_x + gl.grid_w &&
             y >= gl.grid_y && y < gl.grid_y + gl.grid_h) {
             return 1000 + ((y - gl.grid_y) / gl.cell_h) * gl.cols + ((x - gl.grid_x) / gl.cell_w);
@@ -2207,7 +2397,27 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         }
         if (y >= gl.dock_y && y <= gl.dock_y + gl.dock_h &&
             x >= gl.dock_x && x <= gl.dock_x + gl.dock_w) {
-            return 500 + (x - gl.dock_x) / std::max(1, gl.dock_slot);
+            const auto open_tasks = collect_gnome_dock_open_tasks();
+            const int n_pins = static_cast<int>(taskbar_pins_.size());
+            const int n_open = static_cast<int>(open_tasks.size());
+            const int max_total = std::max(0, (gl.dock_w - 36 - gl.dock_slot) / std::max(1, gl.dock_slot));
+            const int vis_pins = std::min(n_pins, max_total);
+            const int vis_open = std::min(n_open, std::max(0, max_total - vis_pins));
+            const int extra_div = (vis_pins > 0 && vis_open > 0) ? 14 : 0;
+            const int content_w = (vis_pins + vis_open) * gl.dock_slot + extra_div + 14 + gl.dock_slot;
+            int ix = gl.dock_x + (gl.dock_w - content_w) / 2;
+            for (int i = 0; i < vis_pins; ++i) {
+                if (x >= ix && x < ix + gl.dock_slot) return 500 + i;
+                ix += gl.dock_slot;
+            }
+            if (vis_pins > 0 && vis_open > 0) ix += 14;
+            for (int i = 0; i < vis_open; ++i) {
+                if (x >= ix && x < ix + gl.dock_slot) return 600 + i;
+                ix += gl.dock_slot;
+            }
+            ix += 14;
+            if (x >= ix && x <= ix + gl.dock_slot) return 700;
+            return 0;
         }
         return 0;
     }
@@ -2215,7 +2425,16 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         if (y >= 12 && y <= 44 && x >= popup_w_ - 46) return 10;
         if (y >= 12 && y <= 44 && x >= popup_w_ - 82 && x < popup_w_ - 48) return 11;
         if (y >= kTileY1 && y <= kTileY3 + kTileH) {
-            return 20 + ((y - kTileY1) / 56) * 2 + (x >= kTileX2 ? 1 : 0);
+            const int row = (y - kTileY1) / 60;
+            const int local_y = (y - kTileY1) % 60;
+            if (row >= 0 && row < 3 && local_y <= kTileH) {
+                if (x >= kTileX1 && x <= kTileX1 + kTileW) {
+                    return 20 + row * 2;
+                }
+                if (x >= kTileX2 && x <= kTileX2 + kTileW) {
+                    return 20 + row * 2 + 1;
+                }
+            }
         }
         if (y >= kMediaCardY && y <= kMediaCardY + kMediaCardH) {
             if (x >= popup_w_ - 114 && x < popup_w_ - 82) return 30;
@@ -2232,11 +2451,15 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         return 0;
     }
     if (popup_kind_ == PopupKind::SystemTray) {
-        if (y >= 42 && !tray_items_.empty()) {
+        if (x >= 12 && y >= 44 && !tray_items_.empty()) {
             const int cols = std::min<int>(4, std::max<int>(1, static_cast<int>(tray_items_.size())));
+            const int max_rows = std::max(1, (static_cast<int>(popup_h_) - 44) / 64);
             const int col = (x - 12) / 68;
-            const int row = (y - 42) / 64;
-            if (col >= 0 && col < cols && row >= 0) {
+            const int row = (y - 44) / 64;
+            const int local_x = (x - 12) % 68;
+            const int local_y = (y - 44) % 64;
+            if (col >= 0 && col < cols && row >= 0 && row < max_rows &&
+                local_x < 62 && local_y < 58) {
                 const int idx = row * cols + col;
                 if (idx >= 0 && static_cast<size_t>(idx) < tray_items_.size()) {
                     return 20 + idx;
@@ -2260,7 +2483,12 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         return 0;
     }
     if (popup_kind_ == PopupKind::ContextMenu) {
-        return 10 + (y - 6) / kCtxRowH;
+        if (y < 6) return 0;
+        const int idx = (y - 6) / kCtxRowH;
+        if (idx >= 0 && static_cast<size_t>(idx) < ctx_items_.size()) {
+            return 10 + idx;
+        }
+        return 0;
     }
     if (popup_kind_ == PopupKind::WallpaperPicker) {
         if (y >= 14 && y <= 44 && x >= popup_w_ - kAppPadX - 28) return 10;
@@ -2273,13 +2501,17 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
         if (y >= 10 && y <= 34 && x >= popup_w_ - 34 && x <= popup_w_ - 10) return 10;
         if (y >= 11 && y <= 33 && x >= popup_w_ - 126 && x <= popup_w_ - 42) return 11;
         if (y >= 52) {
+            const int max_vis = std::max(1, (static_cast<int>(popup_h_) - 68) / 48);
             const int vis = (y - 52) / 48;
             const int local_y = (y - 52) % 48;
-            if (local_y <= 42) {
-                if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
-                    return 200 + vis;
+            if (vis >= 0 && vis < max_vis && local_y <= 42) {
+                const int idx = bg_scroll_offset_ + vis;
+                if (idx >= 0 && static_cast<size_t>(idx) < bg_apps_.size()) {
+                    if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
+                        return 200 + vis;
+                    }
+                    return 100 + vis;
                 }
-                return 100 + vis;
             }
         }
         return 0;
@@ -2342,6 +2574,7 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
     popup_hover_y_ = -1;
     last_popup_hover_id_ = -1;
     dragging_volume_ = false;
+    pending_drag_volume_ = -1;
     gnome_opening_anim_ = false;
     gnome_open_progress_ = 1.0f;
     gnome_page_anim_offset_ = 0.0f;
@@ -2502,8 +2735,9 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
         const int n = static_cast<int>(tray_items_.size());
         const int cols = std::clamp(n, 1, 4);
         const int rows = n > 0 ? ((n + cols - 1) / cols) : 0;
+        const int max_tray_h = std::max(160, static_cast<int>(primary_mon_rect_.height) - 96);
         popup_w_ = static_cast<uint16_t>(n > 0 ? std::max(180, 24 + cols * 68) : 210);
-        popup_h_ = static_cast<uint16_t>(n > 0 ? (54 + rows * 64) : 84);
+        popup_h_ = static_cast<uint16_t>(n > 0 ? std::min<int>(54 + rows * 64, max_tray_h) : 84);
         const int min_x = primary_mon_rect_.x + 8;
         const int max_x = std::max(min_x, primary_mon_rect_.x + mon_w - static_cast<int>(popup_w_) - 8);
         const int desired_x = (anchor_x > 0) ? (static_cast<int>(anchor_x) - static_cast<int>(popup_w_) / 2) : max_x;
@@ -2589,6 +2823,7 @@ void Panel::close_popup() {
     const bool was_ctx = (popup_kind_ == PopupKind::ContextMenu);
     popup_kind_ = PopupKind::None;
     dragging_volume_ = false;
+    pending_drag_volume_ = -1;
     popup_kb_grabbed_ = false;
     gnome_opening_anim_ = false;
     notify_slide_anim_ = false;
@@ -2604,7 +2839,9 @@ void Panel::close_popup() {
                                 lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &zero);
         }
         set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
-        xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
+        if (!task_drag_active_ && task_drag_kind_ == TaskDragKind::None) {
+            xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
+        }
         xcb_ungrab_keyboard(conn_, XCB_CURRENT_TIME);
         xcb_unmap_window(conn_, popup_win_);
         xcb_flush(conn_);
@@ -2828,12 +3065,15 @@ void Panel::handle_gnome_app_grid_click(int16_t x, int16_t y, uint8_t button) {
             spawn_lunar_settings();
             return;
         }
-        if (x >= 12 && x <= 180) {
-            const uint32_t clicked_ws = static_cast<uint32_t>((x - 16) / 28);
+        const uint32_t max_top_ws = 10u;
+        const uint32_t ws_start = (num_desktops_ > max_top_ws && current_desktop_ >= max_top_ws)
+            ? (current_desktop_ - max_top_ws + 1u) : 0u;
+        const uint32_t vis_ws = (ws_start < num_desktops_)
+            ? std::min<uint32_t>(num_desktops_ - ws_start, max_top_ws) : 0u;
+        if (vis_ws > 0 && x >= 16 && x < 16 + static_cast<int>(vis_ws) * 28) {
+            const uint32_t clicked_ws = ws_start + static_cast<uint32_t>((x - 16) / 28);
             if (clicked_ws < num_desktops_) {
                 send_switch_desktop(clicked_ws);
-            } else {
-                send_switch_desktop((current_desktop_ + 1) % num_desktops_);
             }
             return;
         }
@@ -2948,7 +3188,23 @@ void Panel::handle_gnome_app_grid_click(int16_t x, int16_t y, uint8_t button) {
 
         for (int i = 0; i < vis_pins; ++i) {
             if (x >= ix && x < ix + gl.dock_slot) {
-                const DesktopApp& pin = taskbar_pins_[i];
+                const DesktopApp pin = taskbar_pins_[i];
+                PinnedItem pitem;
+                pitem.app = pin;
+                bool any_non_min = false;
+                for (const auto& t : task_items_) {
+                    if (match_task_to_pin_score(t, pin) > 0) {
+                        pitem.running_windows.push_back(t.window);
+                        if (t.window == active_window_ && !t.minimized) {
+                            pitem.has_active = true;
+                        }
+                        if (!t.minimized) {
+                            any_non_min = true;
+                        }
+                    }
+                }
+                pitem.all_minimized = !pitem.running_windows.empty() && !any_non_min;
+
                 if (button == XCB_BUTTON_INDEX_3) {
                     clear_desktop_context_hint();
                     taskbar_ctx_target_ = TaskbarCtxTarget{};
@@ -2956,17 +3212,17 @@ void Panel::handle_gnome_app_grid_click(int16_t x, int16_t y, uint8_t button) {
                     taskbar_ctx_target_.has_app = true;
                     taskbar_ctx_target_.app = pin;
                     taskbar_ctx_target_.title = pin.name;
+                    if (!pitem.running_windows.empty()) {
+                        taskbar_ctx_target_.window = pitem.running_windows.front();
+                    }
                     const int16_t ctx_x = static_cast<int16_t>(primary_mon_rect_.x + ix + gl.dock_slot / 2);
                     const int16_t ctx_y = static_cast<int16_t>(primary_mon_rect_.y + gl.dock_y - 4);
                     open_popup(PopupKind::ContextMenu, ctx_x, ctx_y);
                 } else if (button == XCB_BUTTON_INDEX_2) {
                     close_popup();
                     AppRegistry::launch_app(pin);
-                } else if (pin.id == "zorin-appearance.desktop") {
-                    open_popup(PopupKind::Appearance);
                 } else {
-                    close_popup();
-                    AppRegistry::launch_app(pin);
+                    activate_pinned_item(pitem, false);
                 }
                 return;
             }
@@ -3088,6 +3344,9 @@ void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
                 if (button == XCB_BUTTON_INDEX_2) {
                     toggle_taskbar_pin(app_registry_, app);
                     taskbar_pins_ = load_taskbar_pins(app_registry_);
+                    if (active_category_ == "Pinned") {
+                        update_filtered_apps();
+                    }
                     panel_dirty_ = true;
                     return;
                 }
@@ -3117,8 +3376,14 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
         set_system_volume(std::max(0, quick_status_.volume_pct - 5));
         return;
     }
-    if (button != XCB_BUTTON_INDEX_1 && button != XCB_BUTTON_INDEX_2 &&
-        button != XCB_BUTTON_INDEX_3) {
+    if (button == XCB_BUTTON_INDEX_3) {
+        if (y >= kTileY1 && y <= kTileY1 + kTileH && x >= kTileX1 && x <= kTileX1 + kTileW) {
+            close_popup();
+            spawn_command("env XDG_CURRENT_DESKTOP=GNOME gnome-control-center wifi");
+        }
+        return;
+    }
+    if (button != XCB_BUTTON_INDEX_1) {
         return;
     }
 
@@ -3145,18 +3410,15 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
         dragging_volume_ = true;
         const int pct = std::clamp(((x - kSliderX) * 100) / std::max(1, kSliderW), 0, 100);
         set_system_volume(pct);
+        last_vol_apply_time_ = std::chrono::steady_clock::now();
+        pending_drag_volume_ = -1;
         return;
     }
 
     // 3x2 Quick Toggle Tiles
     if (y >= kTileY1 && y <= kTileY1 + kTileH) {
         if (x >= kTileX1 && x <= kTileX1 + kTileW) {
-            if (button == XCB_BUTTON_INDEX_3) {
-                close_popup();
-                spawn_command("env XDG_CURRENT_DESKTOP=GNOME gnome-control-center wifi");
-            } else {
-                toggle_wifi();
-            }
+            toggle_wifi();
             return;
         }
         if (x >= kTileX2 && x <= kTileX2 + kTileW) {
@@ -3190,24 +3452,30 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
     // MPRIS Media Player controls (Prev / Play-Pause / Next)
     if (y >= kMediaCardY && y <= kMediaCardY + kMediaCardH) {
         const std::string osd = resolve_lunar_tool("lunar-osd-action");
+        const bool osd_ok = has_lunar_tool(osd);
+        auto schedule_media_refresh = [&]() {
+            if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
+            quick_pending_refresh_ = true;
+            quick_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        };
         if (x >= popup_w_ - 114 && x < popup_w_ - 82) {
-            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-prev").c_str());
+            if (osd_ok) spawn_command((shell_single_quote(osd) + " media-prev").c_str());
             else spawn_command("playerctl previous");
-            refresh_quick_status();
+            schedule_media_refresh();
             return;
         }
         if (x >= popup_w_ - 82 && x < popup_w_ - 48) {
-            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-play-pause").c_str());
+            if (osd_ok) spawn_command((shell_single_quote(osd) + " media-play-pause").c_str());
             else spawn_command("playerctl play-pause");
             quick_status_.media_playing = !quick_status_.media_playing;
             popup_dirty_ = true;
-            refresh_quick_status();
+            schedule_media_refresh();
             return;
         }
         if (x >= popup_w_ - 48 && x <= popup_w_ - 16) {
-            if (!osd.empty()) spawn_command((shell_single_quote(osd) + " media-next").c_str());
+            if (osd_ok) spawn_command((shell_single_quote(osd) + " media-next").c_str());
             else spawn_command("playerctl next");
-            refresh_quick_status();
+            schedule_media_refresh();
             return;
         }
     }
@@ -3347,6 +3615,7 @@ void Panel::build_context_menu_items() {
 
 void Panel::handle_context_menu_click(int16_t x, int16_t y) {
     (void)x;
+    if (y < 6) return;
     const int idx = (y - 6) / kCtxRowH;
     if (idx < 0 || static_cast<size_t>(idx) >= ctx_items_.size()) return;
 
@@ -3381,7 +3650,7 @@ void Panel::handle_context_menu_click(int16_t x, int16_t y) {
     } else if (act == "tb_scripts") {
         close_popup();
         const std::string tool = resolve_lunar_tool("lunar-settings");
-        if (!tool.empty()) {
+        if (has_lunar_tool(tool)) {
             const std::string cmd = shell_single_quote(tool) + " --page scripts";
             spawn_command(cmd.c_str());
         } else {
@@ -3413,7 +3682,7 @@ void Panel::handle_context_menu_click(int16_t x, int16_t y) {
         const std::string ddir = resolve_desktop_dir();
         if (!ddir.empty()) {
             const std::string lterm = resolve_lunar_tool("lunar-terminal");
-            const std::string cmd = !lterm.empty()
+            const std::string cmd = has_lunar_tool(lterm)
                 ? (shell_single_quote(lterm) + " --workdir " + shell_single_quote(ddir))
                 : ("cd " + shell_single_quote(ddir) + " && x-terminal-emulator");
             spawn_command(cmd.c_str());
@@ -3484,20 +3753,29 @@ void Panel::refresh_quick_status() {
     std::thread([state, req_gen]() {
         QuickStatus qs;
         FILE* pipe = popen(
-            "{ echo \"$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%')\";"
-            "  echo \"$(pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | head -n1)\";"
-            "  echo \"$(nmcli radio wifi 2>/dev/null | head -n1)\";"
-            "  echo \"$(nmcli -t -f TYPE,STATE,CONNECTION dev 2>/dev/null | awk -F: '$1==\"wifi\" && $2==\"connected\" {print $3; exit}')\";"
-            "  echo \"$(playerctl metadata --format '{{status}}|{{playerName}}|{{title}}|{{artist}}' 2>/dev/null | head -n1)\";"
+            "{ printf '%s\\n' \"$(timeout 2 pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | grep -oE '[0-9]+%' | head -n1 | tr -d '%')\";"
+            "  printf '%s\\n' \"$(timeout 2 pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | head -n1)\";"
+            "  printf '%s\\n' \"$(timeout 2 nmcli radio wifi 2>/dev/null | head -n1)\";"
+            "  printf '%s\\n' \"$(timeout 2 nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | grep -m1 '^yes:')\";"
+            "  printf '%s\\n' \"$(timeout 2 playerctl metadata --format '{{status}}\x1f" "{{playerName}}\x1f" "{{title}}\x1f" "{{artist}}' 2>/dev/null | head -n1)\";"
             "}",
-            "r");
+            "re");
         std::array<std::string, 5> lines{};
         if (pipe) {
-            char buf[512]{};
-            for (int i = 0; i < 5 && std::fgets(buf, sizeof(buf), pipe); ++i) {
-                std::string s(buf);
-                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-                lines[i] = std::move(s);
+            for (int i = 0; i < 5; ++i) {
+                std::string line;
+                int ch = 0;
+                bool got_any = false;
+                while ((ch = std::fgetc(pipe)) != EOF) {
+                    got_any = true;
+                    if (ch == '\n') break;
+                    if (line.size() < 4096) {
+                        line.push_back(static_cast<char>(ch));
+                    }
+                }
+                if (!got_any) break;
+                while (!line.empty() && line.back() == '\r') line.pop_back();
+                lines[i] = std::move(line);
             }
             pclose(pipe);
         }
@@ -3508,18 +3786,27 @@ void Panel::refresh_quick_status() {
         qs.muted = (lines[1].find("yes") != std::string::npos);
 
         qs.wifi_enabled = (lines[2] != "disabled");
-        if (!lines[3].empty()) {
+        if (lines[3].rfind("yes:", 0) == 0) {
+            std::string ssid;
+            ssid.reserve(lines[3].size() - 4);
+            for (size_t i = 4; i < lines[3].size(); ++i) {
+                if (lines[3][i] == '\\' && i + 1 < lines[3].size()) {
+                    ssid.push_back(lines[3][++i]);
+                } else {
+                    ssid.push_back(lines[3][i]);
+                }
+            }
             qs.wifi_connected = true;
-            qs.wifi_name = lines[3];
+            qs.wifi_name = ssid.empty() ? "Connected" : std::move(ssid);
         } else {
             qs.wifi_connected = false;
             qs.wifi_name = qs.wifi_enabled ? "Disconnected" : "Wi-Fi Off";
         }
 
         if (!lines[4].empty()) {
-            const size_t p1 = lines[4].find('|');
-            const size_t p2 = (p1 == std::string::npos) ? std::string::npos : lines[4].find('|', p1 + 1);
-            const size_t p3 = (p2 == std::string::npos) ? std::string::npos : lines[4].find('|', p2 + 1);
+            const size_t p1 = lines[4].find('\x1f');
+            const size_t p2 = (p1 == std::string::npos) ? std::string::npos : lines[4].find('\x1f', p1 + 1);
+            const size_t p3 = (p2 == std::string::npos) ? std::string::npos : lines[4].find('\x1f', p2 + 1);
             if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos) {
                 const std::string st = lines[4].substr(0, p1);
                 qs.media_player = lines[4].substr(p1 + 1, p2 - p1 - 1);
@@ -4491,7 +4778,7 @@ void Panel::handle_power_menu_click(int16_t x, int16_t y, uint8_t button) {
     close_popup();
     if (idx == 0) {
         const std::string tool = resolve_lunar_tool("lunar-lock");
-        if (!tool.empty()) spawn_command(shell_single_quote(tool).c_str());
+        if (has_lunar_tool(tool)) spawn_command(shell_single_quote(tool).c_str());
     } else if (idx == 1) {
         spawn_command("systemctl suspend");
     } else if (idx == 2) {
@@ -4504,69 +4791,111 @@ void Panel::handle_power_menu_click(int16_t x, int16_t y, uint8_t button) {
 }
 
 bool Panel::refresh_tray_items() {
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    const std::string path = (xdg && *xdg ? std::string(xdg) : "/tmp") + "/lunar-tray.json";
+    const std::string path = lunar_notify_runtime_dir() + "/lunar-tray.json";
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) {
         if (!tray_items_.empty()) {
             tray_items_.clear();
-            last_tray_mtime_ = 0;
+            last_tray_mtime_sec_ = 0;
+            last_tray_mtime_nsec_ = 0;
+            last_tray_ino_ = 0;
+            last_tray_size_ = -1;
             return true;
         }
         return false;
     }
-    if (st.st_mtime == last_tray_mtime_) {
+    if (st.st_mtim.tv_sec == last_tray_mtime_sec_ &&
+        st.st_mtim.tv_nsec == last_tray_mtime_nsec_ &&
+        st.st_ino == last_tray_ino_ &&
+        st.st_size == last_tray_size_) {
         return false;
     }
-    last_tray_mtime_ = st.st_mtime;
+    last_tray_mtime_sec_ = st.st_mtim.tv_sec;
+    last_tray_mtime_nsec_ = st.st_mtim.tv_nsec;
+    last_tray_ino_ = st.st_ino;
+    last_tray_size_ = st.st_size;
 
     std::ifstream in(path);
     if (!in.is_open()) return false;
     std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 
-    auto extract_str = [](const std::string& obj, const char* key) -> std::string {
-        const std::string pat = std::string("\"") + key + "\"";
-        size_t pos = obj.find(pat);
-        if (pos == std::string::npos) return {};
-        pos = obj.find(':', pos + pat.size());
-        if (pos == std::string::npos) return {};
-        pos = obj.find('"', pos + 1);
-        if (pos == std::string::npos) return {};
-        ++pos;
-        std::string out;
-        while (pos < obj.size()) {
-            char c = obj[pos++];
-            if (c == '\\' && pos < obj.size()) {
-                out.push_back(obj[pos++]);
-            } else if (c == '"') {
-                break;
-            } else {
-                out.push_back(c);
+    auto parse_tray_array = [](notify_json::Reader& r, std::vector<TrayItem>& out) -> bool {
+        if (!r.consume('[')) return false;
+        if (r.consume(']')) return true;
+        auto read_opt_str = [&](std::string& dst) -> bool {
+            if (r.peek() == '"') return r.parse_string(dst);
+            return r.skip_value();
+        };
+        while (true) {
+            if (!r.consume('{')) return false;
+            TrayItem ti;
+            if (!r.consume('}')) {
+                while (true) {
+                    std::string k;
+                    if (!r.parse_string(k)) return false;
+                    if (!r.consume(':')) return false;
+                    if (k == "service") {
+                        if (!read_opt_str(ti.service)) return false;
+                    } else if (k == "path") {
+                        if (!read_opt_str(ti.path)) return false;
+                    } else if (k == "id") {
+                        if (!read_opt_str(ti.id)) return false;
+                    } else if (k == "title") {
+                        if (!read_opt_str(ti.title)) return false;
+                    } else if (k == "icon") {
+                        if (!read_opt_str(ti.icon)) return false;
+                    } else if (k == "icon_path") {
+                        if (!read_opt_str(ti.icon_path)) return false;
+                    } else {
+                        if (!r.skip_value()) return false;
+                    }
+                    if (r.consume('}')) break;
+                    if (!r.consume(',')) return false;
+                }
             }
+            if (!ti.service.empty()) {
+                out.push_back(std::move(ti));
+            }
+            if (r.consume(']')) break;
+            if (!r.consume(',')) return false;
         }
-        return out;
+        return true;
     };
 
+    notify_json::Reader reader(raw);
     std::vector<TrayItem> next;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t lb = raw.find('{', pos);
-        if (lb == std::string::npos) break;
-        size_t rb = raw.find('}', lb);
-        if (rb == std::string::npos) break;
-        const std::string obj = raw.substr(lb, rb - lb + 1);
-        TrayItem ti;
-        ti.service = extract_str(obj, "service");
-        ti.path = extract_str(obj, "path");
-        ti.id = extract_str(obj, "id");
-        ti.title = extract_str(obj, "title");
-        ti.icon = extract_str(obj, "icon");
-        ti.icon_path = extract_str(obj, "icon_path");
-        if (!ti.service.empty()) {
-            next.push_back(std::move(ti));
+    bool parsed = false;
+    if (reader.peek() == '[') {
+        parsed = parse_tray_array(reader, next);
+    } else if (reader.consume('{')) {
+        parsed = true;
+        if (!reader.consume('}')) {
+            while (true) {
+                std::string k;
+                if (!reader.parse_string(k) || !reader.consume(':')) {
+                    parsed = false;
+                    break;
+                }
+                if (k == "items") {
+                    if (!parse_tray_array(reader, next)) {
+                        parsed = false;
+                        break;
+                    }
+                } else {
+                    if (!reader.skip_value()) {
+                        parsed = false;
+                        break;
+                    }
+                }
+                if (reader.consume('}')) break;
+                if (!reader.consume(',')) {
+                    parsed = false;
+                    break;
+                }
+            }
         }
-        pos = rb + 1;
     }
+    if (!parsed) return false;
 
     tray_items_ = std::move(next);
     return true;
@@ -4589,7 +4918,9 @@ void Panel::draw_system_tray() {
     }
 
     const int cols = std::clamp(static_cast<int>(tray_items_.size()), 1, 4);
-    for (size_t i = 0; i < tray_items_.size(); ++i) {
+    const int max_rows = std::max(1, (static_cast<int>(popup_h_) - 44) / 64);
+    const size_t max_vis = static_cast<size_t>(max_rows * cols);
+    for (size_t i = 0; i < tray_items_.size() && i < max_vis; ++i) {
         const auto& ti = tray_items_[i];
         const int col = static_cast<int>(i) % cols;
         const int row = static_cast<int>(i) / cols;
@@ -4624,18 +4955,21 @@ void Panel::draw_system_tray() {
 
 void Panel::handle_system_tray_click(int16_t x, int16_t y, uint8_t button, int16_t root_x, int16_t root_y) {
     if (button != XCB_BUTTON_INDEX_1 && button != XCB_BUTTON_INDEX_3) return;
-    if (tray_items_.empty() || y < 44) return;
+    if (tray_items_.empty() || x < 12 || y < 44) return;
     const int cols = std::clamp(static_cast<int>(tray_items_.size()), 1, 4);
+    const int max_rows = std::max(1, (static_cast<int>(popup_h_) - 44) / 64);
     const int col = (x - 12) / 68;
     const int row = (y - 44) / 64;
-    if (col < 0 || col >= cols || row < 0) return;
+    const int local_x = (x - 12) % 68;
+    const int local_y = (y - 44) % 64;
+    if (col < 0 || col >= cols || row < 0 || row >= max_rows || local_x >= 62 || local_y >= 58) return;
     const int idx = row * cols + col;
     if (idx < 0 || static_cast<size_t>(idx) >= tray_items_.size()) return;
 
     const TrayItem ti = tray_items_[static_cast<size_t>(idx)];
     close_popup();
     const std::string tool = resolve_lunar_tool("lunar-tray-watcher");
-    if (!tool.empty()) {
+    if (has_lunar_tool(tool)) {
         const std::string sub = (button == XCB_BUTTON_INDEX_3) ? " context " : " activate ";
         const std::string cmd = shell_single_quote(tool) + sub +
             shell_single_quote(ti.service) + " " +
@@ -4744,7 +5078,7 @@ const ImageBuffer& Panel::get_wallpaper_thumb(const std::string& path) {
     return ins_it->second;
 }
 
-void Panel::advance_cycle_wallpaper() {
+void Panel::advance_cycle_wallpaper(bool refresh_live_wp) {
     if (wallpapers_.empty()) return;
     for (size_t step = 0; step < wallpapers_.size(); ++step) {
         cycle_index_ = (cycle_index_ + 1) % wallpapers_.size();
@@ -4752,7 +5086,7 @@ void Panel::advance_cycle_wallpaper() {
         if (!entry.is_live && !entry.path.empty() && entry.path != kWallpaperCycleToken) {
             write_cycle_active_wallpaper(entry.path);
             send_wm_reload_wallpaper();
-            rebuild_background_strip(true);
+            rebuild_background_strip(true, refresh_live_wp);
             current_wp_path_ = kWallpaperCycleToken;
             panel_dirty_ = true;
             redraw();
@@ -4761,7 +5095,7 @@ void Panel::advance_cycle_wallpaper() {
     }
 }
 
-void Panel::apply_selected_wallpaper(const std::string& path) {
+void Panel::apply_selected_wallpaper(const std::string& path, bool refresh_live_wp) {
     if (path == kWallpaperCycleToken) {
         const std::string prev_active = resolve_wallpaper_path();
         if (!prev_active.empty()) {
@@ -4774,8 +5108,8 @@ void Panel::apply_selected_wallpaper(const std::string& path) {
         }
         save_wallpaper_path(kWallpaperCycleToken);
         wallpaper_cycle_ = true;
-        last_cycle_time_ = std::time(nullptr);
-        advance_cycle_wallpaper();
+        last_cycle_time_ = std::chrono::steady_clock::now();
+        advance_cycle_wallpaper(refresh_live_wp);
         return;
     }
 
@@ -4783,7 +5117,7 @@ void Panel::apply_selected_wallpaper(const std::string& path) {
     save_wallpaper_path(path);
     send_wm_reload_wallpaper();
     current_wp_path_ = path;
-    rebuild_background_strip(true);
+    rebuild_background_strip(true, refresh_live_wp);
     panel_dirty_ = true;
     redraw();
 }
@@ -4849,19 +5183,21 @@ void Panel::handle_wallpaper_picker_click(int16_t x, int16_t y, uint8_t button) 
                         active_live_wp_.thumbnail = chosen.path;
                     }
                     gnome_bg_key_.clear();
-                    rebuild_background_strip(true);
+                    rebuild_background_strip(true, false);
                     panel_dirty_ = true;
                     redraw();
                     popup_dirty_ = true;
                     redraw_popup();
                 } else {
+                    bool stopped_live = false;
                     if (active_live_wp_.active) {
                         const std::string lw_tool = resolve_lunar_tool("lunar-live-wallpaper");
                         spawn_argv_detached({lw_tool.c_str(), "stop", nullptr});
                         active_live_wp_ = ActiveLiveWallpaper{};
                         gnome_bg_key_.clear();
+                        stopped_live = true;
                     }
-                    apply_selected_wallpaper(chosen.path);
+                    apply_selected_wallpaper(chosen.path, !stopped_live);
                     popup_dirty_ = true;
                     redraw_popup();
                 }
@@ -5027,6 +5363,8 @@ void Panel::refresh_current_desktop() {
     if (xcb_ewmh_get_current_desktop_reply(
             &ewmh_, xcb_ewmh_get_current_desktop(&ewmh_, screen_idx_), &cur, nullptr)) {
         current_desktop_ = cur % num_desktops_;
+    } else if (current_desktop_ >= num_desktops_) {
+        current_desktop_ = num_desktops_ - 1;
     }
 }
 
@@ -6072,9 +6410,11 @@ void Panel::redraw() {
         const int n_pins = static_cast<int>(taskbar_pins_.size());
         const int pins_w = n_pins > 0 ? (n_pins * pin_btn_w + (n_pins - 1) * pin_gap + 10) : 0;
         const int n_items = unpinned_count;
-        const int avail_for_tasks = std::max(0, right_bound - ws_hit_max_x_ - start_w - pins_w - 60);
-        const int pill_w = n_items > 0 ? std::clamp(136, 64, std::max(64, avail_for_tasks / std::max(1, n_items))) : 0;
         const int gap = 6;
+        const int avail_for_tasks = std::max(0, right_bound - ws_hit_max_x_ - start_w - pins_w - 60);
+        const int pill_w = n_items > 0
+            ? std::clamp((avail_for_tasks - gap * (n_items - 1)) / n_items, 64, 136)
+            : 0;
         const int tasks_w = n_items > 0 ? (n_items * pill_w + (n_items - 1) * gap + 12) : 0;
         const int total_center_w = start_w + pins_w + tasks_w;
         int cx = std::max(ws_hit_max_x_ + 16, (static_cast<int>(width_) - total_center_w) / 2);
@@ -6104,7 +6444,7 @@ void Panel::redraw() {
             tx += 8;
         }
         const int final_pill_w = (unpinned_count > 0)
-            ? std::clamp(136, 64, std::max(64, (right_bound - 10 - tx) / std::max(1, unpinned_count)))
+            ? std::clamp((right_bound - 10 - tx - gap * (unpinned_count - 1)) / unpinned_count, 64, 136)
             : pill_w;
         draw_task_pills(tx, right_bound - 10, final_pill_w, gap, 6.0f, is_dock ? 10.0f : 8.0f, 12, true);
     } else if (bar_layout_ == BarLayout::ClassicBottom) {
@@ -6216,38 +6556,82 @@ void Panel::redraw() {
 }
 
 void Panel::spawn_command(const char* cmd) {
-    const pid_t pid = fork();
+    if (!cmd || !*cmd) return;
+    std::string cmd_str(cmd);
+    const bool force_gnome = (cmd_str.find("gnome-control-center") != std::string::npos);
+    std::vector<std::string> env_storage;
+    std::vector<char*> envp;
+    build_x11_app_env(force_gnome, env_storage, envp);
+
+    char sh_path[] = "/bin/sh";
+    char sh_flag[] = "-c";
+    char* const argv[] = {sh_path, sh_flag, cmd_str.data(), nullptr};
+
+    const long open_max = ::sysconf(_SC_OPEN_MAX);
+    const int fd_limit = (open_max > 3 && open_max <= 65536) ? static_cast<int>(open_max) : 4096;
+
+    const pid_t pid = ::fork();
     if (pid == 0) {
-        std::signal(SIGPIPE, SIG_DFL);
-        setsid();
-        prepare_x11_app_env();
-        if (cmd && std::string(cmd).find("gnome-control-center") != std::string::npos) {
-            setenv("XDG_CURRENT_DESKTOP", "GNOME", 1);
+        ::signal(SIGPIPE, SIG_DFL);
+        ::setsid();
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDOUT_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) ::close(devnull);
         }
-        const char* argv[] = {"/bin/sh", "-c", cmd, nullptr};
-        execvp(argv[0], const_cast<char* const*>(argv));
-        _exit(127);
+        close_inherited_fds_async_safe(fd_limit);
+        ::execve("/bin/sh", argv, envp.data());
+        ::_exit(127);
     }
 }
 
 void Panel::spawn_terminal() {
     const std::string term = resolve_lunar_tool("lunar-terminal");
-    const pid_t pid = fork();
-    if (pid == 0) {
-        std::signal(SIGPIPE, SIG_DFL);
-        setsid();
-        prepare_x11_app_env();
-        if (access(term.c_str(), X_OK) == 0) {
-            const char* const argv_lunar[] = {term.c_str(), nullptr};
-            execvp(argv_lunar[0], const_cast<char* const*>(argv_lunar));
+    std::vector<std::string> candidates;
+    for (const std::string& name : {term, std::string("lunar-terminal"),
+                                    std::string("x-terminal-emulator"),
+                                    std::string("gnome-terminal")}) {
+        std::string resolved = resolve_executable_in_path(name);
+        if (!resolved.empty() &&
+            std::find(candidates.begin(), candidates.end(), resolved) == candidates.end()) {
+            candidates.push_back(std::move(resolved));
         }
-        const char* const argv_path[] = {"lunar-terminal", nullptr};
-        execvp(argv_path[0], const_cast<char* const*>(argv_path));
-        const char* const argv_primary[] = {"x-terminal-emulator", nullptr};
-        execvp(argv_primary[0], const_cast<char* const*>(argv_primary));
-        const char* const argv_fallback[] = {"gnome-terminal", nullptr};
-        execvp(argv_fallback[0], const_cast<char* const*>(argv_fallback));
-        _exit(127);
+    }
+    if (candidates.empty()) return;
+
+    std::vector<std::string> env_storage;
+    std::vector<char*> envp;
+    build_x11_app_env(false, env_storage, envp);
+
+    std::vector<char*> cand_ptrs;
+    cand_ptrs.reserve(candidates.size());
+    for (std::string& c : candidates) {
+        cand_ptrs.push_back(c.data());
+    }
+    const size_t n_cands = cand_ptrs.size();
+
+    const long open_max = ::sysconf(_SC_OPEN_MAX);
+    const int fd_limit = (open_max > 3 && open_max <= 65536) ? static_cast<int>(open_max) : 4096;
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::signal(SIGPIPE, SIG_DFL);
+        ::setsid();
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDOUT_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) ::close(devnull);
+        }
+        close_inherited_fds_async_safe(fd_limit);
+        for (size_t i = 0; i < n_cands; ++i) {
+            char* const argv[] = {cand_ptrs[i], nullptr};
+            ::execve(cand_ptrs[i], argv, envp.data());
+        }
+        ::_exit(127);
     }
 }
 
@@ -6434,13 +6818,27 @@ void Panel::save_gemini_api_key(const std::string& key) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const std::filesystem::path file = dir / "gemini_api_key";
-    std::ofstream out(file, std::ios::trunc);
-    if (out.is_open()) {
-        out << key << '\n';
-        out.flush();
-        out.close();
-        chmod(file.c_str(), 0600);
-        send_live_command("reload_key");
+    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        (void)::fchmod(fd, 0600);
+        const std::string data = key + "\n";
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        ::close(fd);
+        if (ok) {
+            send_live_command("reload_key");
+        }
     }
 }
 
@@ -6625,7 +7023,7 @@ void Panel::refresh_background_apps() {
         if (e.state == BgAppState::Background) ++bg_cnt;
     }
     bg_only_count_ = bg_cnt;
-    last_bg_scan_sec_ = std::time(nullptr);
+    last_bg_scan_time_ = std::chrono::steady_clock::now();
 }
 
 void Panel::handle_background_apps_click(int16_t x, int16_t y, uint8_t button, uint16_t state) {
@@ -6662,27 +7060,29 @@ void Panel::handle_background_apps_click(int16_t x, int16_t y, uint8_t button, u
     if (y >= 52) {
         const int vis = (y - 52) / 48;
         const int local_y = (y - 52) % 48;
-        const int idx = bg_scroll_offset_ + vis;
-        if (local_y <= 42 && idx >= 0 && static_cast<size_t>(idx) < bg_apps_.size()) {
-            const auto& entry = bg_apps_[idx];
-            if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
-                if (!force_kill && entry.state != BgAppState::Background &&
-                    entry.window != XCB_WINDOW_NONE) {
-                    send_close_window(entry.window);
-                } else if (force_kill && entry.pids.empty() && entry.leader_pid <= 0 &&
-                           entry.window != XCB_WINDOW_NONE) {
-                    xcb_kill_client(conn_, entry.window);
-                    xcb_flush(conn_);
-                } else {
-                    terminate_background_app(entry, force_kill);
+        if (vis >= 0 && vis < max_vis && local_y <= 42) {
+            const int idx = bg_scroll_offset_ + vis;
+            if (idx >= 0 && static_cast<size_t>(idx) < bg_apps_.size()) {
+                const auto& entry = bg_apps_[idx];
+                if (x >= popup_w_ - 72 && x <= popup_w_ - 18 && local_y >= 9 && local_y <= 33) {
+                    if (!force_kill && entry.state != BgAppState::Background &&
+                        entry.window != XCB_WINDOW_NONE) {
+                        send_close_window(entry.window);
+                    } else if (force_kill && entry.pids.empty() && entry.leader_pid <= 0 &&
+                               entry.window != XCB_WINDOW_NONE) {
+                        xcb_kill_client(conn_, entry.window);
+                        xcb_flush(conn_);
+                    } else {
+                        terminate_background_app(entry, force_kill);
+                    }
+                    bg_pending_refresh_ = true;
+                    bg_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
+                    return;
                 }
-                bg_pending_refresh_ = true;
-                bg_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
-                return;
-            }
-            if (button == XCB_BUTTON_INDEX_1 && entry.window != XCB_WINDOW_NONE) {
-                send_activate_window(entry.window);
-                close_popup();
+                if (button == XCB_BUTTON_INDEX_1 && entry.window != XCB_WINDOW_NONE) {
+                    send_activate_window(entry.window);
+                    close_popup();
+                }
             }
         }
     }
@@ -6807,6 +7207,9 @@ void Panel::connect_notify_daemon() {
         close(notify_fd_);
         notify_fd_ = -1;
     }
+    notify_rx_buf_.clear();
+    notify_tx_buf_.clear();
+
     const std::string sock_path = lunar_notify_socket_path();
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
@@ -6818,13 +7221,40 @@ void Panel::connect_notify_daemon() {
         return;
     }
     std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 && errno != EINPROGRESS) {
+    const int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
         close(fd);
         return;
     }
     notify_fd_ = fd;
-    notify_rx_buf_.clear();
-    send_notify_command("{\"cmd\":\"subscribe\"}");
+    notify_tx_buf_ = "{\"cmd\":\"subscribe\"}\n";
+    if (rc == 0) {
+        flush_notify_tx();
+    }
+}
+
+bool Panel::flush_notify_tx() {
+    if (notify_fd_ < 0) {
+        notify_tx_buf_.clear();
+        return false;
+    }
+    while (!notify_tx_buf_.empty()) {
+        const ssize_t n = send(notify_fd_, notify_tx_buf_.data(), notify_tx_buf_.size(), MSG_NOSIGNAL);
+        if (n > 0) {
+            notify_tx_buf_.erase(0, static_cast<size_t>(n));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return false;
+        } else {
+            close(notify_fd_);
+            notify_fd_ = -1;
+            notify_rx_buf_.clear();
+            notify_tx_buf_.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 void Panel::send_notify_command(const std::string& json_line) {
@@ -6832,13 +7262,18 @@ void Panel::send_notify_command(const std::string& json_line) {
         connect_notify_daemon();
     }
     if (notify_fd_ < 0) return;
-    std::string payload = json_line;
-    if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
-    const ssize_t n = send(notify_fd_, payload.data(), payload.size(), MSG_NOSIGNAL);
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    if (notify_tx_buf_.size() > 65536) {
         close(notify_fd_);
         notify_fd_ = -1;
+        notify_rx_buf_.clear();
+        notify_tx_buf_.clear();
+        return;
     }
+    notify_tx_buf_ += json_line;
+    if (notify_tx_buf_.empty() || notify_tx_buf_.back() != '\n') {
+        notify_tx_buf_.push_back('\n');
+    }
+    flush_notify_tx();
 }
 
 bool Panel::poll_notify_ipc() {
@@ -6868,11 +7303,15 @@ bool Panel::poll_notify_ipc() {
         } else if (n == 0) {
             close(notify_fd_);
             notify_fd_ = -1;
+            notify_rx_buf_.clear();
+            notify_tx_buf_.clear();
             break;
         } else {
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 close(notify_fd_);
                 notify_fd_ = -1;
+                notify_rx_buf_.clear();
+                notify_tx_buf_.clear();
             }
             break;
         }
@@ -6896,6 +7335,46 @@ std::string format_notify_timestamp(int64_t ts_sec) {
     return std::string(buf);
 }
 } // namespace
+
+int Panel::compute_notif_card_height(const NotifyItem& n) const {
+    const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
+    const FontRenderer& f_reg = has_regular_font_ ? font_regular_ : font_bold_;
+    const int card_w = static_cast<int>(popup_w_) - 24;
+    const int text_max_w = card_w - 46;
+    const auto sum_lines = f_bold.wrap_text_lines(n.summary, 12, text_max_w, 1);
+    const auto body_lines = n.body.empty()
+                                ? std::vector<std::string>{}
+                                : f_reg.wrap_text_lines(n.body, 11, text_max_w, 2);
+    bool has_vis_act = false;
+    for (const auto& a : n.actions) {
+        if (a.key != "default") {
+            has_vis_act = true;
+            break;
+        }
+    }
+    int card_h = 30 + static_cast<int>(sum_lines.size()) * 16 +
+                 static_cast<int>(body_lines.size()) * 14 + 12;
+    if (has_vis_act) card_h += 28;
+    return std::max(card_h, 62);
+}
+
+int Panel::compute_notif_max_scroll() const {
+    const int total = static_cast<int>(notify_state_.notifications.size());
+    if (total <= 1) return 0;
+    const int avail_h = std::max(62, static_cast<int>(popup_h_) - 22 - 94);
+    int used_h = 0;
+    int visible_cards = 0;
+    for (int i = total - 1; i >= 0; --i) {
+        const int ch = compute_notif_card_height(notify_state_.notifications[static_cast<size_t>(i)]);
+        const int needed = (visible_cards == 0) ? ch : (used_h + 8 + ch);
+        if (visible_cards > 0 && needed > avail_h) {
+            break;
+        }
+        used_h = needed;
+        ++visible_cards;
+    }
+    return std::max(0, total - std::max(1, visible_cards));
+}
 
 void Panel::draw_notification_center() {
     const FontRenderer& f_bold = has_bold_font_ ? font_bold_ : font_regular_;
@@ -6972,7 +7451,7 @@ void Panel::draw_notification_center() {
         return;
     }
 
-    const int max_scroll = std::max(0, static_cast<int>(notify_state_.notifications.size()) - 1);
+    const int max_scroll = compute_notif_max_scroll();
     notify_scroll_offset_ = std::clamp(notify_scroll_offset_, 0, max_scroll);
 
     int cur_y = 94;
@@ -7116,7 +7595,8 @@ void Panel::handle_notification_center_click(int16_t x, int16_t y, uint8_t butto
         return;
     }
     if (button == XCB_BUTTON_INDEX_5) {
-        if (notify_scroll_offset_ + 1 < static_cast<int>(notify_state_.notifications.size())) {
+        const int max_scroll = compute_notif_max_scroll();
+        if (notify_scroll_offset_ < max_scroll) {
             ++notify_scroll_offset_;
             popup_dirty_ = true;
         }
@@ -7224,6 +7704,9 @@ void Panel::load_bar_layout() {
     else bar_layout_ = BarLayout::TopBar;
 
     num_desktops_ = static_cast<uint32_t>(std::max(1, settings_.workspaces));
+    if (current_desktop_ >= num_desktops_) {
+        current_desktop_ = num_desktops_ - 1;
+    }
     compute_bar_geometry(primary_mon_rect_, bar_layout_, panel_x_, panel_y_, width_, height_);
 }
 
@@ -7253,6 +7736,7 @@ void Panel::set_bar_layout(BarLayout layout) {
 
 void Panel::reload_settings() {
     load_bar_layout();
+    refresh_client_list();
     apply_panel_window_geometry();
     recreate_backbuffer();
     rebuild_background_strip(false);

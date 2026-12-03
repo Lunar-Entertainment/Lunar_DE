@@ -100,7 +100,10 @@ if command -v journalctl >/dev/null 2>&1; then
 fi
 
 section "Lunar DE Session Logs"
-for f in /tmp/lunar-wm.log /tmp/lunar-panel.log /tmp/lunar-picom.log /tmp/lunar-live.log /tmp/lunar-apps.log; do
+UID_TAG="$(id -u)"
+for base in lunar-wm lunar-panel lunar-notify lunar-picom lunar-live lunar-apps lunar-tray lunar-clip lunar-connect; do
+    f="/tmp/${base}-${UID_TAG}.log"
+    [[ -f "$f" ]] || f="/tmp/${base}.log"
     if [[ -f "$f" ]]; then
         echo "--- $f (last 20 lines) ---"
         tail -n 20 "$f"

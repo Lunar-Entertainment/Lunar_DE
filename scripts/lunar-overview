@@ -4,13 +4,52 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+
+def _runtime_dir() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and os.path.isdir(rt):
+        return Path(rt)
+    d = Path(f"/tmp/lunar-de-{os.getuid()}")
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def _acquire_single_instance_or_toggle() -> int | None:
+    lock_path = _runtime_dir() / "lunar-overview.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # Toggle-close existing lunar-overview instance if running
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+            pid = int(raw) if raw.isdigit() else 0
+            if pid > 1 and pid != os.getpid():
+                cmd_raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+                if b"lunar-overview" in cmd_raw:
+                    os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        os.close(fd)
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    return fd
 
 
 class _XCMData(ctypes.Union):
@@ -140,10 +179,32 @@ def query_state() -> dict[str, Any]:
 
 
 def main() -> int:
+    lock_fd = _acquire_single_instance_or_toggle()
+    if lock_fd is None:
+        return 0
+    try:
+        return _run_overview_locked()
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _run_overview_locked() -> int:
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
+
+    display = Gdk.Display.get_default()
+    if display is None:
+        sys.stderr.write("lunar-overview: cannot open display (DISPLAY unset or unavailable)\n")
+        return 1
 
     css = Gtk.CssProvider()
     css.load_from_data(b"""
@@ -161,12 +222,13 @@ def main() -> int:
         .add-ws-btn:hover { background-color: #0ea5e9; }
         .close-btn:hover { background-color: #ef4444; color: #ffffff; border-color: #f87171; }
     """)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER
-    )
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, css, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
 
-    display = Gdk.Display.get_default()
-    mon = display.get_primary_monitor() or (display.get_monitor(0) if display else None)
+    mon = display.get_primary_monitor() or display.get_monitor(0)
     geo = mon.get_geometry() if mon else Gdk.Rectangle()
     if not mon:
         geo.x, geo.y, geo.width, geo.height = 0, 0, 1280, 720
@@ -342,6 +404,8 @@ def main() -> int:
 
     win.connect("key-press-event", on_key)
     win.connect("destroy", Gtk.main_quit)
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(Gtk.main_quit))
+    signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(Gtk.main_quit))
     rebuild()
     win.show_all()
     win.present()

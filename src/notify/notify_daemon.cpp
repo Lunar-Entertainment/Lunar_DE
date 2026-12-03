@@ -394,7 +394,7 @@ DBusHandlerResult NotifyDaemon::handle_dbus_message(DBusConnection* conn, DBusMe
         if (reply) {
             const char* name = "lunar-notify";
             const char* vendor = "Lunar DE";
-            const char* ver = "1.0.22";
+            const char* ver = "1.1.7";
             const char* spec = "1.2";
             dbus_message_append_args(reply,
                                      DBUS_TYPE_STRING, &name,
@@ -440,22 +440,24 @@ DBusHandlerResult NotifyDaemon::handle_dbus_message(DBusConnection* conn, DBusMe
 std::string NotifyDaemon::strip_markup(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
-    bool in_tag = false;
     for (size_t i = 0; i < raw.size(); ++i) {
         const char c = raw[i];
-        if (c == '<') {
-            if (raw.compare(i, 4, "<br>") == 0 || raw.compare(i, 5, "<br/>") == 0 ||
-                raw.compare(i, 6, "<br />") == 0) {
-                out.push_back(' ');
+        if (c == '<' && i + 1 < raw.size()) {
+            const unsigned char nxt = static_cast<unsigned char>(raw[i + 1]);
+            if (std::isalpha(nxt) || nxt == '/' || nxt == '!') {
+                const size_t close_pos = raw.find('>', i + 1);
+                const size_t next_open = raw.find('<', i + 1);
+                if (close_pos != std::string::npos &&
+                    (next_open == std::string::npos || close_pos < next_open)) {
+                    if (raw.compare(i, 4, "<br>") == 0 || raw.compare(i, 5, "<br/>") == 0 ||
+                        raw.compare(i, 6, "<br />") == 0) {
+                        out.push_back(' ');
+                    }
+                    i = close_pos;
+                    continue;
+                }
             }
-            in_tag = true;
-            continue;
         }
-        if (c == '>' && in_tag) {
-            in_tag = false;
-            continue;
-        }
-        if (in_tag) continue;
         if (c == '&') {
             if (raw.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
             if (raw.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
@@ -1262,6 +1264,7 @@ void NotifyDaemon::show_osd(const std::string& kind, const std::string& label, i
         osd_.gc = xcb_generate_id(conn_);
         uint32_t gc_vals[] = {0};
         xcb_create_gc(conn_, osd_.gc, osd_.backbuf, XCB_GC_GRAPHICS_EXPOSURES, gc_vals);
+        set_window_input_passthrough(conn_, osd_.win, true);
     }
 
     const uint32_t cfg[] = {

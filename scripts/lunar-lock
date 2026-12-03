@@ -27,7 +27,7 @@ class _PamMessage(ctypes.Structure):
 
 
 class _PamResponse(ctypes.Structure):
-    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
 
 
 _PAM_CONV_FUNC = ctypes.CFUNCTYPE(
@@ -56,7 +56,7 @@ def verify_pam_password(username: str, password: str) -> bool:
     libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
     libc.calloc.restype = ctypes.c_void_p
     libc.strdup.argtypes = [ctypes.c_char_p]
-    libc.strdup.restype = ctypes.c_char_p
+    libc.strdup.restype = ctypes.c_void_p
 
     libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
     libpam.pam_start.restype = ctypes.c_int
@@ -97,11 +97,14 @@ def verify_pam_password(username: str, password: str) -> bool:
 
 def _read_accent_hex() -> str:
     accents = {
-        "cyan": "#38bdf8",
+        "sky": "#38bdf8",
+        "blue": "#3b82f6",
+        "indigo": "#818cf8",
+        "cyan": "#22d3ee",
         "violet": "#a78bfa",
         "emerald": "#34d399",
-        "amber": "#fbbf24",
-        "rose": "#fb7185",
+        "amber": "#f59e0b",
+        "rose": "#f43f5e",
     }
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     p = Path(xdg) / "lunar-de" / "settings.ini"
@@ -233,12 +236,16 @@ def run_lock_screen(test_mode: bool = False) -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    has_primary = bool(display) and any(
+        bool(display.get_monitor(i) and display.get_monitor(i).is_primary())
+        for i in range(max(1, n_mons))
+    )
     for idx in range(max(1, n_mons)):
         mon = display.get_monitor(idx) if display else None
         geo = mon.get_geometry() if mon else Gdk.Rectangle()
         if not mon:
             geo.x, geo.y, geo.width, geo.height = 0, 0, 1920, 1080
-        is_prim = bool(mon and mon.is_primary()) or (idx == 0)
+        is_prim = bool(mon and mon.is_primary()) if has_primary else (idx == 0)
 
         w = Gtk.Window(type=Gtk.WindowType.POPUP if not test_mode else Gtk.WindowType.TOPLEVEL)
         w.set_decorated(False)
@@ -317,27 +324,36 @@ def run_lock_screen(test_mode: bool = False) -> int:
     tick_clock()
     GLib.timeout_add(1000, tick_clock)
 
+    grab_attempts = [0]
+
     def acquire_grab() -> bool:
         if primary_win is None:
             return False
-        gdk_win = primary_win.get_window()
-        if gdk_win and display and not test_mode:
-            seat = display.get_default_seat()
-            if seat:
-                seat.grab(
-                    gdk_win,
-                    Gdk.SeatCapabilities.KEYBOARD | Gdk.SeatCapabilities.POINTER,
-                    True,
-                    None,
-                    None,
-                    None,
-                )
         primary_win.present()
         if entry_ref:
             entry_ref[0].grab_focus()
-        return False
+        if test_mode or not display:
+            return False
+        gdk_win = primary_win.get_window()
+        if not gdk_win:
+            grab_attempts[0] += 1
+            return grab_attempts[0] < 40
+        seat = display.get_default_seat()
+        if seat:
+            status = seat.grab(
+                gdk_win,
+                Gdk.SeatCapabilities.KEYBOARD | Gdk.SeatCapabilities.POINTER,
+                True,
+                None,
+                None,
+                None,
+            )
+            if status == Gdk.GrabStatus.SUCCESS:
+                return False
+        grab_attempts[0] += 1
+        return grab_attempts[0] < 40
 
-    GLib.timeout_add(60, acquire_grab)
+    GLib.timeout_add(50, acquire_grab)
     signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(unlock))
     try:
         Gtk.main()

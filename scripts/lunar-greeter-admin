@@ -9,6 +9,8 @@ switching between LightDM (Lunar Greeter) and GDM3 (Zorin / GNOME).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import io
 import json
 import os
 import pwd
@@ -17,7 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 GREETER_CONF = Path("/etc/lunar-de/greeter.conf")
 CURRENT_WP_PTR = Path("/etc/lunar-de/current-wallpaper")
@@ -59,61 +61,134 @@ def _detect_current_dm() -> str:
     return "unknown"
 
 
-def _calling_username() -> str:
+def _calling_pw() -> pwd.struct_passwd:
     pk_uid = os.environ.get("PKEXEC_UID", "").strip()
     if pk_uid.isdigit():
         try:
-            return pwd.getpwuid(int(pk_uid)).pw_name
+            return pwd.getpwuid(int(pk_uid))
         except KeyError:
             pass
     sudo_u = os.environ.get("SUDO_USER", "").strip()
     if sudo_u:
-        return sudo_u
-    return pwd.getpwuid(os.getuid()).pw_name
+        try:
+            return pwd.getpwnam(sudo_u)
+        except KeyError:
+            pass
+    return pwd.getpwuid(os.getuid())
+
+
+def _calling_username() -> str:
+    return _calling_pw().pw_name
+
+
+@contextmanager
+def _as_caller_privileges() -> Iterator[None]:
+    """Drop effective UID/GID to the invoking non-root user while reading user-supplied paths."""
+    if os.geteuid() != 0 or not os.environ.get("PKEXEC_UID", "").strip().isdigit():
+        yield
+        return
+    pw = _calling_pw()
+    orig_uid = os.geteuid()
+    orig_gid = os.getegid()
+    orig_groups = os.getgroups()
+    try:
+        try:
+            os.initgroups(pw.pw_name, pw.pw_gid)
+        except OSError:
+            pass
+        os.setegid(pw.pw_gid)
+        os.seteuid(pw.pw_uid)
+        yield
+    finally:
+        os.seteuid(orig_uid)
+        os.setegid(orig_gid)
+        try:
+            os.setgroups(orig_groups)
+        except OSError:
+            pass
+
+
+def _is_valid_image_bytes(raw: bytes) -> bool:
+    if not raw or len(raw) > 64 * 1024 * 1024:
+        return False
+    # Check magic bytes first for PNG, JPEG, WEBP, BMP, GIF
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if raw.startswith(b"\xff\xd8\xff"):
+        return True
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True
+    if raw.startswith((b"BM", b"GIF87a", b"GIF89a")):
+        return True
+    return False
+
+
+def _read_image_bytes_as_caller(src: Path) -> tuple[bytes, str]:
+    """Read and validate an image file under the calling user's own permissions."""
+    with _as_caller_privileges():
+        resolved = src.resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f"Image file not found: {src}")
+        st = resolved.stat()
+        if st.st_size <= 0 or st.st_size > 64 * 1024 * 1024:
+            raise ValueError("Image file size is invalid (must be 1B..64MB)")
+        raw = resolved.read_bytes()
+    if not _is_valid_image_bytes(raw):
+        raise ValueError("Selected file is not a supported image format (PNG/JPG/WEBP/BMP/GIF)")
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            im.verify()
+    except ImportError:
+        pass
+    except Exception as exc:
+        raise ValueError(f"Corrupt or unsupported image file: {exc}") from exc
+    ext = resolved.suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    return raw, ext
 
 
 def _copy_readable_wallpaper(src: Path, dest_stem: str) -> str:
-    """Copy a user-owned wallpaper into /etc/lunar-de/ so the lightdm user can always read it."""
-    if not src.is_file():
-        return str(src)
-    # System-wide paths under /usr/share are already world-readable
+    """Copy a user-owned validated image into /etc/lunar-de/ so the lightdm user can always read it."""
+    raw, ext = _read_image_bytes_as_caller(src)
+    # System-wide paths under /usr/share or /etc/lunar-de are already world-readable
     try:
         resolved = src.resolve()
         if str(resolved).startswith(("/usr/share/", "/etc/lunar-de/")):
             return str(resolved)
     except OSError:
-        resolved = src
+        pass
 
-    ext = resolved.suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-        ext = ".png"
     dst_dir = Path("/etc/lunar-de")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / f"{dest_stem}{ext}"
     tmp = dst_dir / f".{dest_stem}.tmp.{os.getpid()}{ext}"
-    shutil.copyfile(resolved, tmp)
+    tmp.write_bytes(raw)
     os.chmod(tmp, 0o644)
     os.replace(tmp, dst)
     return str(dst)
 
 
 def cmd_write_config(json_path: str) -> int:
-    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    with _as_caller_privileges():
+        raw_json = Path(json_path).read_text(encoding="utf-8")
+    data = json.loads(raw_json)
     if not isinstance(data, dict):
         raise ValueError("Invalid config payload")
 
     wp = str(data.get("wallpaper", "sync")).strip() or "sync"
     desktop_wp = str(data.get("desktop_wallpaper", "")).strip()
     if wp.lower() == "sync":
-        if desktop_wp and Path(desktop_wp).is_file():
-            readable = _copy_readable_wallpaper(Path(desktop_wp), "synced-wallpaper")
-            _atomic_write(CURRENT_WP_PTR, readable + "\n", 0o644)
+        if desktop_wp:
+            try:
+                readable = _copy_readable_wallpaper(Path(desktop_wp), "synced-wallpaper")
+                _atomic_write(CURRENT_WP_PTR, readable + "\n", 0o644)
+            except (OSError, ValueError):
+                pass
         wp_val = "sync"
     else:
-        wp_p = Path(wp)
-        if not wp_p.is_file():
-            raise ValueError(f"Wallpaper file not found: {wp}")
-        wp_val = _copy_readable_wallpaper(wp_p, "greeter-wallpaper")
+        wp_val = _copy_readable_wallpaper(Path(wp), "greeter-wallpaper")
 
     acc = str(data.get("accent_color", "sky")).strip().lower()
     if acc not in VALID_ACCENTS and not re.fullmatch(r"#[0-9a-f]{6}", acc):
@@ -208,24 +283,25 @@ def cmd_set_avatar(username: str, image_path: str) -> int:
         return 0
 
     src = Path(image_path)
-    if not src.is_file():
-        raise ValueError(f"Avatar image not found: {image_path}")
+    raw_img, _ext = _read_image_bytes_as_caller(src)
 
     ACCOUNTS_ICONS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_icon = ACCOUNTS_ICONS_DIR / f".{target}.tmp.{os.getpid()}.png"
     wrote_pil = False
     try:
         from PIL import Image, ImageOps
-        with Image.open(src) as im:
+        with Image.open(io.BytesIO(raw_img)) as im:
             im = ImageOps.exif_transpose(im).convert("RGBA")
             im = ImageOps.fit(im, (256, 256), method=Image.Resampling.LANCZOS)
             im.save(tmp_icon, format="PNG")
             wrote_pil = True
-    except Exception:
+    except ImportError:
         wrote_pil = False
+    except Exception as exc:
+        raise ValueError(f"Failed to process avatar image: {exc}") from exc
 
     if not wrote_pil:
-        shutil.copyfile(src, tmp_icon)
+        tmp_icon.write_bytes(raw_img)
 
     os.chmod(tmp_icon, 0o644)
     os.replace(tmp_icon, icon_dst)
@@ -241,6 +317,20 @@ def cmd_set_avatar(username: str, image_path: str) -> int:
         pass
 
     _update_accounts_user_file(str(icon_dst))
+    if shutil.which("gdbus"):
+        subprocess.run(
+            [
+                "gdbus", "call", "--system",
+                "--dest", "org.freedesktop.Accounts",
+                "--object-path", f"/org/freedesktop/Accounts/User{pw.pw_uid}",
+                "--method", "org.freedesktop.Accounts.User.SetIconFile",
+                str(icon_dst),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
     print(json.dumps({"ok": True, "username": target, "avatar": str(icon_dst)}))
     return 0
 

@@ -196,19 +196,31 @@ def send_wm_reload_icons() -> None:
 
 def unique_name(ddir: Path, stem: str, ext: str = "") -> str:
     cand = f"{stem}{ext}"
-    if not (ddir / cand).exists():
+    if not os.path.lexists(str(ddir / cand)):
         return cand
     idx = 2
-    while (ddir / f"{stem} {idx}{ext}").exists():
+    while os.path.lexists(str(ddir / f"{stem} {idx}{ext}")):
         idx += 1
     return f"{stem} {idx}{ext}"
 
 
 def sanitize_filename(name: str) -> str:
-    clean = name.strip().replace("/", "_").replace("\0", "")
+    clean = name.strip().replace("/", "_").replace("\0", "").replace("\n", " ").replace("\r", " ").strip()
     if clean in {"", ".", ".."}:
         return ""
     return clean
+
+
+def validate_desktop_path(raw_path: str) -> Path | None:
+    ddir_real = os.path.realpath(str(resolve_desktop_dir()))
+    norm = os.path.normpath(os.path.abspath(os.path.expanduser(raw_path)))
+    parent_real = os.path.realpath(os.path.dirname(norm))
+    base = os.path.basename(norm)
+    if not base or base in (".", ".."):
+        return None
+    if parent_real != ddir_real and not parent_real.startswith(ddir_real + os.sep):
+        return None
+    return Path(parent_real) / base
 
 
 def _apply_dark_css() -> None:
@@ -333,6 +345,41 @@ def confirm_delete_dialog(item_name: str) -> bool:
     return resp == Gtk.ResponseType.OK
 
 
+def confirm_permanent_delete_dialog(item_name: str) -> bool:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    _apply_dark_css()
+    dlg = Gtk.Dialog(title="Trash Unavailable — Permanently Delete?", flags=Gtk.DialogFlags.MODAL)
+    dlg.set_default_size(390, 145)
+    dlg.set_position(Gtk.WindowPosition.CENTER)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    del_btn = dlg.add_button("Delete Permanently", Gtk.ResponseType.OK)
+    del_btn.get_style_context().add_class("destructive-action")
+    dlg.set_default_response(Gtk.ResponseType.CANCEL)
+
+    box = dlg.get_content_area()
+    box.set_spacing(8)
+    box.set_margin_top(14)
+    box.set_margin_bottom(10)
+    box.set_margin_start(16)
+    box.set_margin_end(16)
+
+    lbl = Gtk.Label(
+        label=f'Trash is unavailable for "{item_name}".\nPermanently delete it? This cannot be undone.',
+        xalign=0,
+    )
+    lbl.set_line_wrap(True)
+    box.pack_start(lbl, False, False, 0)
+    dlg.show_all()
+
+    resp = dlg.run()
+    dlg.destroy()
+    return resp == Gtk.ResponseType.OK
+
+
 def cmd_new_folder(args: argparse.Namespace) -> int:
     ddir = resolve_desktop_dir()
     name = args.name
@@ -345,7 +392,7 @@ def cmd_new_folder(args: argparse.Namespace) -> int:
     if not clean:
         return 1
     target = ddir / clean
-    if target.exists():
+    if os.path.lexists(str(target)):
         clean = unique_name(ddir, clean)
         target = ddir / clean
     target.mkdir(parents=True, exist_ok=True)
@@ -367,7 +414,7 @@ def cmd_new_file(args: argparse.Namespace) -> int:
     if not clean:
         return 1
     target = ddir / clean
-    if target.exists():
+    if os.path.lexists(str(target)):
         p = Path(clean)
         clean = unique_name(ddir, p.stem or "New File", p.suffix)
         target = ddir / clean
@@ -379,8 +426,11 @@ def cmd_new_file(args: argparse.Namespace) -> int:
 
 
 def cmd_rename(args: argparse.Namespace) -> int:
-    src = Path(args.path)
-    if not src.exists():
+    src = validate_desktop_path(args.path)
+    if src is None:
+        sys.stderr.write(f"lunar-desktop-action: refusing path outside Desktop: {args.path}\n")
+        return 1
+    if not os.path.lexists(str(src)):
         return 1
     old_name = src.name
     new_name = args.name
@@ -392,7 +442,7 @@ def cmd_rename(args: argparse.Namespace) -> int:
     if not clean or clean == old_name:
         return 0
     dst = src.parent / clean
-    if dst.exists():
+    if os.path.lexists(str(dst)):
         return 1
     src.rename(dst)
     rename_position_key(f"fs:{old_name}", f"fs:{clean}")
@@ -401,8 +451,11 @@ def cmd_rename(args: argparse.Namespace) -> int:
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
-    target = Path(args.path)
-    if not target.exists():
+    target = validate_desktop_path(args.path)
+    if target is None:
+        sys.stderr.write(f"lunar-desktop-action: refusing path outside Desktop: {args.path}\n")
+        return 1
+    if not os.path.lexists(str(target)):
         return 1
     if not args.yes and not confirm_delete_dialog(target.name):
         return 0
@@ -410,8 +463,10 @@ def cmd_delete(args: argparse.Namespace) -> int:
     trashed = False
     if shutil.which("gio"):
         rc = subprocess.run(["gio", "trash", str(target)], check=False).returncode
-        trashed = rc == 0 and not target.exists()
+        trashed = rc == 0 and not os.path.lexists(str(target))
     if not trashed:
+        if not args.yes and not confirm_permanent_delete_dialog(target.name):
+            return 0
         if target.is_dir() and not target.is_symlink():
             shutil.rmtree(target)
         else:

@@ -94,6 +94,9 @@ def _save_sni_pixmap(pixmaps: Any, out_path: Path) -> str:
     return ""
 
 
+_ADDED_THEME_PATHS: set[str] = set()
+
+
 def _resolve_icon_name(icon_name: str, theme_path: str = "") -> str:
     name = icon_name.strip()
     if not name:
@@ -112,8 +115,9 @@ def _resolve_icon_name(icon_name: str, theme_path: str = "") -> str:
         from gi.repository import Gtk
         theme = Gtk.IconTheme.get_default()
         if theme is not None:
-            if theme_path and os.path.isdir(theme_path):
+            if theme_path and os.path.isdir(theme_path) and theme_path not in _ADDED_THEME_PATHS:
                 theme.append_search_path(theme_path)
+                _ADDED_THEME_PATHS.add(theme_path)
             for sz in (32, 48, 24, 64, 22):
                 info = theme.lookup_icon(name, sz, Gtk.IconLookupFlags.FORCE_SIZE)
                 if info is not None:
@@ -191,26 +195,85 @@ def run_daemon() -> int:
             super().__init__(bus_name, "/StatusNotifierWatcher")
             self.bus = conn
             self.items: dict[str, dict[str, str]] = {}
+            self.owner_to_keys: dict[str, set[str]] = {}
+            self.key_to_owner: dict[str, str] = {}
             self.bus.add_signal_receiver(
                 self._on_name_owner_changed,
                 signal_name="NameOwnerChanged",
                 dbus_interface="org.freedesktop.DBus",
             )
-            self.bus.add_signal_receiver(
-                self._on_item_changed,
-                signal_name="NewIcon",
-                dbus_interface="org.kde.StatusNotifierItem",
-                sender_keyword="sender",
-                path_keyword="path",
-            )
-            self.bus.add_signal_receiver(
-                self._on_item_changed,
-                signal_name="NewTitle",
-                dbus_interface="org.kde.StatusNotifierItem",
-                sender_keyword="sender",
-                path_keyword="path",
-            )
+            for sig_name in ("NewIcon", "NewTitle", "NewOverlayIcon", "NewStatus"):
+                self.bus.add_signal_receiver(
+                    self._on_item_changed,
+                    signal_name=sig_name,
+                    dbus_interface="org.kde.StatusNotifierItem",
+                    sender_keyword="sender",
+                    path_keyword="path",
+                )
+            self._prune_stale_icons()
             self._write_state()
+
+        def _icon_cache_path(self, service: str, obj_path: str) -> Path:
+            key_hash = hashlib.sha1(f"{service}{obj_path}".encode("utf-8")).hexdigest()[:12]
+            return tray_icon_dir() / f"sni_{key_hash}.png"
+
+        def _prune_stale_icons(self) -> None:
+            try:
+                icon_dir = tray_icon_dir()
+                active_names: set[str] = set()
+                for meta in self.items.values():
+                    svc = meta.get("service", "")
+                    op = meta.get("path", "")
+                    if svc and op:
+                        active_names.add(self._icon_cache_path(svc, op).name)
+                    ip = meta.get("icon_path", "")
+                    if ip:
+                        p = Path(ip)
+                        if p.parent == icon_dir:
+                            active_names.add(p.name)
+                for cand in icon_dir.glob("sni_*.png"):
+                    if cand.name not in active_names:
+                        cand.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        def _resolve_owner(self, bus_name: str, fallback_sender: str = "") -> str:
+            if bus_name.startswith(":"):
+                return bus_name
+            try:
+                dbus_obj = self.bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+                dbus_iface = dbus.Interface(dbus_obj, "org.freedesktop.DBus")
+                owner = str(dbus_iface.GetNameOwner(bus_name))
+                if owner:
+                    return owner
+            except Exception:
+                pass
+            if fallback_sender.startswith(":"):
+                return fallback_sender
+            return ""
+
+        def _track_owner(self, key: str, owner: str) -> None:
+            prev = self.key_to_owner.get(key)
+            if prev and prev != owner:
+                prev_keys = self.owner_to_keys.get(prev)
+                if prev_keys is not None:
+                    prev_keys.discard(key)
+                    if not prev_keys:
+                        self.owner_to_keys.pop(prev, None)
+            if owner:
+                self.key_to_owner[key] = owner
+                self.owner_to_keys.setdefault(owner, set()).add(key)
+            else:
+                self.key_to_owner.pop(key, None)
+
+        def _untrack_key(self, key: str) -> None:
+            prev = self.key_to_owner.pop(key, None)
+            if prev:
+                prev_keys = self.owner_to_keys.get(prev)
+                if prev_keys is not None:
+                    prev_keys.discard(key)
+                    if not prev_keys:
+                        self.owner_to_keys.pop(prev, None)
 
         def _query_item_meta(self, service: str, obj_path: str) -> dict[str, str]:
             meta = {
@@ -246,8 +309,7 @@ def run_daemon() -> int:
             except Exception:
                 pass
 
-            key_hash = hashlib.sha1(f"{service}{obj_path}".encode("utf-8")).hexdigest()[:12]
-            out_png = tray_icon_dir() / f"sni_{key_hash}.png"
+            out_png = self._icon_cache_path(service, obj_path)
 
             icon_path = ""
             if pixmaps:
@@ -263,10 +325,21 @@ def run_daemon() -> int:
             meta["title"] = _prettify_title(meta["title"], meta["id"])
             return meta
 
-        def _on_item_changed(self, sender: str = "", path: str = "") -> None:
-            key = f"{sender}{path}"
-            if key in self.items:
-                self.items[key] = self._query_item_meta(str(sender), str(path))
+        def _on_item_changed(self, *_args: Any, sender: str = "", path: str = "") -> None:
+            sender_s = str(sender)
+            path_s = str(path)
+            matched_keys: list[str] = []
+            direct_key = f"{sender_s}{path_s}"
+            if direct_key in self.items:
+                matched_keys.append(direct_key)
+            for k in list(self.owner_to_keys.get(sender_s, ())):
+                if k in self.items and k not in matched_keys:
+                    if not path_s or self.items[k].get("path") == path_s:
+                        matched_keys.append(k)
+            if matched_keys:
+                for k in matched_keys:
+                    item = self.items[k]
+                    self.items[k] = self._query_item_meta(item["service"], item["path"])
                 self._write_state()
 
         def _write_state(self) -> None:
@@ -280,16 +353,29 @@ def run_daemon() -> int:
                 pass
 
         def _on_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
-            if new_owner:
+            name_s = str(name)
+            new_s = str(new_owner)
+            if new_s:
+                for k, v in self.items.items():
+                    if v["service"] == name_s:
+                        self._track_owner(k, new_s)
                 return
+            owner_keys = self.owner_to_keys.get(name_s, set())
             removed = [
                 k for k, v in self.items.items()
-                if v["service"] == str(name) or k.startswith(str(name) + "/")
+                if v["service"] == name_s or k.startswith(name_s + "/") or k in owner_keys
             ]
             if removed:
                 for k in removed:
-                    self.items.pop(k, None)
+                    item = self.items.pop(k, None)
+                    self._untrack_key(k)
+                    if item:
+                        try:
+                            self._icon_cache_path(item["service"], item["path"]).unlink(missing_ok=True)
+                        except Exception:
+                            pass
                     self.StatusNotifierItemUnregistered(k)
+                self._prune_stale_icons()
                 self._write_state()
 
         @dbus.service.method(
@@ -304,7 +390,9 @@ def run_daemon() -> int:
                 obj_path = "/StatusNotifierItem"
                 bus_svc = svc
             key = f"{bus_svc}{obj_path}"
+            owner = self._resolve_owner(bus_svc, str(sender))
             self.items[key] = self._query_item_meta(bus_svc, obj_path)
+            self._track_owner(key, owner)
             self.StatusNotifierItemRegistered(key)
             self._write_state()
 
@@ -359,6 +447,11 @@ def run_daemon() -> int:
     try:
         loop.run()
     finally:
+        try:
+            for cand in tray_icon_dir().glob("sni_*.png"):
+                cand.unlink(missing_ok=True)
+        except Exception:
+            pass
         try:
             tray_state_path().write_text('{"items":[]}\n', encoding="utf-8")
         except Exception:

@@ -69,10 +69,20 @@ struct LunarSettings {
     std::string shortcut_workspace_2 = "Super+2";
     std::string shortcut_workspace_3 = "Super+3";
     std::string shortcut_workspace_4 = "Super+4";
+    std::string shortcut_workspace_5 = "Super+5";
+    std::string shortcut_workspace_6 = "Super+6";
+    std::string shortcut_workspace_7 = "Super+7";
+    std::string shortcut_workspace_8 = "Super+8";
+    std::string shortcut_workspace_9 = "Super+9";
     std::string shortcut_move_workspace_1 = "Super+Shift+1";
     std::string shortcut_move_workspace_2 = "Super+Shift+2";
     std::string shortcut_move_workspace_3 = "Super+Shift+3";
     std::string shortcut_move_workspace_4 = "Super+Shift+4";
+    std::string shortcut_move_workspace_5 = "Super+Shift+5";
+    std::string shortcut_move_workspace_6 = "Super+Shift+6";
+    std::string shortcut_move_workspace_7 = "Super+Shift+7";
+    std::string shortcut_move_workspace_8 = "Super+Shift+8";
+    std::string shortcut_move_workspace_9 = "Super+Shift+9";
     std::string shortcut_workspace_prev = "Super+Ctrl+Left";
     std::string shortcut_workspace_next = "Super+Ctrl+Right";
     std::string shortcut_exit_wm = "Super+Escape";
@@ -83,7 +93,7 @@ struct ShortcutFieldDesc {
     std::string LunarSettings::* member;
 };
 
-inline constexpr std::array<ShortcutFieldDesc, 29> kShortcutFields = {{
+inline constexpr std::array<ShortcutFieldDesc, 39> kShortcutFields = {{
     {"shortcut_terminal", &LunarSettings::shortcut_terminal},
     {"shortcut_run_dialog", &LunarSettings::shortcut_run_dialog},
     {"shortcut_app_menu", &LunarSettings::shortcut_app_menu},
@@ -106,10 +116,20 @@ inline constexpr std::array<ShortcutFieldDesc, 29> kShortcutFields = {{
     {"shortcut_workspace_2", &LunarSettings::shortcut_workspace_2},
     {"shortcut_workspace_3", &LunarSettings::shortcut_workspace_3},
     {"shortcut_workspace_4", &LunarSettings::shortcut_workspace_4},
+    {"shortcut_workspace_5", &LunarSettings::shortcut_workspace_5},
+    {"shortcut_workspace_6", &LunarSettings::shortcut_workspace_6},
+    {"shortcut_workspace_7", &LunarSettings::shortcut_workspace_7},
+    {"shortcut_workspace_8", &LunarSettings::shortcut_workspace_8},
+    {"shortcut_workspace_9", &LunarSettings::shortcut_workspace_9},
     {"shortcut_move_workspace_1", &LunarSettings::shortcut_move_workspace_1},
     {"shortcut_move_workspace_2", &LunarSettings::shortcut_move_workspace_2},
     {"shortcut_move_workspace_3", &LunarSettings::shortcut_move_workspace_3},
     {"shortcut_move_workspace_4", &LunarSettings::shortcut_move_workspace_4},
+    {"shortcut_move_workspace_5", &LunarSettings::shortcut_move_workspace_5},
+    {"shortcut_move_workspace_6", &LunarSettings::shortcut_move_workspace_6},
+    {"shortcut_move_workspace_7", &LunarSettings::shortcut_move_workspace_7},
+    {"shortcut_move_workspace_8", &LunarSettings::shortcut_move_workspace_8},
+    {"shortcut_move_workspace_9", &LunarSettings::shortcut_move_workspace_9},
     {"shortcut_workspace_prev", &LunarSettings::shortcut_workspace_prev},
     {"shortcut_workspace_next", &LunarSettings::shortcut_workspace_next},
     {"shortcut_exit_wm", &LunarSettings::shortcut_exit_wm},

@@ -149,16 +149,28 @@ pattern = re.compile(
 )
 mons = []
 for m in pattern.finditer(out):
+    rw, rh = (int(v) for v in m.group(3).split("x", 1))
     mons.append({
         "name": m.group(1),
         "primary": bool(m.group(2)),
-        "res": m.group(3),
+        "w": rw,
+        "h": rh,
         "x": int(m.group(4)),
         "y": int(m.group(5)),
         "mm_w": int(m.group(6)),
     })
 
-if len(mons) >= 2:
+def _overlaps(a, b):
+    return (a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"] and
+            a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"])
+
+has_overlap = any(
+    _overlaps(mons[i], mons[j])
+    for i in range(len(mons))
+    for j in range(i + 1, len(mons))
+)
+
+if len(mons) >= 2 and has_overlap:
     prim = next((m for m in mons if m["primary"]), None)
     if prim is None:
         prim = max(mons, key=lambda m: m["mm_w"])

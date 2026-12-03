@@ -175,9 +175,18 @@ def is_pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.exists():
+        try:
+            text = stat_file.read_text(encoding="utf-8", errors="ignore")
+            rparen = text.rfind(")")
+            if rparen != -1 and rparen + 2 < len(text) and text[rparen + 2] == "Z":
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def read_state() -> dict[str, Any]:
@@ -259,7 +268,9 @@ def send_panel_action(disp_str: str, action: int, arg1: int = 0) -> None:
             at, af, ni, aft = ctypes.c_ulong(0), ctypes.c_int(0), ctypes.c_ulong(0), ctypes.c_ulong(0)
             pdata = ctypes.c_void_p(0)
             if xlib.XGetWindowProperty(dpy, root, pprop, 0, 1, 0, 0, ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(aft), ctypes.byref(pdata)) == 0 and pdata.value:
-                pwin = int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0])
+                pwin = 0
+                if ni.value >= 1 and af.value == 32:
+                    pwin = int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0])
                 xlib.XFree(pdata)
                 if pwin:
                     ev = _Ev()
@@ -314,7 +325,7 @@ def update_sandbox_ini(env: dict[str, str], updates: dict[str, str]) -> None:
 def run_demo_window(title: str, subtitle: str, fullscreen: bool = False, width: int = 560, height: int = 360) -> int:
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
+    from gi.repository import GLib, Gtk
 
     win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
     win.set_title(title)
@@ -325,7 +336,9 @@ def run_demo_window(title: str, subtitle: str, fullscreen: bool = False, width: 
     box.set_margin_start(20)
     box.set_margin_end(20)
     lbl = Gtk.Label()
-    lbl.set_markup(f"<big><b>{title}</b></big>\n<span foreground='#94a3b8'>{subtitle}</span>")
+    safe_title = GLib.markup_escape_text(title)
+    safe_subtitle = GLib.markup_escape_text(subtitle)
+    lbl.set_markup(f"<big><b>{safe_title}</b></big>\n<span foreground='#94a3b8'>{safe_subtitle}</span>")
     lbl.set_line_wrap(True)
     box.pack_start(lbl, False, False, 0)
     tv = Gtk.TextView()
@@ -363,6 +376,7 @@ def execute_scenario_inside(scenario_id: str, env: dict[str, str], spawned_demos
     self_py = str(Path(__file__).resolve())
 
     def spawn(cmd: list[str]) -> subprocess.Popen[bytes]:
+        spawned_demos[:] = [d for d in spawned_demos if d.poll() is None]
         p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         spawned_demos.append(p)
         return p
@@ -410,7 +424,15 @@ def execute_scenario_inside(scenario_id: str, env: dict[str, str], spawned_demos
         spawn([sys.executable, self_py, "--demo-window", "Background Target App", "Watch virtual keystrokes appear here WITHOUT stealing foreground focus!"])
         spawn([sys.executable, self_py, "--demo-window", "Foreground Work App", "Keep typing/working here while lunar-win drives the background window."])
         time.sleep(0.9)
-        subprocess.run([lwin, "type", "Background Target App", "Hello from lunar-win in background!"], env=env, check=False)
+        try:
+            subprocess.run(
+                [lwin, "type", "Background Target App", "Hello from lunar-win in background!"],
+                env=env,
+                check=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            pass
     elif scenario_id == "bg_apps_and_palette":
         send_panel_action(disp, 13)
         time.sleep(0.2)
@@ -508,19 +530,6 @@ def start_supervisor(monitors: int, initial_scenario: str | None) -> int:
         ))
     time.sleep(0.35)
 
-    st = {
-        "running": True,
-        "display": disp_str,
-        "monitors": monitors,
-        "supervisor_pid": os.getpid(),
-        "xephyr_pid": xephyr_proc.pid,
-        "sandbox_dir": str(sd),
-    }
-    state_path().write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
-
-    if initial_scenario:
-        execute_scenario_inside(initial_scenario, env, demos)
-
     sp = sock_path()
     sp.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -537,7 +546,23 @@ def start_supervisor(monitors: int, initial_scenario: str | None) -> int:
     signal.signal(signal.SIGINT, handle_sig)
 
     try:
+        st = {
+            "running": True,
+            "display": disp_str,
+            "monitors": monitors,
+            "supervisor_pid": os.getpid(),
+            "xephyr_pid": xephyr_proc.pid,
+            "sandbox_dir": str(sd),
+        }
+        tmp_st = state_path().with_name(f"state.json.tmp.{os.getpid()}")
+        tmp_st.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_st, state_path())
+
+        if initial_scenario:
+            execute_scenario_inside(initial_scenario, env, demos)
+
         while not stop_flag.is_set():
+            demos[:] = [p for p in demos if p.poll() is None]
             if xephyr_proc.poll() is not None:
                 break
             try:
@@ -585,15 +610,30 @@ def start_supervisor(monitors: int, initial_scenario: str | None) -> int:
 def stop_sandbox() -> None:
     st = read_state()
     pid = int(st.get("supervisor_pid", 0) or 0)
-    if pid > 1:
+    if pid <= 1:
+        sp = state_path()
+        if sp.is_file():
+            try:
+                raw = json.loads(sp.read_text(encoding="utf-8"))
+                pid = int(raw.get("supervisor_pid", 0) or 0)
+            except Exception:
+                pid = 0
+    if pid > 1 and is_pid_alive(pid):
         try:
             os.kill(pid, signal.SIGTERM)
-            for _ in range(30):
-                if not is_pid_alive(pid):
-                    break
-                time.sleep(0.1)
         except OSError:
             pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and is_pid_alive(pid):
+            time.sleep(0.1)
+        if is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            kill_deadline = time.monotonic() + 3.0
+            while time.monotonic() < kill_deadline and is_pid_alive(pid):
+                time.sleep(0.05)
     shutil.rmtree(sandbox_dir(), ignore_errors=True)
 
 

@@ -196,7 +196,7 @@ private:
                               uint16_t& out_w, uint16_t& out_h) const noexcept;
     const char* layout_display_name(BarLayout layout) const noexcept;
     void apply_panel_window_geometry();
-    void rebuild_background_strip(bool animate = false);
+    void rebuild_background_strip(bool animate = false, bool refresh_live_wp = true);
     void send_wm_action(uint32_t action, uint32_t arg1 = 0);
     void send_wm_reload_wallpaper();
     void reload_settings();
@@ -261,8 +261,11 @@ private:
     void send_set_num_desktops(uint32_t count);
 
     void connect_notify_daemon();
+    bool flush_notify_tx();
     bool poll_notify_ipc();
     void send_notify_command(const std::string& json_line);
+    int compute_notif_card_height(const NotifyItem& n) const;
+    int compute_notif_max_scroll() const;
     void execute_run_command(const std::string& raw);
     void execute_run_suggestion(const RunSuggestion& s);
     void load_run_history();
@@ -279,8 +282,8 @@ private:
     void refresh_background_apps();
     void update_filtered_apps();
     void update_filtered_wallpapers();
-    void apply_selected_wallpaper(const std::string& path);
-    void advance_cycle_wallpaper();
+    void apply_selected_wallpaper(const std::string& path, bool refresh_live_wp = true);
+    void advance_cycle_wallpaper(bool refresh_live_wp = true);
     const ImageBuffer& get_wallpaper_thumb(const std::string& path);
 
     void refresh_quick_status();
@@ -371,6 +374,10 @@ private:
     int16_t popup_hover_y_ = -1;
     int last_popup_hover_id_ = -1;
     bool dragging_volume_ = false;
+    std::chrono::steady_clock::time_point last_vol_apply_time_{};
+    int pending_drag_volume_ = -1;
+    bool quick_pending_refresh_ = false;
+    std::chrono::steady_clock::time_point quick_pending_refresh_at_{};
     bool popup_kb_grabbed_ = false;
     bool compositor_active_ = false;
     bool popup_has_xshape_ = false;
@@ -429,7 +436,7 @@ private:
     std::string current_wp_path_;
     bool wallpaper_cycle_ = false;
     size_t cycle_index_ = 0;
-    std::time_t last_cycle_time_ = 0;
+    std::chrono::steady_clock::time_point last_cycle_time_{};
     int wp_scroll_row_ = 0;
     std::unordered_map<std::string, ImageBuffer> wp_thumbs_;
 
@@ -444,7 +451,7 @@ private:
     std::vector<BgAppEntry> bg_apps_;
     int bg_only_count_ = 0;
     int bg_scroll_offset_ = 0;
-    std::time_t last_bg_scan_sec_ = 0;
+    std::chrono::steady_clock::time_point last_bg_scan_time_{};
     bool bg_pending_refresh_ = false;
     std::chrono::steady_clock::time_point bg_pending_refresh_at_{};
     std::string run_query_;
@@ -511,7 +518,8 @@ private:
     };
     int notify_fd_ = -1;
     std::string notify_rx_buf_;
-    std::time_t last_notify_retry_sec_ = 0;
+    std::string notify_tx_buf_;
+    std::chrono::steady_clock::time_point last_notify_retry_time_{};
     NotifyState notify_state_;
     int notify_scroll_offset_ = 0;
     bool notify_slide_anim_ = false;
@@ -547,7 +555,10 @@ private:
     std::vector<ContextMenuItem> ctx_items_;
     DesktopCtxHint ctx_desktop_hint_;
     std::vector<TrayItem> tray_items_;
-    std::time_t last_tray_mtime_ = 0;
+    std::time_t last_tray_mtime_sec_ = 0;
+    long last_tray_mtime_nsec_ = 0;
+    ino_t last_tray_ino_ = 0;
+    off_t last_tray_size_ = -1;
 
     std::string last_clock_;
     std::time_t last_clock_sec_ = 0;

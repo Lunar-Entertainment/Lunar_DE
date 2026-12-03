@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -29,6 +30,7 @@ DISCOVERY_UDP_PORT = 17160
 _TS_LOCK = threading.Lock()
 _TS_CACHE: tuple[float, dict[str, Any]] | None = None
 _TS_TTL_SEC = 15.0
+_SETTINGS_LOCK = threading.Lock()
 
 
 def config_dir() -> Path:
@@ -46,7 +48,36 @@ def connect_state_path() -> Path:
 
 
 def runtime_dir() -> Path:
-    return Path(os.environ.get("LUNAR_LIVE_TMP_DIR") or "/tmp")
+    env_rt = (
+        os.environ.get("LUNAR_CONNECT_RUNTIME_DIR")
+        or os.environ.get("LUNAR_LIVE_TMP_DIR")
+        or "/tmp"
+    ).strip()
+    p = Path(env_rt or "/tmp")
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return Path("/tmp")
+    return p
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rp = stat_txt.rfind(")")
+        if rp != -1:
+            fields = stat_txt[rp + 1 :].lstrip().split(None, 1)
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def pid_file_path() -> Path:
@@ -270,10 +301,26 @@ def load_or_create_store() -> dict[str, Any]:
 def save_store(data: dict[str, Any]) -> None:
     p = connect_state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(p)
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    for _ in range(16):
+        cand = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+            os.replace(cand, p)
+            return
+        except Exception:
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    raise OSError("Failed to create unique temp file for connect.json")
 
 
 def resolve_tool(name: str) -> str:
@@ -300,7 +347,7 @@ _QR_SPECS = [
     (8, 2, 97, 24, [6, 24, 42], 0x085BC),
     (9, 2, 116, 30, [6, 26, 46], 0x09A99),
     (11, 4, 81, 20, [6, 30, 54], 0x0BBF6),
-    (13, 4, 107, 26, [6, 34, 62], 0x0D8F0),
+    (13, 4, 107, 26, [6, 34, 62], 0x0D847),
 ]
 
 _GF_EXP = [0] * 512
@@ -659,12 +706,40 @@ def read_system_status(port: int = DEFAULT_HTTP_PORT, remote_url: str = "") -> d
 
     live_wp: dict[str, Any] = {"active": False}
     try:
-        disp = os.environ.get("DISPLAY", ":0").lstrip(":").split(".")[0] or "0"
-        st_path = runtime_dir() / f"lunar-live-wallpaper-{disp}.json"
-        if st_path.is_file():
+        raw_disp = os.environ.get("DISPLAY", ":0")
+        if ":" in raw_disp:
+            raw_disp = raw_disp.split(":", 1)[1]
+        if "." in raw_disp:
+            raw_disp = raw_disp.split(".", 1)[0]
+        disp = "".join(c for c in raw_disp if c.isalnum() or c in "-_") or "0"
+        cand_dirs: list[Path] = []
+        rt_dir = runtime_dir()
+        cand_dirs.append(rt_dir)
+        tmp_dir = Path("/tmp")
+        if tmp_dir != rt_dir:
+            cand_dirs.append(tmp_dir)
+        for base_dir in cand_dirs:
+            st_path = base_dir / f"lunar-live-wallpaper-{disp}.json"
+            if not st_path.is_file():
+                continue
             raw = json.loads(st_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
+            if not isinstance(raw, dict):
+                continue
+            lw_pid = 0
+            pid_path = base_dir / f"lunar-live-wallpaper-{disp}.pid"
+            if pid_path.is_file():
+                try:
+                    lw_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                except (ValueError, OSError):
+                    lw_pid = 0
+            if lw_pid <= 0:
+                try:
+                    lw_pid = int(raw.get("pid", 0))
+                except (ValueError, TypeError):
+                    lw_pid = 0
+            if _is_pid_alive(lw_pid):
                 live_wp = {"active": True, **raw}
+                break
     except Exception:
         pass
 
@@ -1229,6 +1304,16 @@ def run_daemon(port: int, remote_url: str = "") -> int:
     class ConnectHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            self.request.settimeout(15.0)
+            super().setup()
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -1238,11 +1323,11 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close" if self.close_connection else "keep-alive")
                 self.end_headers()
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
+                self.close_connection = True
 
         def _send_bytes(self, code: int, ctype: str, data: bytes, extra_headers: dict[str, str] | None = None) -> None:
             try:
@@ -1250,23 +1335,33 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close" if self.close_connection else "keep-alive")
                 if extra_headers:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
+                self.close_connection = True
 
         def _read_json_body(self) -> dict[str, Any]:
-            try:
-                n = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None or raw_cl == "":
                 return {}
-            if n <= 0 or n > 262144:
+            try:
+                n = int(raw_cl)
+            except ValueError:
+                self.close_connection = True
+                return {}
+            if n < 0 or n > 262144:
+                self.close_connection = True
+                return {}
+            if n == 0:
                 return {}
             raw = self.rfile.read(n)
+            if len(raw) < n:
+                self.close_connection = True
+                return {}
             try:
                 val = json.loads(raw.decode("utf-8"))
                 return val if isinstance(val, dict) else {}
@@ -1301,6 +1396,7 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                     dev_id = store["device_id"]
                     n_paired = len(store.get("tokens", {}))
                 ep = build_endpoints(port, remote_url=remote_url)
+                pub_ep = {k: v for k, v in ep.items() if k != "peers"}
                 self._send_json(200, {
                     "ok": True,
                     "service": "lunar-connect",
@@ -1314,7 +1410,7 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                     "tailscale_dns": ep["tailscale_dns"],
                     "tailscale_running": ep["tailscale_running"],
                     "remote_url": ep["remote_url"],
-                    "endpoints": ep,
+                    "endpoints": pub_ep,
                     "udp_input": True,
                     "udp_input_port": port,
                     "capabilities": ["media", "input", "udp_input", "screen", "notifications", "lunar-win", "clipboard", "apps", "action", "notify", "tailscale"],
@@ -1375,13 +1471,18 @@ def run_daemon(port: int, remote_url: str = "") -> int:
             if path == "/pair":
                 client_ip = str(self.client_address[0] if self.client_address else "unknown")
                 if client_ip in ("127.0.0.1", "::1"):
-                    xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-                    if xff:
-                        client_ip = f"proxy:{xff}"
+                    xff_parts = [p.strip() for p in self.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+                    if xff_parts:
+                        client_ip = f"proxy:{xff_parts[-1]}"
                 now_ts = time.monotonic()
                 with pair_fail_lock:
-                    hist = [ts for ts in pair_failures.get(client_ip, []) if now_ts - ts < 60.0]
-                    pair_failures[client_ip] = hist
+                    for ip_key in list(pair_failures.keys()):
+                        recent = [ts for ts in pair_failures[ip_key] if now_ts - ts < 60.0]
+                        if recent:
+                            pair_failures[ip_key] = recent
+                        else:
+                            pair_failures.pop(ip_key, None)
+                    hist = pair_failures.get(client_ip, [])
                     if len(hist) >= 5:
                         self._send_json(429, {"ok": False, "error": "too_many_attempts"})
                         return
@@ -1390,7 +1491,8 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                 dev_name = str(body.get("device_name", "Android Device")).strip()[:64] or "Android Device"
                 with store_lock:
                     self._reload_store_locked()
-                    if not pin or pin != str(store.get("pin", "")):
+                    expected_pin = str(store.get("pin", ""))
+                    if not pin or not secrets.compare_digest(pin, expected_pin):
                         with pair_fail_lock:
                             pair_failures.setdefault(client_ip, []).append(now_ts)
                         self._send_json(403, {"ok": False, "error": "invalid_pin"})
@@ -1443,14 +1545,22 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                         return
                 elif act == "volume_set":
-                    v = max(0, min(100, int(body.get("volume", 70))))
+                    try:
+                        v = max(0, min(100, int(body.get("volume", 70))))
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": "invalid_volume"})
+                        return
                     try:
                         subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{v}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     except OSError as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                         return
                 elif act == "volume_delta":
-                    dv = int(body.get("delta", 5))
+                    try:
+                        dv = max(-50, min(50, int(body.get("delta", 5))))
+                    except (ValueError, TypeError):
+                        self._send_json(400, {"ok": False, "error": "invalid_delta"})
+                        return
                     sign = "+" if dv >= 0 else "-"
                     try:
                         subprocess.Popen(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{sign}{abs(dv)}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1463,52 +1573,57 @@ def run_daemon(port: int, remote_url: str = "") -> int:
             if path == "/input":
                 kind = str(body.get("kind", "")).strip()
                 target = str(body.get("target", "")).strip()
-                if target:
-                    lw = resolve_tool("lunar-win")
-                    if kind == "text":
-                        subprocess.Popen([lw, "type", target, "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "key":
-                        subprocess.Popen([lw, "key", target, str(body.get("key", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "click":
-                        btn = str(int(body.get("button", 1)))
-                        x = str(int(body.get("x", 100)))
-                        y = str(int(body.get("y", 100)))
-                        subprocess.Popen([lw, "click", target, x, y, "--button", btn], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    if kind == "move":
-                        dx, dy = int(body.get("dx", 0)), int(body.get("dy", 0))
-                        if not fast_x11.move_rel(dx, dy):
-                            subprocess.Popen(["xdotool", "mousemove_relative", "--", str(dx), str(dy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "move_abs":
-                        x, y = int(body.get("x", 0)), int(body.get("y", 0))
-                        if not fast_x11.move_abs(x, y):
-                            subprocess.Popen(["xdotool", "mousemove", str(x), str(y)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "click_at":
-                        x, y = int(body.get("x", 0)), int(body.get("y", 0))
-                        btn = int(body.get("button", 1))
-                        if not fast_x11.click_at(x, y, btn):
-                            subprocess.Popen(["xdotool", "mousemove", str(x), str(y), "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "click":
-                        btn = int(body.get("button", 1))
-                        if not fast_x11.click(btn):
-                            subprocess.Popen(["xdotool", "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "scroll":
-                        dy = int(body.get("dy", 0))
-                        if not fast_x11.scroll(dy):
-                            b = "4" if dy > 0 else "5"
-                            subprocess.Popen(["xdotool", "click", "--repeat", str(max(1, min(10, abs(dy)))), b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "text":
-                        subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    elif kind == "key":
-                        k = str(body.get("key", ""))
-                        if not fast_x11.key_simple(k):
-                            subprocess.Popen(["xdotool", "key", "--clearmodifiers", k], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    if target:
+                        lw = resolve_tool("lunar-win")
+                        if kind == "text":
+                            subprocess.Popen([lw, "type", target, "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "key":
+                            subprocess.Popen([lw, "key", target, str(body.get("key", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "click":
+                            btn = str(int(body.get("button", 1)))
+                            x = str(int(body.get("x", 100)))
+                            y = str(int(body.get("y", 100)))
+                            subprocess.Popen([lw, "click", target, x, y, "--button", btn], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        if kind == "move":
+                            dx, dy = int(body.get("dx", 0)), int(body.get("dy", 0))
+                            if not fast_x11.move_rel(dx, dy):
+                                subprocess.Popen(["xdotool", "mousemove_relative", "--", str(dx), str(dy)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "move_abs":
+                            x, y = int(body.get("x", 0)), int(body.get("y", 0))
+                            if not fast_x11.move_abs(x, y):
+                                subprocess.Popen(["xdotool", "mousemove", str(x), str(y)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "click_at":
+                            x, y = int(body.get("x", 0)), int(body.get("y", 0))
+                            btn = int(body.get("button", 1))
+                            if not fast_x11.click_at(x, y, btn):
+                                subprocess.Popen(["xdotool", "mousemove", str(x), str(y), "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "click":
+                            btn = int(body.get("button", 1))
+                            if not fast_x11.click(btn):
+                                subprocess.Popen(["xdotool", "click", str(btn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "scroll":
+                            dy = int(body.get("dy", 0))
+                            if not fast_x11.scroll(dy):
+                                b = "4" if dy > 0 else "5"
+                                subprocess.Popen(["xdotool", "click", "--repeat", str(max(1, min(10, abs(dy)))), b], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "text":
+                            subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--delay", "12", "--", str(body.get("text", ""))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        elif kind == "key":
+                            k = str(body.get("key", ""))
+                            if not fast_x11.key_simple(k):
+                                subprocess.Popen(["xdotool", "key", "--clearmodifiers", "--", k], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except (ValueError, TypeError):
+                    self._send_json(400, {"ok": False, "error": "invalid_input_parameter"})
+                    return
                 self._send_json(200, {"ok": True})
                 return
 
             if path == "/clipboard":
                 txt = str(body.get("text", ""))
                 if shutil.which("xclip"):
+                    p: subprocess.Popen[bytes] | None = None
                     try:
                         p = subprocess.Popen(
                             ["xclip", "-i", "-selection", "clipboard"],
@@ -1517,6 +1632,13 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                             stderr=subprocess.DEVNULL,
                         )
                         p.communicate(txt.encode("utf-8"), timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        if p is not None:
+                            p.kill()
+                            try:
+                                p.wait(timeout=1.0)
+                            except Exception:
+                                pass
                     except Exception:
                         pass
                 self._send_json(200, {"ok": True})
@@ -1554,6 +1676,9 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid_exec: {exc}"})
+                    return
                 except OSError as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
@@ -1583,22 +1708,61 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                     cdir = config_dir()
                     cdir.mkdir(parents=True, exist_ok=True)
                     ini = cdir / "settings.ini"
-                    lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines() if ini.is_file() else []
-                    out_lines: list[str] = []
-                    replaced = False
-                    for ln in lines:
-                        s = ln.strip()
-                        if s and not s.startswith(("#", ";", "[")) and "=" in s and s.split("=", 1)[0].strip().lower() == "panel_layout":
+                    with _SETTINGS_LOCK:
+                        lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines() if ini.is_file() else []
+                        out_lines: list[str] = []
+                        replaced = False
+                        for ln in lines:
+                            s = ln.strip()
+                            if s and not s.startswith(("#", ";", "[")) and "=" in s and s.split("=", 1)[0].strip().lower() == "panel_layout":
+                                out_lines.append(f"panel_layout={layout}")
+                                replaced = True
+                                continue
+                            out_lines.append(ln)
+                        if not replaced:
                             out_lines.append(f"panel_layout={layout}")
-                            replaced = True
-                            continue
-                        out_lines.append(ln)
-                    if not replaced:
-                        out_lines.append(f"panel_layout={layout}")
-                    tmp_ini = ini.with_name(f"{ini.name}.tmp.{os.getpid()}")
-                    tmp_ini.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-                    os.replace(tmp_ini, ini)
-                    (cdir / "panel_layout").write_text(layout + "\n", encoding="utf-8")
+                        tmp_name = ""
+                        try:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                encoding="utf-8",
+                                dir=str(cdir),
+                                prefix=".settings.ini.",
+                                suffix=".tmp",
+                                delete=False,
+                            ) as tf:
+                                tmp_name = tf.name
+                                tf.write("\n".join(out_lines) + "\n")
+                                tf.flush()
+                            os.replace(tmp_name, ini)
+                            tmp_name = ""
+                        finally:
+                            if tmp_name:
+                                try:
+                                    os.unlink(tmp_name)
+                                except OSError:
+                                    pass
+                        pl_tmp = ""
+                        try:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                encoding="utf-8",
+                                dir=str(cdir),
+                                prefix=".panel_layout.",
+                                suffix=".tmp",
+                                delete=False,
+                            ) as tf:
+                                pl_tmp = tf.name
+                                tf.write(layout + "\n")
+                                tf.flush()
+                            os.replace(pl_tmp, cdir / "panel_layout")
+                            pl_tmp = ""
+                        finally:
+                            if pl_tmp:
+                                try:
+                                    os.unlink(pl_tmp)
+                                except OSError:
+                                    pass
                     # Signal lunar-panel (12) and lunar-wm (6) to reload settings
                     try:
                         import ctypes
@@ -1671,7 +1835,7 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                 title = str(body.get("title", "Lunar DE Connect")).strip()[:100]
                 msg = str(body.get("message", "")).strip()[:280]
                 if shutil.which("notify-send"):
-                    subprocess.Popen(["notify-send", "-a", "Lunar Connect", title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.Popen(["notify-send", "-a", "Lunar Connect", "--", title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._send_json(200, {"ok": True})
                 return
 
@@ -1728,16 +1892,30 @@ def run_daemon(port: int, remote_url: str = "") -> int:
     return 0
 
 
-def _find_daemon_pids() -> list[int]:
+def _read_proc_env(pid: int) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return env
+    for item in raw.split(b"\x00"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", errors="ignore")] = v.decode("utf-8", errors="ignore")
+    return env
+
+
+def _find_daemon_pids(target_port: int | None = None) -> list[int]:
     my_pid = os.getpid()
     my_uid = os.getuid()
+    my_rt = str(runtime_dir().resolve())
+    my_disp = (os.environ.get("DISPLAY") or "").strip().split(".", 1)[0]
     found: set[int] = set()
     pf = pid_file_path()
     if pf.is_file():
         try:
             pid = int(pf.read_text(encoding="utf-8").strip())
-            if pid > 1 and pid != my_pid:
-                os.kill(pid, 0)
+            if pid > 1 and pid != my_pid and _is_pid_alive(pid):
                 found.add(pid)
         except Exception:
             pass
@@ -1746,14 +1924,49 @@ def _find_daemon_pids() -> list[int]:
             if not entry.isdigit():
                 continue
             pid = int(entry)
-            if pid == my_pid:
+            if pid == my_pid or not _is_pid_alive(pid):
                 continue
             try:
                 if os.stat(f"/proc/{pid}").st_uid != my_uid:
                     continue
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-                if "lunar-connect" in cmd and " daemon" in cmd:
-                    found.add(pid)
+                raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+                argv_parts = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+                cmd = " ".join(argv_parts)
+                if "lunar-connect" not in cmd or " daemon" not in cmd:
+                    continue
+                proc_env = _read_proc_env(pid)
+                proc_rt_raw = (
+                    proc_env.get("LUNAR_CONNECT_RUNTIME_DIR")
+                    or proc_env.get("LUNAR_LIVE_TMP_DIR")
+                    or "/tmp"
+                ).strip() or "/tmp"
+                try:
+                    proc_rt = str(Path(proc_rt_raw).resolve())
+                except OSError:
+                    proc_rt = proc_rt_raw
+                if proc_rt != my_rt:
+                    continue
+                proc_disp = (proc_env.get("DISPLAY") or "").strip().split(".", 1)[0]
+                if my_disp and proc_disp and proc_disp != my_disp:
+                    continue
+                if target_port is not None:
+                    proc_port: int | None = None
+                    for idx, tok in enumerate(argv_parts):
+                        if tok == "--port" and idx + 1 < len(argv_parts):
+                            try:
+                                proc_port = int(argv_parts[idx + 1])
+                            except ValueError:
+                                pass
+                            break
+                        if tok.startswith("--port="):
+                            try:
+                                proc_port = int(tok.split("=", 1)[1])
+                            except ValueError:
+                                pass
+                            break
+                    if proc_port is not None and proc_port != target_port:
+                        continue
+                found.add(pid)
             except OSError:
                 continue
     except OSError:
@@ -1761,16 +1974,17 @@ def _find_daemon_pids() -> list[int]:
     return sorted(found)
 
 
-def read_running_pid() -> int:
+def read_running_pid(target_port: int | None = None) -> int:
     pf = pid_file_path()
     if pf.is_file():
         try:
             pid = int(pf.read_text(encoding="utf-8").strip())
-            os.kill(pid, 0)
-            return pid
+            if _is_pid_alive(pid):
+                return pid
+            pf.unlink(missing_ok=True)
         except Exception:
             pf.unlink(missing_ok=True)
-    pids = _find_daemon_pids()
+    pids = _find_daemon_pids(target_port=target_port)
     return pids[0] if pids else 0
 
 
@@ -1810,7 +2024,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_daemon(port, remote_url=remote_url)
 
     if args.cmd == "start":
-        pid = read_running_pid()
+        pid = read_running_pid(port)
         if pid:
             print(f"lunar-connect already running (pid {pid})")
             return 0
@@ -1830,7 +2044,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "stop":
-        pids = _find_daemon_pids()
+        pids = _find_daemon_pids(port)
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -1839,21 +2053,16 @@ def main(argv: list[str] | None = None) -> int:
         if pids:
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
-                alive = []
-                for pid in pids:
-                    try:
-                        os.kill(pid, 0)
-                        alive.append(pid)
-                    except OSError:
-                        pass
+                alive = [pid for pid in pids if _is_pid_alive(pid)]
                 if not alive:
                     break
                 time.sleep(0.05)
             for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                if _is_pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
         pid_file_path().unlink(missing_ok=True)
         print("lunar-connect stopped")
         return 0
@@ -1899,7 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
             "uri": uri,
             "tailscale_uri": ts_uri,
             "paired_count": len(store.get("tokens", {})),
-            "running": read_running_pid() > 0,
+            "running": read_running_pid(port) > 0,
         }
         if args.json:
             print(json.dumps(out))
@@ -1909,7 +2118,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Default / status
-    pid = read_running_pid()
+    pid = read_running_pid(port)
     store = load_or_create_store()
     ep = build_endpoints(port, remote_url=remote_url)
     out = {

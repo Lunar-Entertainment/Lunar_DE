@@ -36,12 +36,36 @@ def display_tag() -> str:
     return clean or "0"
 
 
+def live_runtime_dir() -> Path:
+    env_tmp = os.environ.get("LUNAR_LIVE_TMP_DIR", "").strip()
+    if env_tmp and os.path.isdir(env_tmp):
+        return Path(env_tmp)
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_rt and os.path.isdir(xdg_rt):
+        return Path(xdg_rt)
+    d = Path(f"/tmp/lunar-de-{os.getuid()}")
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
 def pid_file_path() -> Path:
-    return Path(f"/tmp/lunar-live-wallpaper-{display_tag()}.pid")
+    return live_runtime_dir() / f"lunar-live-wallpaper-{display_tag()}.pid"
 
 
 def state_file_path() -> Path:
-    return Path(f"/tmp/lunar-live-wallpaper-{display_tag()}.json")
+    return live_runtime_dir() / f"lunar-live-wallpaper-{display_tag()}.json"
+
+
+def lock_file_path() -> Path:
+    return live_runtime_dir() / f"lunar-live-wallpaper-{display_tag()}.lock"
+
+
+def log_file_path() -> Path:
+    return live_runtime_dir() / f"lunar-live-wallpaper-{display_tag()}.log"
 
 
 def config_dir() -> Path:
@@ -380,9 +404,18 @@ def is_pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.exists():
+        try:
+            text = stat_file.read_text(encoding="utf-8", errors="ignore")
+            rparen = text.rfind(")")
+            if rparen != -1 and rparen + 2 < len(text) and text[rparen + 2] == "Z":
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def read_running_pid() -> int:
@@ -401,7 +434,7 @@ def read_running_pid() -> int:
 
 @contextlib.contextmanager
 def _daemon_lock():
-    lock_path = f"/tmp/lunar-live-wallpaper-{display_tag()}.lock"
+    lock_path = str(lock_file_path())
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -487,11 +520,15 @@ def _stop_daemon_unlocked(update_ini: bool = True) -> dict[str, Any]:
     stopped = _kill_pids(pids)
     pid_file_path().unlink(missing_ok=True)
     state_file_path().unlink(missing_ok=True)
-    for sock in glob.glob(f"/tmp/lunar-lw-mpv-{display_tag()}-*.sock"):
-        try:
-            os.unlink(sock)
-        except OSError:
-            pass
+    for pattern in (
+        str(live_runtime_dir() / f"lunar-lw-mpv-{display_tag()}-*.sock"),
+        f"/tmp/lunar-lw-mpv-{display_tag()}-*.sock",
+    ):
+        for sock in glob.glob(pattern):
+            try:
+                os.unlink(sock)
+            except OSError:
+                pass
     if update_ini:
         update_settings_keys({"live_wallpaper_enabled": "false"})
         notify_wm_reload_wallpaper()
@@ -787,6 +824,7 @@ def run_daemon(
 
     windows: list[Gtk.Window] = []
     webviews: list[Any] = []
+    webview_timers: set[int] = set()
     mpv_procs: list[tuple[subprocess.Popen[bytes], str]] = []
     monitor_slots: list[dict[str, Any]] = []
     tag = display_tag()
@@ -813,7 +851,29 @@ def run_daemon(
         except Exception:
             pass
 
+    def _schedule_wv_timeout(delay_ms: int, fn: Any) -> int:
+        tid_box: list[int] = [0]
+
+        def _wrapped() -> bool:
+            webview_timers.discard(tid_box[0])
+            try:
+                fn()
+            except Exception:
+                pass
+            return False
+
+        tid = GLib.timeout_add(delay_ms, _wrapped)
+        tid_box[0] = tid
+        webview_timers.add(tid)
+        return tid
+
     def cleanup_all() -> None:
+        for tid in list(webview_timers):
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+        webview_timers.clear()
         for proc, sock_p in mpv_procs:
             if proc.poll() is None:
                 proc.terminate()
@@ -872,19 +932,24 @@ Object.defineProperty(window, '__lunarPaused', {
 </head><body>{body}{script}</body></html>"""
 
     def load_into_webview(wv: Any) -> None:
-        src_path = item["path"]
-        if item["type"] == "video":
-            html_str = make_video_html_wrapper(src_path)
-            base_uri = (
-                src_path
-                if src_path.startswith(("http://", "https://", "file://"))
-                else Path(src_path).parent.as_uri() + "/"
-            )
-            wv.load_html(html_str, base_uri)
-        elif src_path.startswith(("http://", "https://", "file://")):
-            wv.load_uri(src_path)
-        else:
-            wv.load_uri(Path(src_path).as_uri())
+        if wv is None:
+            return
+        try:
+            src_path = item["path"]
+            if item["type"] == "video":
+                html_str = make_video_html_wrapper(src_path)
+                base_uri = (
+                    src_path
+                    if src_path.startswith(("http://", "https://", "file://"))
+                    else Path(src_path).parent.as_uri() + "/"
+                )
+                wv.load_html(html_str, base_uri)
+            elif src_path.startswith(("http://", "https://", "file://")):
+                wv.load_uri(src_path)
+            else:
+                wv.load_uri(Path(src_path).as_uri())
+        except Exception as exc:
+            sys.stderr.write(f"lunar-live-wallpaper: load_into_webview failed: {exc}\n")
 
     def build_windows() -> None:
         cleanup_all()
@@ -928,7 +993,7 @@ Object.defineProperty(window, '__lunarPaused', {
                 gdk_w = win.get_window()
                 if gdk_w is not None:
                     xid = gdk_w.get_xid()
-                    sock_p = f"/tmp/lunar-lw-mpv-{tag}-{idx}-{os.getpid()}.sock"
+                    sock_p = str(live_runtime_dir() / f"lunar-lw-mpv-{tag}-{idx}-{os.getpid()}.sock")
                     cmd = [
                         "mpv",
                         f"--wid={xid}",
@@ -1011,6 +1076,8 @@ Object.defineProperty(window, '__lunarPaused', {
                     target_win: Gtk.Window = win,
                     target_slot: dict[str, Any] = slot,
                 ) -> None:
+                    if target_wv not in webviews:
+                        return
                     paused_lit = "true" if target_slot["paused"] else "false"
                     _eval_js(
                         target_wv,
@@ -1029,13 +1096,15 @@ Object.defineProperty(window, '__lunarPaused', {
                     target_win: Gtk.Window = win,
                     target_slot: dict[str, Any] = slot,
                 ) -> None:
+                    if _view not in webviews:
+                        return
                     if load_ev == WebKit2.LoadEvent.FINISHED:
                         state_payload["loaded"] = True
                         write_state()
                         _force_paint(_view, target_win, target_slot)
-                        GLib.timeout_add(
+                        _schedule_wv_timeout(
                             80,
-                            lambda v=_view, w=target_win, s=target_slot: (_force_paint(v, w, s), False)[1],
+                            lambda v=_view, w=target_win, s=target_slot: _force_paint(v, w, s),
                         )
 
                 def on_configure_event(
@@ -1049,6 +1118,8 @@ Object.defineProperty(window, '__lunarPaused', {
                     return False
 
                 def on_web_process_terminated(_view: Any, reason: Any) -> None:
+                    if _view not in webviews:
+                        return
                     now = time.monotonic()
                     reload_times[:] = [ts for ts in reload_times if now - ts < 300.0]
                     sys.stderr.write(
@@ -1059,7 +1130,10 @@ Object.defineProperty(window, '__lunarPaused', {
                         reload_times.append(now)
                         state_payload["loaded"] = False
                         write_state()
-                        GLib.timeout_add(200, lambda: (load_into_webview(_view), False)[1])
+                        _schedule_wv_timeout(
+                            200,
+                            lambda v=_view: load_into_webview(v) if v in webviews else None,
+                        )
 
                 wv.connect("load-changed", on_load_changed)
                 wv.connect("web-process-terminated", on_web_process_terminated)
@@ -1109,16 +1183,11 @@ Object.defineProperty(window, '__lunarPaused', {
     notify_wm_reload_wallpaper()
 
     # Setup lightweight X11 connection for per-monitor fullscreen auto-pause
-    x11_state: dict[str, Any] = {"lib": None, "dpy": None, "atoms": {}, "err_cb": None}
+    # Never replace global XSetErrorHandler (clobbers GTK3/GDK3's handler); use GdkX11 error traps instead.
+    x11_state: dict[str, Any] = {"lib": None, "dpy": None, "atoms": {}}
     if pause_fullscreen:
         try:
             xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
-            _err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-            _err_cb = _err_cb_type(lambda _d, _e: 0)
-            xlib.XSetErrorHandler.argtypes = [_err_cb_type]
-            xlib.XSetErrorHandler.restype = ctypes.c_void_p
-            xlib.XSetErrorHandler(_err_cb)
-            x11_state["err_cb"] = _err_cb
             xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
             xlib.XOpenDisplay.restype = ctypes.c_void_p
             xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
@@ -1143,6 +1212,8 @@ Object.defineProperty(window, '__lunarPaused', {
                 ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
             ]
             xlib.XTranslateCoordinates.restype = ctypes.c_int
+            xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            xlib.XSync.restype = ctypes.c_int
             xlib.XFree.argtypes = [ctypes.c_void_p]
             xlib.XFree.restype = ctypes.c_int
             xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
@@ -1171,9 +1242,22 @@ Object.defineProperty(window, '__lunarPaused', {
             return False
         try:
             rects = [tuple(s["rect"]) for s in monitor_slots]
-            want_list = _check_occluded_monitors(
-                x11_state["lib"], x11_state["dpy"], x11_state["atoms"], rects
-            )
+            gdk_disp = Gdk.Display.get_default()
+            trapped = False
+            if gdk_disp is not None and isinstance(gdk_disp, GdkX11.X11Display):
+                gdk_disp.error_trap_push()
+                trapped = True
+            try:
+                want_list = _check_occluded_monitors(
+                    x11_state["lib"], x11_state["dpy"], x11_state["atoms"], rects
+                )
+            finally:
+                if trapped:
+                    try:
+                        x11_state["lib"].XSync(x11_state["dpy"], 0)
+                    except Exception:
+                        pass
+                    gdk_disp.error_trap_pop_ignored()
             changed = False
             for idx, slot in enumerate(monitor_slots):
                 want_p = bool(want_list[idx]) if idx < len(want_list) else False
@@ -1256,7 +1340,7 @@ def launch_background(
             "--mute" if mute else "--unmute",
             "--pause-fullscreen" if pause_fullscreen else "--no-pause-fullscreen",
         ]
-        log_path = f"/tmp/lunar-live-wallpaper-{display_tag()}.log"
+        log_path = str(log_file_path())
         with open(log_path, "ab") as lf:
             proc = subprocess.Popen(
                 cmd,
@@ -1285,27 +1369,32 @@ def launch_background(
     }
 
 
-def make_custom_thumbnail(media_path: Path, is_video: bool, out_png: Path, title: str) -> None:
-    if is_video and shutil.which("ffmpeg"):
+def make_custom_thumbnail(media_path: Path | str, is_video: bool, out_png: Path, title: str) -> None:
+    media_str = str(media_path)
+    if is_video and media_str and not os.path.isdir(media_str) and shutil.which("ffmpeg"):
         for ss in ("00:00:01", "00:00:00"):
-            rc = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-ss",
-                    ss,
-                    "-i",
-                    str(media_path),
-                    "-vframes",
-                    "1",
-                    "-vf",
-                    "scale=320:180:force_original_aspect_ratio=increase,crop=320:180",
-                    str(out_png),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            ).returncode
+            try:
+                rc = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        ss,
+                        "-i",
+                        media_str,
+                        "-vframes",
+                        "1",
+                        "-vf",
+                        "scale=320:180:force_original_aspect_ratio=increase,crop=320:180",
+                        str(out_png),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=10,
+                ).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
             if rc == 0 and out_png.is_file() and out_png.stat().st_size > 100:
                 return
 
@@ -1348,24 +1437,31 @@ def make_custom_thumbnail(media_path: Path, is_video: bool, out_png: Path, title
 
 
 def cmd_add(source: str, custom_title: str) -> dict[str, Any]:
-    croot = custom_live_dir()
-    croot.mkdir(parents=True, exist_ok=True)
     src = source.strip()
+    if not src:
+        raise ValueError("Source path or URL cannot be empty")
     is_url = src.startswith(("http://", "https://"))
 
     if is_url:
-        raw_name = custom_title or urllib.parse.urlparse(src).netloc or "web_wallpaper"
+        parsed = urllib.parse.urlparse(src)
+        if not parsed.netloc:
+            raise ValueError(f"Invalid live wallpaper URL: {source}")
+        ext = Path(parsed.path).suffix.lower()
+        mtype = "video" if ext in VIDEO_EXTS else "html"
+        raw_name = custom_title or parsed.netloc or "web_wallpaper"
         slug = "custom_" + re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_name).strip("_").lower()[:40]
+        if slug == "custom_":
+            slug = "custom_web"
+        croot = custom_live_dir()
+        croot.mkdir(parents=True, exist_ok=True)
         dest_dir = croot / slug
         idx = 2
         while dest_dir.exists():
             dest_dir = croot / f"{slug}_{idx}"
             idx += 1
         dest_dir.mkdir(parents=True, exist_ok=True)
-        ext = Path(urllib.parse.urlparse(src).path).suffix.lower()
-        mtype = "video" if ext in VIDEO_EXTS else "html"
         thumb = dest_dir / "preview.png"
-        make_custom_thumbnail(dest_dir, mtype == "video", thumb, custom_title or raw_name)
+        make_custom_thumbnail(src, mtype == "video", thumb, custom_title or raw_name)
         manifest = {
             "id": dest_dir.name,
             "title": custom_title or raw_name,
@@ -1382,10 +1478,24 @@ def cmd_add(source: str, custom_title: str) -> dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Media file not found: {source}")
 
+    # Validate inputs BEFORE creating dest_dir
+    if p.is_dir():
+        idx_html = p / "index.html"
+        if not idx_html.is_file():
+            raise FileNotFoundError(f"Directory does not contain index.html: {p}")
+    else:
+        ext = p.suffix.lower()
+        if ext not in (HTML_EXTS | VIDEO_EXTS):
+            raise ValueError(
+                f"Unsupported live wallpaper format '{ext}'. Supported: html, htm, mp4, webm, mkv, mov, avi, gif, m3u8, mpv"
+            )
+
     base_title = custom_title or p.stem.replace("_", " ").replace("-", " ").title()
     slug = "custom_" + re.sub(r"[^a-zA-Z0-9_-]+", "_", p.stem).strip("_").lower()[:40]
     if slug == "custom_":
         slug = "custom_media"
+    croot = custom_live_dir()
+    croot.mkdir(parents=True, exist_ok=True)
     dest_dir = croot / slug
     idx = 2
     while dest_dir.exists():
@@ -1394,15 +1504,12 @@ def cmd_add(source: str, custom_title: str) -> dict[str, Any]:
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     if p.is_dir():
-        idx_html = p / "index.html"
-        if not idx_html.is_file():
-            raise FileNotFoundError(f"Directory does not contain index.html: {p}")
         shutil.copytree(p, dest_dir, dirs_exist_ok=True)
         entry_name = "index.html"
         mtype = "html"
         thumb = dest_dir / "preview.png"
         if not thumb.is_file():
-            make_custom_thumbnail(idx_html, False, thumb, base_title)
+            make_custom_thumbnail(dest_dir / entry_name, False, thumb, base_title)
         manifest = {
             "id": dest_dir.name,
             "title": base_title,
@@ -1416,9 +1523,6 @@ def cmd_add(source: str, custom_title: str) -> dict[str, Any]:
         return {"ok": True, **manifest, "dir": str(dest_dir)}
 
     ext = p.suffix.lower()
-    if ext not in (HTML_EXTS | VIDEO_EXTS):
-        raise ValueError(f"Unsupported live wallpaper format '{ext}'. Supported: html, htm, mp4, webm, mkv, mov, avi, gif, m3u8, mpv")
-
     mtype = "video" if ext in VIDEO_EXTS else "html"
     # Copy files up to 250 MiB for self-containment; link large videos by URL/path
     if p.stat().st_size <= 250 * 1024 * 1024:
