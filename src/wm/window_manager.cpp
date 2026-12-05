@@ -118,6 +118,22 @@ WindowManager::~WindowManager() {
             xcb_destroy_window(conn_, xsettings_win_);
             xsettings_win_ = XCB_WINDOW_NONE;
         }
+        if (xlib_cursor_dpy_) {
+            using XFreeCursorFn = int (*)(void*, unsigned long);
+            using XCloseDisplayFn = int (*)(void*);
+            if (void* x11_h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL)) {
+                auto fn_free_cur = reinterpret_cast<XFreeCursorFn>(dlsym(x11_h, "XFreeCursor"));
+                auto fn_close = reinterpret_cast<XCloseDisplayFn>(dlsym(x11_h, "XCloseDisplay"));
+                if (fn_free_cur) {
+                    for (unsigned long c : xlib_active_cursors_) {
+                        if (c) fn_free_cur(xlib_cursor_dpy_, c);
+                    }
+                }
+                xlib_active_cursors_.clear();
+                if (fn_close) fn_close(xlib_cursor_dpy_);
+            }
+            xlib_cursor_dpy_ = nullptr;
+        }
         if (snap_preview_win_ != XCB_WINDOW_NONE) {
             xcb_destroy_window(conn_, snap_preview_win_);
         }
@@ -280,8 +296,8 @@ void WindowManager::setup_root_visuals() {
     xcb_change_window_attributes(conn_, screen_->root, XCB_CW_BACK_PIXEL, &bg_pixel);
     xcb_clear_area(conn_, 0, screen_->root, 0, 0, 0, 0);
     prev_wallpaper_pixels_.assign(static_cast<size_t>(screen_width_) * screen_height_, 0x0b101b);
-    apply_wallpaper(false);
     apply_root_cursor();
+    apply_wallpaper(false);
 }
 
 void WindowManager::publish_xsettings_cursor() {
@@ -385,45 +401,132 @@ void WindowManager::publish_xsettings_cursor() {
 
 void WindowManager::apply_root_cursor() {
     if (!conn_ || !screen_) return;
-    if (!settings_.cursor_theme.empty()) {
-        setenv("XCURSOR_THEME", settings_.cursor_theme.c_str(), 1);
-    }
-    const std::string sz_str = std::to_string(std::clamp(settings_.cursor_size, 16, 64));
+    const std::string theme = settings_.cursor_theme.empty() ? "Lunar-Midnight" : settings_.cursor_theme;
+    const int csize = std::clamp(settings_.cursor_size, 16, 64);
+    setenv("XCURSOR_THEME", theme.c_str(), 1);
+    const std::string sz_str = std::to_string(csize);
     setenv("XCURSOR_SIZE", sz_str.c_str(), 1);
     publish_xsettings_cursor();
 
-    // Prefer themed Xcursor via libxcb-cursor.so.0 (dynamically loaded)
-    struct xcb_cursor_context_t;
-    using CtxNewFn = int (*)(xcb_connection_t*, xcb_screen_t*, xcb_cursor_context_t**);
-    using LoadCurFn = xcb_cursor_t (*)(xcb_cursor_context_t*, const char*);
-    using CtxFreeFn = void (*)(xcb_cursor_context_t*);
+    // Load themed Xcursors on a persistent Xlib Display* via libXcursor + libXfixes.
+    // Keeping the Display* and active Cursor XIDs open guarantees Xorg/Xephyr never
+    // drops root or XFixes-replaced cursors when a short-lived connection closes.
+    using XOpenDisplayFn = void* (*)(const char*);
+    using XDefaultRootFn = unsigned long (*)(void*);
+    using XDefineCursorFn = int (*)(void*, unsigned long, unsigned long);
+    using XFreeCursorFn = int (*)(void*, unsigned long);
+    using XSyncFn = int (*)(void*, int);
+    using XcursorSetThemeFn = int (*)(void*, const char*);
+    using XcursorSetSizeFn = int (*)(void*, int);
+    using XcursorLoadFn = unsigned long (*)(void*, const char*);
+    using XFixesChangeByNameFn = void (*)(void*, unsigned long, const char*);
 
-    static void* xcur_handle = dlopen("libxcb-cursor.so.0", RTLD_LAZY | RTLD_LOCAL);
-    static auto ctx_new_fn = xcur_handle
-        ? reinterpret_cast<CtxNewFn>(dlsym(xcur_handle, "xcb_cursor_context_new"))
-        : nullptr;
-    static auto load_cur_fn = xcur_handle
-        ? reinterpret_cast<LoadCurFn>(dlsym(xcur_handle, "xcb_cursor_load_cursor"))
-        : nullptr;
-    static auto ctx_free_fn = xcur_handle
-        ? reinterpret_cast<CtxFreeFn>(dlsym(xcur_handle, "xcb_cursor_context_free"))
-        : nullptr;
+    static void* x11_h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    static void* xcur_h = dlopen("libXcursor.so.1", RTLD_LAZY | RTLD_LOCAL);
+    static void* xfix_h = dlopen("libXfixes.so.3", RTLD_LAZY | RTLD_LOCAL);
 
-    if (ctx_new_fn && load_cur_fn && ctx_free_fn) {
-        xcb_cursor_context_t* cctx = nullptr;
-        if (ctx_new_fn(conn_, screen_, &cctx) >= 0 && cctx) {
-            xcb_cursor_t cur = load_cur_fn(cctx, "left_ptr");
-            if (cur == XCB_NONE) {
-                cur = load_cur_fn(cctx, "default");
+    static auto fn_open = x11_h ? reinterpret_cast<XOpenDisplayFn>(dlsym(x11_h, "XOpenDisplay")) : nullptr;
+    static auto fn_root = x11_h ? reinterpret_cast<XDefaultRootFn>(dlsym(x11_h, "XDefaultRootWindow")) : nullptr;
+    static auto fn_define = x11_h ? reinterpret_cast<XDefineCursorFn>(dlsym(x11_h, "XDefineCursor")) : nullptr;
+    static auto fn_free_cur = x11_h ? reinterpret_cast<XFreeCursorFn>(dlsym(x11_h, "XFreeCursor")) : nullptr;
+    static auto fn_sync = x11_h ? reinterpret_cast<XSyncFn>(dlsym(x11_h, "XSync")) : nullptr;
+    static auto fn_set_theme = xcur_h ? reinterpret_cast<XcursorSetThemeFn>(dlsym(xcur_h, "XcursorSetTheme")) : nullptr;
+    static auto fn_set_size = xcur_h ? reinterpret_cast<XcursorSetSizeFn>(dlsym(xcur_h, "XcursorSetDefaultSize")) : nullptr;
+    static auto fn_load = xcur_h ? reinterpret_cast<XcursorLoadFn>(dlsym(xcur_h, "XcursorLibraryLoadCursor")) : nullptr;
+    static auto fn_xfixes_chg = xfix_h ? reinterpret_cast<XFixesChangeByNameFn>(dlsym(xfix_h, "XFixesChangeCursorByName")) : nullptr;
+
+    if (fn_open && fn_root && fn_define && fn_free_cur && fn_sync &&
+        fn_set_theme && fn_set_size && fn_load) {
+        if (!xlib_cursor_dpy_) {
+            xlib_cursor_dpy_ = fn_open(nullptr);
+        }
+        if (xlib_cursor_dpy_) {
+            fn_set_theme(xlib_cursor_dpy_, theme.c_str());
+            fn_set_size(xlib_cursor_dpy_, csize);
+
+            struct CursorGroup {
+                const char* canon;
+                std::initializer_list<const char*> aliases;
+            };
+            static const CursorGroup kGroups[] = {
+                {"left_ptr", {"left_ptr", "default", "arrow", "top_left_arrow", "left-arrow"}},
+                {"hand2", {"hand2", "pointer", "hand1", "hand", "pointing_hand",
+                           "e29285e634086352946a0e7090d73106", "9d800788f1b08800ae810202380a0822"}},
+                {"xterm", {"xterm", "text", "ibeam"}},
+                {"vertical-text", {"vertical-text"}},
+                {"grab", {"grab", "openhand", "9081237383d90e509aa00f00170e968f"}},
+                {"grabbing", {"grabbing", "closedhand", "dnd-move", "dnd-none",
+                              "4498f0e0c1937ffe01fd06f973665830", "fcf21c00b30f7e3f83fe0dfd12e71cff"}},
+                {"fleur", {"fleur", "move", "all-scroll", "size_all"}},
+                {"crosshair", {"crosshair", "cross", "tcross", "plus", "cross_reverse", "diamond_cross"}},
+                {"cell", {"cell"}},
+                {"sb_h_double_arrow", {"sb_h_double_arrow", "ew-resize", "col-resize", "size_hor",
+                                       "h_double_arrow", "left_side", "right_side", "w-resize", "e-resize",
+                                       "split_h", "028006030e0e7ebffc7f7070c0600140",
+                                       "14fef782d02440884392942c11205230"}},
+                {"sb_v_double_arrow", {"sb_v_double_arrow", "ns-resize", "row-resize", "size_ver",
+                                       "v_double_arrow", "top_side", "bottom_side", "n-resize", "s-resize",
+                                       "split_v", "00008160000006810000408080010002",
+                                       "2870a09082c103050810ffdffffe0204"}},
+                {"bd_double_arrow", {"bd_double_arrow", "nwse-resize", "size_fdiag", "top_left_corner",
+                                     "bottom_right_corner", "nw-resize", "se-resize",
+                                     "c7088f0f3e6c8088236ef8e1e3e70000"}},
+                {"fd_double_arrow", {"fd_double_arrow", "nesw-resize", "size_bdiag", "top_right_corner",
+                                     "bottom_left_corner", "ne-resize", "sw-resize",
+                                     "fcf1c3c7cd4491d801f1e1c78f100000"}},
+                {"watch", {"watch", "wait", "clock"}},
+                {"left_ptr_watch", {"left_ptr_watch", "progress", "half-busy",
+                                    "3ecb610c1bf2410f44200f48c40d3599", "08e8e1c95fe2fc01f976f1e063a24ccd",
+                                    "00000000000000020006000e7e9ffc3f"}},
+                {"not-allowed", {"not-allowed", "crossed_circle", "no-drop", "forbidden", "circle",
+                                 "03b6e0fcb3499374a867c041f52298f0"}},
+                {"question_arrow", {"question_arrow", "help", "whats_this", "left_ptr_help",
+                                    "d9ce0ab605698f320427677b458ad60b", "5c6cd98b3f3ebcb1f9c7f1c204630408"}},
+                {"copy", {"copy", "dnd-copy", "1081e37283d90000800003c07f3ef6bf",
+                          "6407b0e94181790501fd1e167b474872", "b66166c04f8c3109214a4fbd64a50fc8"}},
+                {"alias", {"alias", "dnd-link", "link", "3085a0e285430894940527032f8b26df",
+                           "640fb0e74195791501fd1ed57b41487f", "a2a266d0498c3104214a47bd64ab0fc8"}},
+                {"context-menu", {"context-menu"}},
+                {"zoom-in", {"zoom-in"}},
+                {"zoom-out", {"zoom-out"}},
+                {"right_ptr", {"right_ptr"}},
+            };
+
+            const unsigned long root_win = fn_root(xlib_cursor_dpy_);
+            std::vector<unsigned long> new_cursors;
+            new_cursors.reserve(std::size(kGroups));
+            bool defined_root = false;
+
+            for (const auto& grp : kGroups) {
+                unsigned long cur = fn_load(xlib_cursor_dpy_, grp.canon);
+                if (!cur && std::strcmp(grp.canon, "left_ptr") == 0) {
+                    cur = fn_load(xlib_cursor_dpy_, "default");
+                }
+                if (!cur) continue;
+                if (std::strcmp(grp.canon, "left_ptr") == 0) {
+                    fn_define(xlib_cursor_dpy_, root_win, cur);
+                    defined_root = true;
+                }
+                if (fn_xfixes_chg) {
+                    for (const char* alias : grp.aliases) {
+                        fn_xfixes_chg(xlib_cursor_dpy_, cur, alias);
+                    }
+                }
+                new_cursors.push_back(cur);
             }
-            if (cur != XCB_NONE) {
-                xcb_change_window_attributes(conn_, screen_->root, XCB_CW_CURSOR, &cur);
-                xcb_free_cursor(conn_, cur);
-                ctx_free_fn(cctx);
-                xcb_flush(conn_);
+
+            if (defined_root) {
+                fn_sync(xlib_cursor_dpy_, 0);
+                for (unsigned long old_c : xlib_active_cursors_) {
+                    if (old_c) fn_free_cur(xlib_cursor_dpy_, old_c);
+                }
+                xlib_active_cursors_ = std::move(new_cursors);
+                fn_sync(xlib_cursor_dpy_, 0);
                 return;
             }
-            ctx_free_fn(cctx);
+            for (unsigned long c : new_cursors) {
+                if (c) fn_free_cur(xlib_cursor_dpy_, c);
+            }
         }
     }
 

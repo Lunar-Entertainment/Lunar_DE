@@ -260,11 +260,11 @@ def _update_xresources(theme: str, size: int) -> None:
     _atomic_write(xr, "\n".join(out) + "\n")
 
 
-def _notify_wm_reload() -> None:
+def _notify_wm_reload() -> bool:
     """Send _LUNAR_WM_ACTION = 6 (reload settings) so lunar-wm refreshes root cursor live."""
     disp_str = os.environ.get("DISPLAY")
     if not disp_str:
-        return
+        return False
     try:
         x11 = ctypes.CDLL("libX11.so.6")
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -302,10 +302,27 @@ def _notify_wm_reload() -> None:
 
         dpy = x11.XOpenDisplay(disp_str.encode("utf-8"))
         if not dpy:
-            return
+            return False
+        sent_wm = False
         try:
             root = x11.XDefaultRootWindow(dpy)
+            wm_check_atom = x11.XInternAtom(dpy, b"_NET_SUPPORTING_WM_CHECK", 0)
             atom = x11.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+            if wm_check_atom and atom:
+                at = ctypes.c_ulong(0)
+                af = ctypes.c_int(0)
+                ni = ctypes.c_ulong(0)
+                ba = ctypes.c_ulong(0)
+                pdata = ctypes.c_void_p(0)
+                if x11.XGetWindowProperty(
+                    dpy, root, wm_check_atom, 0, 1, 0, 33,
+                    ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni),
+                    ctypes.byref(ba), ctypes.byref(pdata),
+                ) == 0 and pdata.value:
+                    try:
+                        sent_wm = bool(ni.value >= 1 and af.value == 32)
+                    finally:
+                        x11.XFree(pdata)
             if atom:
                 ev = _XClientMessageEvent()
                 ev.type = 33  # ClientMessage
@@ -344,10 +361,116 @@ def _notify_wm_reload() -> None:
                     finally:
                         x11.XFree(pdata)
             x11.XFlush(dpy)
+            return sent_wm
         finally:
             x11.XCloseDisplay(dpy)
     except Exception:
-        pass
+        return False
+
+
+def _hot_swap_live_x11_cursors(theme: str, size: int) -> None:
+    """Hot-swap all already-loaded cursors across every open X11 app & desktop via XFixesChangeCursorByName."""
+    disp_str = os.environ.get("DISPLAY")
+    if not disp_str:
+        return
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xcur = ctypes.CDLL("libXcursor.so.1")
+        xfixes = ctypes.CDLL("libXfixes.so.3")
+    except OSError:
+        return
+
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XFreeCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+    xcur.XcursorSetTheme.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    xcur.XcursorSetTheme.restype = ctypes.c_int
+    xcur.XcursorSetDefaultSize.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    xcur.XcursorSetDefaultSize.restype = ctypes.c_int
+    xcur.XcursorLibraryLoadCursor.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    xcur.XcursorLibraryLoadCursor.restype = ctypes.c_ulong
+    xfixes.XFixesChangeCursorByName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+
+    # Locate theme's cursors/ directory so we hot-swap every canonical name & alias
+    groups: dict[str, set[str]] = {}
+    theme_cdir: Path | None = None
+    for base in cursor_search_dirs():
+        cand = base / theme / "cursors"
+        if cand.is_dir():
+            theme_cdir = cand
+            break
+
+    if theme_cdir is not None:
+        try:
+            for entry in theme_cdir.iterdir():
+                try:
+                    target_name = entry.resolve().name if entry.is_symlink() else entry.name
+                except OSError:
+                    target_name = entry.name
+                groups.setdefault(target_name, set()).add(entry.name)
+                groups[target_name].add(target_name)
+        except OSError:
+            pass
+
+    # Always ensure core standard X11 + CSS cursor names are covered (even for system themes)
+    core_aliases: dict[str, list[str]] = {
+        "left_ptr": ["default", "arrow", "top_left_arrow", "left-arrow"],
+        "hand2": ["pointer", "hand1", "hand", "pointing_hand",
+                  "e29285e634086352946a0e7090d73106", "9d800788f1b08800ae810202380a0822"],
+        "xterm": ["text", "ibeam"],
+        "vertical-text": [],
+        "grab": ["openhand", "9081237383d90e509aa00f00170e968f"],
+        "grabbing": ["closedhand", "dnd-move", "dnd-none", "4498f0e0c1937ffe01fd06f973665830"],
+        "fleur": ["move", "all-scroll", "size_all"],
+        "crosshair": ["cross", "tcross", "plus"],
+        "cell": [],
+        "sb_h_double_arrow": ["ew-resize", "col-resize", "size_hor", "h_double_arrow", "left_side", "right_side", "w-resize", "e-resize"],
+        "sb_v_double_arrow": ["ns-resize", "row-resize", "size_ver", "v_double_arrow", "top_side", "bottom_side", "n-resize", "s-resize"],
+        "bd_double_arrow": ["nwse-resize", "size_fdiag", "top_left_corner", "bottom_right_corner", "nw-resize", "se-resize"],
+        "fd_double_arrow": ["nesw-resize", "size_bdiag", "top_right_corner", "bottom_left_corner", "ne-resize", "sw-resize"],
+        "watch": ["wait", "clock"],
+        "left_ptr_watch": ["progress", "half-busy", "3ecb610c1bf2410f44200f48c40d3599", "08e8e1c95fe2fc01f976f1e063a24ccd"],
+        "not-allowed": ["crossed_circle", "no-drop", "forbidden", "circle"],
+        "question_arrow": ["help", "whats_this", "left_ptr_help"],
+        "copy": ["dnd-copy"],
+        "alias": ["dnd-link", "link"],
+        "context-menu": [],
+        "zoom-in": [],
+        "zoom-out": [],
+        "right_ptr": [],
+    }
+    for canon, aliases in core_aliases.items():
+        s = groups.setdefault(canon, set())
+        s.add(canon)
+        s.update(aliases)
+
+    dpy = x11.XOpenDisplay(disp_str.encode("utf-8"))
+    if not dpy:
+        return
+    try:
+        xcur.XcursorSetTheme(dpy, theme.encode("utf-8"))
+        xcur.XcursorSetDefaultSize(dpy, int(size))
+        root = x11.XDefaultRootWindow(dpy)
+        for canon, names in groups.items():
+            cur = xcur.XcursorLibraryLoadCursor(dpy, canon.encode("utf-8"))
+            if not cur:
+                continue
+            try:
+                if canon == "left_ptr":
+                    x11.XDefineCursor(dpy, root, cur)
+                for nm in names:
+                    xfixes.XFixesChangeCursorByName(dpy, cur, nm.encode("utf-8"))
+            finally:
+                x11.XFreeCursor(dpy, cur)
+        x11.XSync(dpy, 0)
+    finally:
+        x11.XCloseDisplay(dpy)
 
 
 def apply_cursor_theme(theme: str, size: int, notify_wm: bool = True) -> None:
@@ -409,18 +532,13 @@ def apply_cursor_theme(theme: str, size: int, notify_wm: bool = True) -> None:
             check=False,
         )
 
-    # 6. Apply to live X11 root window immediately + notify lunar-wm
-    if shutil.which("xsetroot") and env.get("DISPLAY"):
-        subprocess.run(
-            ["xsetroot", "-cursor_name", "left_ptr"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
+    # 6. Notify lunar-wm (which owns persistent X11 cursors + XFixesChangeCursorByName + _XSETTINGS_S0)
+    #    and lunar-panel; fall back to direct X11 hot-swap only if lunar-wm isn't running.
+    wm_running = False
     if notify_wm:
-        _notify_wm_reload()
+        wm_running = _notify_wm_reload()
+    if not wm_running:
+        _hot_swap_live_x11_cursors(theme, size)
 
 
 def main(argv: list[str] | None = None) -> int:

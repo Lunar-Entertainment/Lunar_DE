@@ -556,6 +556,9 @@ private:
     xcb_atom_t xsettings_prop_atom_ = XCB_ATOM_NONE;
     xcb_atom_t manager_atom_ = XCB_ATOM_NONE;
     uint32_t xsettings_serial_ = 0;
+
+    void* xlib_cursor_dpy_ = nullptr;
+    std::vector<unsigned long> xlib_active_cursors_;
 };
 
 } // namespace lunar
