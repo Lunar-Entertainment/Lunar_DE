@@ -408,9 +408,21 @@ void WindowManager::apply_root_cursor() {
     setenv("XCURSOR_SIZE", sz_str.c_str(), 1);
     publish_xsettings_cursor();
 
-    // Load themed Xcursors on a persistent Xlib Display* via libXcursor + libXfixes.
+    // Load themed Xcursors on a persistent Xlib Display* via libXcursor + libXfixes + libXi.
     // Keeping the Display* and active Cursor XIDs open guarantees Xorg/Xephyr never
     // drops root or XFixes-replaced cursors when a short-lived connection closes.
+    // Updating BOTH core XDefineCursor AND XI2 XIDefineCursor on every master pointer
+    // guarantees Xorg never stays stuck on a stale XI2 per-device root cursor left by
+    // a display manager / greeter (e.g. GDK3's gdk_window_set_cursor on root).
+    struct XIDeviceInfoCompat {
+        int deviceid;
+        char* name;
+        int use; // XIMasterPointer == 1
+        int attachment;
+        int enabled;
+        int num_classes;
+        void** classes;
+    };
     using XOpenDisplayFn = void* (*)(const char*);
     using XDefaultRootFn = unsigned long (*)(void*);
     using XDefineCursorFn = int (*)(void*, unsigned long, unsigned long);
@@ -420,10 +432,14 @@ void WindowManager::apply_root_cursor() {
     using XcursorSetSizeFn = int (*)(void*, int);
     using XcursorLoadFn = unsigned long (*)(void*, const char*);
     using XFixesChangeByNameFn = void (*)(void*, unsigned long, const char*);
+    using XIQueryDeviceFn = XIDeviceInfoCompat* (*)(void*, int, int*);
+    using XIFreeDeviceInfoFn = void (*)(void*);
+    using XIDefineCursorFn = int (*)(void*, int, unsigned long, unsigned long);
 
     static void* x11_h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
     static void* xcur_h = dlopen("libXcursor.so.1", RTLD_LAZY | RTLD_LOCAL);
     static void* xfix_h = dlopen("libXfixes.so.3", RTLD_LAZY | RTLD_LOCAL);
+    static void* xi_h = dlopen("libXi.so.6", RTLD_LAZY | RTLD_LOCAL);
 
     static auto fn_open = x11_h ? reinterpret_cast<XOpenDisplayFn>(dlsym(x11_h, "XOpenDisplay")) : nullptr;
     static auto fn_root = x11_h ? reinterpret_cast<XDefaultRootFn>(dlsym(x11_h, "XDefaultRootWindow")) : nullptr;
@@ -434,6 +450,9 @@ void WindowManager::apply_root_cursor() {
     static auto fn_set_size = xcur_h ? reinterpret_cast<XcursorSetSizeFn>(dlsym(xcur_h, "XcursorSetDefaultSize")) : nullptr;
     static auto fn_load = xcur_h ? reinterpret_cast<XcursorLoadFn>(dlsym(xcur_h, "XcursorLibraryLoadCursor")) : nullptr;
     static auto fn_xfixes_chg = xfix_h ? reinterpret_cast<XFixesChangeByNameFn>(dlsym(xfix_h, "XFixesChangeCursorByName")) : nullptr;
+    static auto fn_xi_query = xi_h ? reinterpret_cast<XIQueryDeviceFn>(dlsym(xi_h, "XIQueryDevice")) : nullptr;
+    static auto fn_xi_free = xi_h ? reinterpret_cast<XIFreeDeviceInfoFn>(dlsym(xi_h, "XIFreeDeviceInfo")) : nullptr;
+    static auto fn_xi_define = xi_h ? reinterpret_cast<XIDefineCursorFn>(dlsym(xi_h, "XIDefineCursor")) : nullptr;
 
     if (fn_open && fn_root && fn_define && fn_free_cur && fn_sync &&
         fn_set_theme && fn_set_size && fn_load) {
@@ -505,6 +524,25 @@ void WindowManager::apply_root_cursor() {
                 if (!cur) continue;
                 if (std::strcmp(grp.canon, "left_ptr") == 0) {
                     fn_define(xlib_cursor_dpy_, root_win, cur);
+                    if (fn_xi_define) {
+                        bool set_xi = false;
+                        if (fn_xi_query && fn_xi_free) {
+                            int ndevs = 0;
+                            XIDeviceInfoCompat* devs = fn_xi_query(xlib_cursor_dpy_, 1 /*XIAllMasterDevices*/, &ndevs);
+                            if (devs) {
+                                for (int i = 0; i < ndevs; ++i) {
+                                    if (devs[i].use == 1 /*XIMasterPointer*/) {
+                                        fn_xi_define(xlib_cursor_dpy_, devs[i].deviceid, root_win, cur);
+                                        set_xi = true;
+                                    }
+                                }
+                                fn_xi_free(devs);
+                            }
+                        }
+                        if (!set_xi) {
+                            fn_xi_define(xlib_cursor_dpy_, 2 /*Virtual core pointer*/, root_win, cur);
+                        }
+                    }
                     defined_root = true;
                 }
                 if (fn_xfixes_chg) {

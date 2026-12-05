@@ -1183,18 +1183,15 @@ class LunarGreeterApp:
             except Exception:
                 pass
 
-        # 2. Create GDK left_ptr cursor and set it on the GDK root window
+        # 2. Create GDK left_ptr cursor for greeter windows (avoid calling
+        #    root_window.set_cursor(), which pins an XI2 devcursor on the X11 root
+        #    window that persists across session handoff and shadows core XDefineCursor)
         gdk_cursor = None
         if display is not None:
             try:
                 gdk_cursor = Gdk.Cursor.new_from_name(display, "left_ptr") or \
                              Gdk.Cursor.new_from_name(display, "default") or \
                              Gdk.Cursor.new_for_display(display, Gdk.CursorType.LEFT_PTR)
-                screen = display.get_default_screen()
-                if screen is not None and gdk_cursor is not None:
-                    rwin = screen.get_root_window()
-                    if rwin is not None:
-                        rwin.set_cursor(gdk_cursor)
             except Exception:
                 gdk_cursor = None
         return gdk_cursor
