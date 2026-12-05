@@ -734,6 +734,37 @@ Description: Minimal modular C++20 X11 Desktop Environment
  voice integration (Super+Shift+G), and boot auto-updates.
 
 Package: lunar-de
+Version: 1.1.11
+Architecture: amd64
+Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
+Installed-Size: 11976
+Depends: libc6, libstdc++6, libdbus-1-3, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= 1.0.12), lunar-de-wallpapers-2 (>= 1.0.12), lunar-de-wallpapers-3 (>= 1.0.12)
+Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcursor1, libxfixes3, libxi6
+Filename: pool/main/lunar-de_1.1.11_amd64.deb
+Size: 3480728
+MD5sum: 5d67bdff96fcc57ebfb2d381800219fa
+SHA1: 66113c673f1f29e2df39db2e49748ebe055141d4
+SHA256: c2fbd43e8f31f2a21a0bd9766be70ece2d309080999566b286610ef91f3bd653
+Section: x11
+Priority: optional
+Homepage: https://lunar-entertainment.github.io/Lunar_DE/
+Description: Minimal modular C++20 X11 Desktop Environment
+ Lunar DE is built from scratch in C++20 directly on libxcb and libdbus-1,
+ featuring multi-monitor RandR support, Aero Snap, 6 panel & dock layouts
+ with merged draggable taskbar icons, native D-Bus notification daemon
+ (lunar-notify) with glassmorphism toasts & slide-out Notification Center
+ with Do Not Disturb, translucent live-wallpaper taskbar & Frosted App
+ Grid, Allow Apps Over Taskbar mode with edge reveal, Background Apps viewer
+ & quick closer, Lunar Settings with Testing Sandbox VM (Xephyr), toggleable
+ window borders & titlebars, configurable shortcuts, Alt+F2 Command Palette
+ with area screenshot & screen recording, targeted background window
+ automation (lunar-win), custom skinned Lunar Terminal (5 themes), Lunar DE
+ Connect Android companion daemon with notification mirroring, 60 Hz UDP
+ touchpad & opt-in screen viewer, 48 lossless 2K PNG wallpapers, 32
+ stabilized live wallpapers with per-monitor fullscreen pause, Gemini Live
+ voice integration (Super+Shift+G), and boot auto-updates.
+
+Package: lunar-de
 Version: 1.1.2
 Architecture: amd64
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
@@ -989,10 +1020,10 @@ Installed-Size: 83620
 Breaks: lunar-de (<< 1.0.12)
 Replaces: lunar-de (<< 1.0.12)
 Filename: pool/main/lunar-de-wallpapers-1_1.0.12_all.deb
-Size: 85515138
-MD5sum: e7f624517d530bf400430172fd62cbde
-SHA1: 899e8a14138d17a3d1fb94df27350ad6bab0ce64
-SHA256: 4313658991ae6705b3422b5cdd9539b08ef8f1cfa6b3ab2c70ce33f78f0122df
+Size: 85515146
+MD5sum: 908cf1bb4a96967c70ce582e9970d0fa
+SHA1: 82681c81afc1ae68975971b9b30316addfec57d1
+SHA256: 7a11e01485bd4bd330f8a1fa5c83e8e651219f5eb42f7d60156dbe6a6d154de0
 Section: x11
 Priority: optional
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
@@ -1007,10 +1038,10 @@ Installed-Size: 83460
 Breaks: lunar-de (<< 1.0.12)
 Replaces: lunar-de (<< 1.0.12)
 Filename: pool/main/lunar-de-wallpapers-2_1.0.12_all.deb
-Size: 85340962
-MD5sum: fecc88fde612e09736f84015c0dfbe59
-SHA1: 932c1d91191031d7b41448995fac49a37f00c57e
-SHA256: c3a15c926afc28cc5be0cdcf3e8b5928502694e458a2c6085ce9253e54ef09c7
+Size: 85340966
+MD5sum: 1d14ff55a7973812515b24e01ee02e1f
+SHA1: 6ec7e95879128785ce5df356309e5b5c0cd8f25f
+SHA256: e578afe58ec11bd6a38f213eac4c51c906fc53d0033d688a99af32aa30692a35
 Section: x11
 Priority: optional
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
@@ -1025,10 +1056,10 @@ Installed-Size: 83008
 Breaks: lunar-de (<< 1.0.12)
 Replaces: lunar-de (<< 1.0.12)
 Filename: pool/main/lunar-de-wallpapers-3_1.0.12_all.deb
-Size: 84927724
-MD5sum: 2c746d8e1184d5ebb8784ee896043f85
-SHA1: 098496fc04fc8b9e23bfccb36c7a0857946a71a6
-SHA256: 236daf1fcc651325ce7456a74bfc93c643211a1b2ad60034eb9705834ff180c7
+Size: 84927762
+MD5sum: c05b6ecdfcf29621f9d4c853e58e2a81
+SHA1: 76454c6edd89abe4094f8529e173609682a25153
+SHA256: 576c11e454b0340a3ab9eaecce7ad82c84b3a2659054d45378e2594f79510e2a
 Section: x11
 Priority: optional
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
@@ -1047,6 +1078,36 @@ Size: 18708
 MD5sum: 8d3183795d54c07daf290635b8723da8
 SHA1: 368c1193a3c6fc528f7b28908f4e680f3e40e6db
 SHA256: e5b619c477dc0071ca3b89a6896b79fb6037af019bdb45b28c58a3428d62cb29
+Section: x11
+Priority: optional
+Homepage: https://lunar-entertainment.github.io/Lunar_DE/
+Description: Fast dark glassmorphism GTK3 LightDM login screen for Lunar DE
+ Lunar Greeter is an optional standalone LightDM greeter built with native
+ GTK3 and Cairo matching Lunar DE's dark glassmorphism design.
+ .
+ Features instant multi-monitor blurred wallpaper backdrops, all local user
+ accounts with avatars and active session badges, a clickable current-DE
+ pill under the password box with an extensible categorized DE picker
+ (Lunar, Zorin, Custom, plus X-Lunar-Category and greeter-categories.ini),
+ keyboard layout switching, Caps Lock indicator, power menu, and full
+ customization via /etc/lunar-de/greeter.conf.
+ .
+ Installing lunar-greeter does not forcibly overwrite your existing display
+ manager; run 'sudo dpkg-reconfigure lightdm' at any time to switch between
+ gdm3 and lightdm.
+
+Package: lunar-greeter
+Version: 1.1.11
+Architecture: all
+Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
+Installed-Size: 148
+Depends: lightdm, gir1.2-lightdm-1, liblightdm-gobject-1-0, xserver-xorg-core, xserver-xorg-video-amdgpu, libgl1-mesa-dri, xserver-xorg-input-libinput, x11-xserver-utils, python3, python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-3.0
+Recommends: python3-pil, x11-xkb-utils, accountsservice, lunar-de
+Filename: pool/main/lunar-greeter_1.1.11_all.deb
+Size: 18762
+MD5sum: c7d3924d2412cbb537817939bdcc6577
+SHA1: 5f9d89fcab9701897c4fed4675592b7d501e1d4a
+SHA256: 7a50968df5c5d483d14965e9eba21f9ae2a420e675023cc098c633fe7034c3e6
 Section: x11
 Priority: optional
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
