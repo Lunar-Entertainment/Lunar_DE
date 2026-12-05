@@ -77,6 +77,7 @@ inline constexpr uint32_t kWmToggleMinimize            = 3;
 inline constexpr uint32_t kWmReloadDesktopIcons        = 4;
 inline constexpr uint32_t kWmRestart                   = 5;
 inline constexpr uint32_t kWmReloadSettings            = 6;
+inline constexpr uint32_t kWmSnapLayout                = 7;
 } // namespace ipc
 
 inline std::string resolve_self_exe_path(const char* fallback) {

@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -15,6 +17,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -773,6 +776,636 @@ def read_system_status(port: int = DEFAULT_HTTP_PORT, remote_url: str = "") -> d
     }
 
 
+_HUD_CPU_LOCK = threading.Lock()
+_HUD_PREV_CPU: tuple[int, int] | None = None
+_HUD_GPU_LOCK = threading.Lock()
+_HUD_GPU_CACHE: tuple[float, dict[str, Any]] | None = None
+_HUD_GPU_TTL_SEC = 2.0
+_HUD_VOL_LOCK = threading.Lock()
+_HUD_VOL_CACHE: tuple[float, tuple[int, bool]] | None = None
+_HUD_VOL_TTL_SEC = 0.8
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _read_cpu_pct() -> float:
+    global _HUD_PREV_CPU
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return 0.0
+        vals = [int(x) for x in parts[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+    except Exception:
+        return 0.0
+    with _HUD_CPU_LOCK:
+        prev = _HUD_PREV_CPU
+        _HUD_PREV_CPU = (total, idle)
+    if prev is None:
+        return 0.0
+    dt = total - prev[0]
+    di = idle - prev[1]
+    if dt <= 0:
+        return 0.0
+    pct = max(0.0, min(100.0, (dt - di) * 100.0 / float(dt)))
+    return round(pct, 1)
+
+
+def _read_ram_info() -> tuple[float, float, float]:
+    mem_total_kb = 0
+    mem_avail_kb = -1
+    mem_free_kb = 0
+    buffers_kb = 0
+    cached_kb = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_kb = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                mem_avail_kb = int(line.split()[1])
+            elif line.startswith("MemFree:"):
+                mem_free_kb = int(line.split()[1])
+            elif line.startswith("Buffers:"):
+                buffers_kb = int(line.split()[1])
+            elif line.startswith("Cached:"):
+                cached_kb = int(line.split()[1])
+    except Exception:
+        return 0.0, 0.0, 0.0
+    if mem_total_kb <= 0:
+        return 0.0, 0.0, 0.0
+    if mem_avail_kb < 0:
+        mem_avail_kb = mem_free_kb + buffers_kb + cached_kb
+    used_kb = max(0, mem_total_kb - mem_avail_kb)
+    total_gb = round(mem_total_kb / (1024.0 * 1024.0), 2)
+    used_gb = round(used_kb / (1024.0 * 1024.0), 2)
+    pct = round(max(0.0, min(100.0, used_kb * 100.0 / float(mem_total_kb))), 1)
+    return pct, used_gb, total_gb
+
+
+def _read_cpu_temp_c() -> float | None:
+    preferred_drivers = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "amdgpu", "acpitz")
+    best_prio = 999
+    best_temp: float | None = None
+    hwmon_base = Path("/sys/class/hwmon")
+    if hwmon_base.is_dir():
+        try:
+            for hw in sorted(hwmon_base.iterdir()):
+                name_p = hw / "name"
+                drv = ""
+                if name_p.is_file():
+                    try:
+                        drv = name_p.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                    except OSError:
+                        drv = ""
+                if drv in ("amdgpu", "nouveau", "nvidia", "iwlwifi_1", "nvme"):
+                    continue
+                prio = preferred_drivers.index(drv) if drv in preferred_drivers else 50
+                for tf in sorted(hw.glob("temp*_input")):
+                    try:
+                        raw = float(tf.read_text(encoding="utf-8", errors="ignore").strip())
+                    except (OSError, ValueError):
+                        continue
+                    c = raw / 1000.0 if raw > 200.0 else raw
+                    if not (1.0 <= c <= 130.0):
+                        continue
+                    lbl_p = tf.with_name(tf.name.replace("_input", "_label"))
+                    lbl_bonus = 0
+                    if lbl_p.is_file():
+                        try:
+                            lbl = lbl_p.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                            if any(k in lbl for k in ("package", "tctl", "tdie", "cpu")):
+                                lbl_bonus = -5
+                        except OSError:
+                            pass
+                    eff_prio = prio + lbl_bonus
+                    if eff_prio < best_prio:
+                        best_prio = eff_prio
+                        best_temp = round(c, 1)
+        except OSError:
+            pass
+    if best_temp is not None:
+        return best_temp
+    tz_base = Path("/sys/class/thermal")
+    if tz_base.is_dir():
+        try:
+            for tz in sorted(tz_base.glob("thermal_zone*")):
+                tp = tz / "temp"
+                if not tp.is_file():
+                    continue
+                try:
+                    raw = float(tp.read_text(encoding="utf-8", errors="ignore").strip())
+                except (OSError, ValueError):
+                    continue
+                c = raw / 1000.0 if raw > 200.0 else raw
+                if 1.0 <= c <= 130.0:
+                    return round(c, 1)
+        except OSError:
+            pass
+    return None
+
+
+def _read_gpu_info() -> dict[str, Any]:
+    global _HUD_GPU_CACHE
+    now = time.monotonic()
+    with _HUD_GPU_LOCK:
+        if _HUD_GPU_CACHE is not None and (now - _HUD_GPU_CACHE[0]) < _HUD_GPU_TTL_SEC:
+            return dict(_HUD_GPU_CACHE[1])
+
+    out: dict[str, Any] = {"gpu_name": "", "gpu_util_pct": None, "gpu_temp_c": None}
+    nvsmi = shutil.which("nvidia-smi")
+    if nvsmi:
+        try:
+            r = subprocess.run(
+                [nvsmi, "--query-gpu=name,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=0.8,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                first = r.stdout.strip().splitlines()[0]
+                cols = [c.strip() for c in first.split(",")]
+                if len(cols) >= 1:
+                    out["gpu_name"] = cols[0]
+                if len(cols) >= 2:
+                    try:
+                        out["gpu_util_pct"] = round(float(cols[1]), 1)
+                    except ValueError:
+                        pass
+                if len(cols) >= 3:
+                    try:
+                        out["gpu_temp_c"] = round(float(cols[2]), 1)
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+
+    if not out["gpu_name"] and out["gpu_temp_c"] is None:
+        drm_base = Path("/sys/class/drm")
+        if drm_base.is_dir():
+            try:
+                for card in sorted(drm_base.glob("card[0-9]*")):
+                    if "-" in card.name:
+                        continue
+                    dev = card / "device"
+                    if not dev.is_dir():
+                        continue
+                    busy_p = dev / "gpu_busy_percent"
+                    hw_dir = dev / "hwmon"
+                    temp_val: float | None = None
+                    if hw_dir.is_dir():
+                        for tf in sorted(hw_dir.glob("hwmon*/temp*_input")):
+                            try:
+                                raw = float(tf.read_text(encoding="utf-8", errors="ignore").strip())
+                                c = raw / 1000.0 if raw > 200.0 else raw
+                                if 1.0 <= c <= 130.0:
+                                    temp_val = round(c, 1)
+                                    break
+                            except (OSError, ValueError):
+                                continue
+                    util_val: float | None = None
+                    if busy_p.is_file():
+                        try:
+                            util_val = round(float(busy_p.read_text(encoding="utf-8", errors="ignore").strip()), 1)
+                        except (OSError, ValueError):
+                            pass
+                    if util_val is not None or temp_val is not None:
+                        pname = ""
+                        for cand_p in (dev / "product_name", dev / "uevent"):
+                            if cand_p.is_file():
+                                try:
+                                    txt = cand_p.read_text(encoding="utf-8", errors="ignore").strip()
+                                    if cand_p.name == "product_name" and txt:
+                                        pname = txt
+                                        break
+                                    for ln in txt.splitlines():
+                                        if ln.startswith("DRIVER="):
+                                            pname = ln.split("=", 1)[1].strip().upper() + " GPU"
+                                            break
+                                except OSError:
+                                    pass
+                        out["gpu_name"] = pname or "AMD GPU"
+                        out["gpu_util_pct"] = util_val
+                        out["gpu_temp_c"] = temp_val
+                        break
+            except OSError:
+                pass
+
+    with _HUD_GPU_LOCK:
+        _HUD_GPU_CACHE = (time.monotonic(), dict(out))
+    return out
+
+
+def _read_x11_root_cardinals(atom_names: tuple[str, ...]) -> dict[str, int | None]:
+    res: dict[str, int | None] = {name: None for name in atom_names}
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        disp = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
+        dpy = x11.XOpenDisplay(disp)
+        if not dpy:
+            return res
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            for name in atom_names:
+                atom = x11.XInternAtom(dpy, name.encode("utf-8"), 1)
+                if not atom:
+                    continue
+                at = ctypes.c_ulong(0)
+                af = ctypes.c_int(0)
+                ni = ctypes.c_ulong(0)
+                ba = ctypes.c_ulong(0)
+                pr = ctypes.c_void_p()
+                if x11.XGetWindowProperty(
+                    dpy, root, atom, 0, 1, 0, 0,  # AnyPropertyType = 0
+                    ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pr),
+                ) == 0 and pr.value:
+                    try:
+                        if ni.value >= 1 and af.value == 32:
+                            res[name] = int(ctypes.cast(pr, ctypes.POINTER(ctypes.c_ulong)).contents.value)
+                    finally:
+                        x11.XFree(pr)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+    return res
+
+
+def _read_volume_cached(force: bool = False) -> tuple[int, bool]:
+    global _HUD_VOL_CACHE
+    now = time.monotonic()
+    if not force:
+        with _HUD_VOL_LOCK:
+            if _HUD_VOL_CACHE is not None and (now - _HUD_VOL_CACHE[0]) < _HUD_VOL_TTL_SEC:
+                return _HUD_VOL_CACHE[1]
+    vol = 70
+    muted = False
+    try:
+        r = subprocess.run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=0.45)
+        for tok in r.stdout.split():
+            if tok.endswith("%") and tok[:-1].isdigit():
+                vol = max(0, min(150, int(tok[:-1])))
+                break
+        m = subprocess.run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=0.45)
+        muted = "yes" in m.stdout.lower()
+    except Exception:
+        pass
+    with _HUD_VOL_LOCK:
+        _HUD_VOL_CACHE = (time.monotonic(), (vol, muted))
+    return vol, muted
+
+
+def _invalidate_volume_cache() -> None:
+    global _HUD_VOL_CACHE
+    with _HUD_VOL_LOCK:
+        _HUD_VOL_CACHE = None
+
+
+def _read_game_mode(x11_val: int | None = None) -> bool:
+    gm_path = Path(f"/tmp/lunar-gamemode-{os.getuid()}.json")
+    if gm_path.is_file():
+        try:
+            data = json.loads(gm_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                if "active" in data:
+                    return bool(data["active"])
+                if "enabled" in data:
+                    return bool(data["enabled"])
+        except Exception:
+            pass
+    if x11_val is not None:
+        return bool(x11_val)
+    return False
+
+
+def _collect_hud_scripts() -> list[dict[str, Any]]:
+    db_path = config_dir() / "window_scripts.json"
+    pid_dir = Path(f"/tmp/lunar-scripts-{os.getuid()}")
+    out: list[dict[str, Any]] = []
+    if db_path.is_file():
+        try:
+            raw = json.loads(db_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, list):
+                for it in raw:
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    sid = str(it["id"])
+                    clean = re.sub(r"[^A-Za-z0-9_-]", "_", sid)
+                    pf = pid_dir / f"{clean}.pid"
+                    running = False
+                    if pf.is_file():
+                        try:
+                            pid = int(pf.read_text(encoding="utf-8", errors="ignore").strip())
+                            running = _is_pid_alive(pid)
+                        except (OSError, ValueError):
+                            running = False
+                    out.append({
+                        "id": sid,
+                        "name": str(it.get("name") or sid),
+                        "target": str(it.get("target") or ""),
+                        "running": running,
+                    })
+                return out
+        except Exception:
+            pass
+    # Fallback to lunar-scripts CLI if DB wasn't read directly
+    ls_bin = resolve_tool("lunar-scripts")
+    if ls_bin and (os.path.isfile(ls_bin) or shutil.which(ls_bin)):
+        try:
+            r = subprocess.run([ls_bin, "list", "--json"], capture_output=True, text=True, timeout=0.8)
+            if r.returncode == 0 and r.stdout.strip():
+                arr = json.loads(r.stdout)
+                if isinstance(arr, list):
+                    for it in arr:
+                        if isinstance(it, dict) and it.get("id"):
+                            out.append({
+                                "id": str(it["id"]),
+                                "name": str(it.get("name") or it["id"]),
+                                "target": str(it.get("target") or ""),
+                                "running": bool(it.get("running", False)),
+                            })
+        except Exception:
+            pass
+    return out
+
+
+def collect_live_hud() -> dict[str, Any]:
+    """Fast, zero-blocking telemetry collector for Lunar Connect Live HUD & Stream Deck."""
+    cpu_pct = _read_cpu_pct()
+    ram_pct, ram_used_gb, ram_total_gb = _read_ram_info()
+    cpu_temp_c = _read_cpu_temp_c()
+    gpu = _read_gpu_info()
+    x11_props = _read_x11_root_cardinals(("_NET_CURRENT_DESKTOP", "_NET_NUMBER_OF_DESKTOPS", "_LUNAR_GAME_MODE"))
+    active_ws = x11_props.get("_NET_CURRENT_DESKTOP")
+    num_ws = x11_props.get("_NET_NUMBER_OF_DESKTOPS")
+    if active_ws is None or active_ws < 0:
+        active_ws = 0
+    if num_ws is None or num_ws < 1:
+        num_ws = max(4, active_ws + 1)
+    vol_pct, muted = _read_volume_cached()
+    game_mode = _read_game_mode(x11_props.get("_LUNAR_GAME_MODE"))
+    scripts = _collect_hud_scripts()
+    return {
+        "cpu_pct": cpu_pct,
+        "ram_pct": ram_pct,
+        "ram_used_gb": ram_used_gb,
+        "ram_total_gb": ram_total_gb,
+        "cpu_temp_c": cpu_temp_c,
+        "gpu_name": gpu.get("gpu_name", ""),
+        "gpu_util_pct": gpu.get("gpu_util_pct"),
+        "gpu_temp_c": gpu.get("gpu_temp_c"),
+        "active_workspace": int(active_ws),
+        "num_workspaces": int(num_ws),
+        "volume_pct": int(vol_pct),
+        "muted": bool(muted),
+        "game_mode": bool(game_mode),
+        "scripts": scripts,
+    }
+
+
+def _switch_workspace_x11(index: int) -> bool:
+    if shutil.which("wmctrl"):
+        try:
+            r = subprocess.run(["wmctrl", "-s", str(index)], capture_output=True, timeout=1.0)
+            if r.returncode == 0:
+                return True
+        except Exception:
+            pass
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        disp = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
+        dpy = x11.XOpenDisplay(disp)
+        if not dpy:
+            return False
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+
+            class _XData(ctypes.Union):
+                _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
+
+            class _XClientEv(ctypes.Structure):
+                _fields_ = [
+                    ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                    ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+                    ("message_type", ctypes.c_ulong), ("format", ctypes.c_int), ("data", _XData),
+                ]
+
+            class _XEv(ctypes.Union):
+                _fields_ = [("xclient", _XClientEv), ("pad", ctypes.c_long * 24)]
+
+            ev = _XEv()
+            ev.xclient.type = 33
+            ev.xclient.window = root
+            ev.xclient.message_type = x11.XInternAtom(dpy, b"_NET_CURRENT_DESKTOP", 0)
+            ev.xclient.format = 32
+            ev.xclient.data.l[0] = int(index)
+            ev.xclient.data.l[1] = 0
+            x11.XSendEvent(dpy, root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+            x11.XFlush(dpy)
+            return True
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        return False
+
+
+def execute_deck_action(action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Stream Deck action dispatcher for HTTP POST /api/deck and WebSocket deck messages."""
+    act = str(action or "").strip()
+    p = params if isinstance(params, dict) else {}
+    if not act:
+        return {"ok": False, "error": "missing_action"}
+
+    def _spawn(cmd: list[str]) -> dict[str, Any]:
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "action": act}
+        except OSError as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    if act == "toggle_script":
+        sid = str(p.get("id", "")).strip()
+        if not sid:
+            return {"ok": False, "action": act, "error": "missing_script_id"}
+        try:
+            r = subprocess.run(
+                [resolve_tool("lunar-scripts"), "toggle", sid],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if r.returncode != 0:
+                return {"ok": False, "action": act, "error": (r.stderr or r.stdout or "toggle_failed").strip()}
+            return {"ok": True, "action": act, "id": sid}
+        except Exception as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    if act == "switch_workspace":
+        try:
+            idx = int(p.get("index", 0))
+        except (TypeError, ValueError):
+            return {"ok": False, "action": act, "error": "invalid_workspace_index"}
+        idx = max(0, min(32, idx))
+        ok = _switch_workspace_x11(idx)
+        return {"ok": ok, "action": act, "index": idx} if ok else {"ok": False, "action": act, "error": "workspace_switch_failed"}
+
+    if act in ("media_play_pause", "media_next", "media_prev"):
+        if not shutil.which("playerctl"):
+            return {"ok": False, "action": act, "error": "playerctl_not_installed"}
+        arg_map = {
+            "media_play_pause": "play-pause",
+            "media_next": "next",
+            "media_prev": "previous",
+        }
+        return _spawn(["playerctl", arg_map[act]])
+
+    if act == "volume_step":
+        try:
+            delta = int(p.get("delta", 5))
+        except (TypeError, ValueError):
+            return {"ok": False, "action": act, "error": "invalid_delta"}
+        delta = max(-50, min(50, delta))
+        sign = "+" if delta >= 0 else "-"
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{sign}{abs(delta)}%"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+            _invalidate_volume_cache()
+            return {"ok": True, "action": act, "delta": delta}
+        except OSError as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    if act == "volume_mute":
+        try:
+            subprocess.run(
+                ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+            _invalidate_volume_cache()
+            return {"ok": True, "action": act}
+        except OSError as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    if act == "screenshot_area":
+        return _spawn([resolve_tool("lunar-capture"), "area"])
+
+    if act == "record_screen":
+        return _spawn([resolve_tool("lunar-capture"), "record"])
+
+    if act == "toggle_game_mode":
+        gm_bin = resolve_tool("lunar-gamemode")
+        try:
+            subprocess.run(
+                [gm_bin, "toggle"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            return {"ok": True, "action": act}
+        except OSError as exc:
+            return {"ok": False, "action": act, "error": str(exc)}
+
+    if act == "sync_theme":
+        return _spawn([resolve_tool("lunar-theme-sync"), "sync", "--cursor"])
+
+    if act == "apply_profile":
+        name = str(p.get("name", "")).strip()
+        if not name:
+            return {"ok": False, "action": act, "error": "missing_profile_name"}
+        return _spawn([resolve_tool("lunar-profiles"), "apply", name])
+
+    if act == "lock_screen":
+        lock_bin = resolve_tool("lunar-lock")
+        if os.path.isfile(lock_bin) or shutil.which(lock_bin):
+            return _spawn([lock_bin])
+        return _spawn(["loginctl", "lock-session"])
+
+    return {"ok": False, "action": act, "error": f"unknown_action: {act}"}
+
+
+def _ws_read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_frame(sock: socket.socket) -> tuple[int, bytes]:
+    hdr = _ws_read_exact(sock, 2)
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_read_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_read_exact(sock, 8))[0]
+    if length > 1048576:
+        raise ValueError("WebSocket frame too large")
+    mask_key = _ws_read_exact(sock, 4) if masked else b""
+    payload = _ws_read_exact(sock, length) if length else b""
+    if masked and payload:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    hdr = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        hdr.append(n)
+    elif n < 65536:
+        hdr.append(126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(127)
+        hdr.extend(struct.pack("!Q", n))
+    sock.sendall(bytes(hdr) + payload)
+
+
+def _ws_send_json(sock: socket.socket, obj: dict[str, Any]) -> None:
+    _ws_send_frame(sock, 0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+
 def notify_runtime_dir() -> Path:
     rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if rt and os.path.isdir(rt):
@@ -1371,18 +2004,89 @@ def run_daemon(port: int, remote_url: str = "") -> int:
         def _reload_store_locked(self) -> None:
             reload_store_if_changed_locked()
 
-        def _check_auth(self) -> bool:
+        def _check_auth(self, allow_query_token: bool = False) -> bool:
             auth = self.headers.get("Authorization", "")
             tok = ""
             if auth.lower().startswith("bearer "):
                 tok = auth[7:].strip()
             if not tok:
                 tok = self.headers.get("X-Lunar-Token", "").strip()
+            if not tok and allow_query_token:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                tok = ((qs.get("token") or [""])[0]).strip()
             if not tok:
                 return False
             with store_lock:
                 self._reload_store_locked()
                 return tok in store.get("tokens", {})
+
+        def _handle_websocket(self) -> None:
+            ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+            if not ws_key:
+                self._send_json(400, {"ok": False, "error": "missing_ws_key"})
+                return
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("ascii")
+            self.wfile.write(handshake)
+            self.wfile.flush()
+            self.close_connection = True
+            sock: socket.socket = self.request
+            sock.settimeout(30.0)
+            while not stop_event.is_set():
+                try:
+                    opcode, payload = _ws_recv_frame(sock)
+                except socket.timeout:
+                    try:
+                        _ws_send_frame(sock, 0x9, b"ping")
+                    except OSError:
+                        break
+                    continue
+                except (EOFError, OSError, ValueError):
+                    break
+                if opcode == 0x8:  # Close
+                    try:
+                        _ws_send_frame(sock, 0x8, b"")
+                    except OSError:
+                        pass
+                    break
+                if opcode == 0x9:  # Ping
+                    try:
+                        _ws_send_frame(sock, 0xA, payload)
+                    except OSError:
+                        break
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+                if opcode != 0x1:  # Only handle text frames
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type", "")).strip()
+                try:
+                    if mtype == "get_hud":
+                        _ws_send_json(sock, {"type": "hud", "ok": True, **collect_live_hud()})
+                    elif mtype == "deck":
+                        act = str(msg.get("action", "")).strip()
+                        params = msg.get("params") if isinstance(msg.get("params"), dict) else msg
+                        res = execute_deck_action(act, params)
+                        _ws_send_json(sock, {"type": "deck_result", **res})
+                    elif mtype == "ping":
+                        _ws_send_json(sock, {"type": "pong"})
+                    else:
+                        _ws_send_json(sock, {"type": "error", "ok": False, "error": f"unknown_type: {mtype}"})
+                except OSError:
+                    break
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -1413,8 +2117,16 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                     "endpoints": pub_ep,
                     "udp_input": True,
                     "udp_input_port": port,
-                    "capabilities": ["media", "input", "udp_input", "screen", "notifications", "lunar-win", "clipboard", "apps", "action", "notify", "tailscale"],
+                    "capabilities": ["media", "input", "udp_input", "screen", "notifications", "lunar-win", "clipboard", "apps", "action", "notify", "tailscale", "hud", "deck", "ws"],
                 })
+                return
+
+            is_ws = (self.headers.get("Upgrade") or "").strip().lower() == "websocket"
+            if is_ws and path in ("/ws", "/api/ws"):
+                if not self._check_auth(allow_query_token=True):
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+                self._handle_websocket()
                 return
 
             if not self._check_auth():
@@ -1423,6 +2135,8 @@ def run_daemon(port: int, remote_url: str = "") -> int:
 
             if path == "/status":
                 self._send_json(200, {"ok": True, **read_system_status(port=port, remote_url=remote_url)})
+            elif path in ("/api/hud", "/hud"):
+                self._send_json(200, {"ok": True, **collect_live_hud()})
             elif path == "/monitors":
                 self._send_json(200, {"ok": True, "monitors": fast_x11.list_monitors(force_refresh=True)})
             elif path == "/screen":
@@ -1860,6 +2574,14 @@ def run_daemon(port: int, remote_url: str = "") -> int:
                 dnd_val = bool(body.get("dnd", False))
                 nst = notify_ipc_call({"cmd": "set_dnd", "dnd": dnd_val})
                 self._send_json(200, {"ok": True, **nst})
+                return
+
+            if path in ("/api/deck", "/deck"):
+                act = str(body.get("action", "")).strip()
+                params = body.get("params") if isinstance(body.get("params"), dict) else body
+                res = execute_deck_action(act, params)
+                code = 200 if res.get("ok") else 400
+                self._send_json(code, res)
                 return
 
             self._send_json(404, {"ok": False, "error": "not_found"})

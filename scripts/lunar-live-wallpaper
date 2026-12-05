@@ -1326,6 +1326,22 @@ def launch_background(
             "live_wallpaper_pause_fullscreen": "true" if pause_fullscreen else "false",
         }
     )
+    # Trigger adaptive wallpaper color sync asynchronously when enabled
+    try:
+        smap_sync = read_settings_map()
+        if smap_sync.get("adaptive_wallpaper_colors", "false").lower() in ("1", "true", "yes", "on"):
+            sync_bin = Path(__file__).resolve().parent / "lunar-theme-sync"
+            if not sync_bin.is_file():
+                sync_bin = Path("/usr/bin/lunar-theme-sync")
+            if sync_bin.is_file() and os.access(sync_bin, os.X_OK):
+                subprocess.Popen(
+                    [str(sync_bin), "sync"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+    except Exception:
+        pass
     with _daemon_lock():
         _stop_daemon_unlocked(update_ini=False)
 

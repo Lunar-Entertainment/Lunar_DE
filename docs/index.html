@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.1.14 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.1.14: Modular C++20 libxcb X11 desktop environment featuring simultaneous Chromium/Electron typing + MPX background AFK scripting, smooth-rounded Lunar mouse cursor themes, Lunar Greeter, and Luna Shell.">
+<title>Lunar DE v1.2.0 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.2.0: Major feature release with Dynamic Wallpaper Color Sync, Interactive Window PiP Mini-Monitor, Maximize-Hover Snap Layouts &amp; Workspace Profiles, Lunar Connect Android Stream Deck &amp; Live HUD, Smart Command Palette, Per-App Audio Mixer, and Auto Game Mode.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.1.14</span>
+      <span class="version-pill">v1.2.0</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.14 • FULL TYPING IN ANTIGRAVITY / CHROMIUM / ELECTRON DURING MPX AFK SCRIPTS</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.0 • ADAPTIVE COLOR SYNC • WINDOW PiP • SNAP LAYOUTS • ANDROID STREAM DECK • COMMAND PALETTE • APP MIXER &amp; GAME MODE</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.2.0</strong></td><td><strong>Major 6-Feature Release</strong>: (1) <strong>Dynamic Live-Wallpaper Color Sync</strong> (<code>lunar-theme-sync</code>) sampling static/live wallpapers to shift accent color, panel tint, and matching <code>Lunar-*</code> cursor themes automatically; (2) <strong>Interactive Window PiP &amp; Script Mini-Monitor</strong> (<code>lunar-pip</code>) using XComposite rounded always-on-top live thumbnails with one-click Pause/Resume pills for <code>lunar-scripts</code> macros; (3) <strong>Custom Snap Layouts &amp; Workspace Profiles</strong> — hover any window's Maximize button for visual 50/50, 60/40, Thirds, and Quad snap zones, plus <code>lunar-profiles</code> to save/restore full workspace layouts (Coding, Gaming); (4) <strong>Phone-as-Stream-Deck &amp; Live HUD</strong> in <code>lunar-connect</code> (HTTP + WebSocket <code>/api/hud</code> &amp; <code>/api/deck</code>) and the Android companion app (live CPU/GPU/RAM temps + one-tap AFK script toggles, workspace pills &amp; media/capture deck); (5) <strong>Smart Command Palette</strong> in <code>Super+Space</code> with instant math/unit conversion, window jumping, emoji picker, clipboard/cursor/PiP/profile/script actions, and inline <code>?</code> Gemini Live prompts; (6) <strong>Per-App Audio Mixer &amp; Auto Game Mode</strong> — per-app PulseAudio/PipeWire volume sliders in <code>lunar-panel</code> Quick Settings plus <code>lunar-gamemode</code> auto-pausing live wallpapers, silencing non-critical notifications in <code>lunar-notify</code>, and optionally pausing <code>picom</code> during fullscreen games.</td></tr>
           <tr><td><strong>v1.1.14</strong></td><td><strong>Fix Typing in Antigravity / Chromium / Electron While MPX AFK Scripts Run</strong>: bypassed Chromium/Electron's X11 MPX single-master-keyboard bug (<code>crbug.com/573208179</code>, where Chromium overwrites <code>virtual_core_keyboard_device_</code> with the last <code>XIMasterKeyboard</code> and drops physical keystrokes from <code>Virtual core keyboard</code>) by automatically keeping a dedicated <code>lunar-user</code> seat as the last <code>XIMasterKeyboard</code> with all real physical keyboards attached, syncing its focus in <code>lunar-wm</code> and <code>lunar-panel</code> popups via <code>_LUNAR_USER_KBD</code>, and atomically restoring physical keyboards to <code>Virtual core keyboard</code> on script stop — while keeping the working MPX background AFK engine intact and preserving invisible virtual cursors during theme switches.</td></tr>
           <tr><td><strong>v1.1.13</strong></td><td><strong>Restored Sleek Pointer Proportions (Zero Vertical Squish)</strong>: refined <code>left_ptr</code>, <code>right_ptr</code>, and all badged pointer variants in <code>tools/gen_cursors.py</code> back to a tall, balanced 1:1.83 silhouette (sleek 45° wing angle &amp; full-length pill-rounded tail) while keeping smooth tangent rounded corners on every outer tip and inner notch across all 8 Lunar cursor themes.</td></tr>
           <tr><td><strong>v1.1.12</strong></td><td><strong>Modernized Smooth-Corner Mouse Cursor Themes (All 8 Lunar Themes)</strong>: redesigned all 23 vector cursors in <code>tools/gen_cursors.py</code> with 6× supersampling, subtle glass sheen, softly rounded pointer apex &amp; wings, organic curved inner notches, smoothly filleted resize/move arrowheads &amp; cell cross (<code>_rounded_polygon</code>), smoother hand/grab Bezier contours, and refreshed theme preview strips.</td></tr>
@@ -1254,7 +1255,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.1.14 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.2.0 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1314,7 +1315,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.1.14 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.2.0 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1416,7 +1417,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.14 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.0 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();

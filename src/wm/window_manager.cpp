@@ -110,6 +110,7 @@ WindowManager::~WindowManager() {
             }
         }
         destroy_alt_tab();
+        destroy_snap_picker();
         destroy_desktop_overlay();
         if (wm_check_win_ != XCB_WINDOW_NONE) {
             xcb_destroy_window(conn_, wm_check_win_);
@@ -1604,6 +1605,7 @@ void WindowManager::sync_desktop_overlay() {
 
     if (desktop_overlay_win_ != XCB_WINDOW_NONE && desktop_overlay_argb_ != want_argb) {
         destroy_alt_tab();
+        destroy_snap_picker();
         destroy_desktop_overlay();
     }
 
@@ -2582,6 +2584,7 @@ int WindowManager::run() {
             }
         }
         poll_dock_edge_reveal();
+        tick_snap_picker();
 
         const bool any_drag_state =
             (drag_mode_ != DragMode::None || desktop_drag_pending_ || desktop_drag_active_ ||
@@ -2641,9 +2644,12 @@ int WindowManager::run() {
             fds[1].events = POLLIN;
             nfds = 2;
         }
-        const int poll_ms = has_active_animations()
-                                ? 14
-                                : ((settings_.windows_cover_taskbar && !docks_.empty()) ? 120 : 1000);
+        int poll_ms = has_active_animations()
+                          ? 14
+                          : ((settings_.windows_cover_taskbar && !docks_.empty()) ? 120 : 1000);
+        if (max_hover_win_ != XCB_WINDOW_NONE || snap_picker_visible_) {
+            poll_ms = std::min(poll_ms, 40);
+        }
         int ret = poll(fds, nfds, poll_ms);
         if (ret < 0 && errno != EINTR) {
             break;
@@ -3844,6 +3850,10 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
     if (docks_stacked_below_fs_ == frame || docks_stacked_below_fs_ == win) {
         docks_stacked_below_fs_ = XCB_WINDOW_NONE;
     }
+    if (win == snap_picker_target_ || win == max_hover_win_) {
+        hide_snap_picker();
+        max_hover_win_ = XCB_WINDOW_NONE;
+    }
     stacking_dirty_ = true;
     clients_.erase(it);
     if (frame != XCB_WINDOW_NONE) {
@@ -4087,14 +4097,41 @@ void WindowManager::on_unmap_notify(const xcb_unmap_notify_event_t* ev) {
 }
 
 void WindowManager::on_enter_notify(const xcb_enter_notify_event_t* ev) {
-    (void)ev;
+    if (snap_picker_visible_ && ev->event == snap_picker_win_) {
+        snap_picker_pointer_inside_ = true;
+        snap_picker_leave_pending_ = false;
+    }
     // Click-to-focus: pointer motion / virtual seat motion never steals keyboard focus
 }
 
 void WindowManager::on_leave_notify(const xcb_leave_notify_event_t* ev) {
+    if (ev->event == snap_picker_win_) {
+        snap_picker_pointer_inside_ = false;
+        if (snap_picker_hover_zone_ != -1) {
+            snap_picker_hover_zone_ = -1;
+            if (snap_picker_visible_) {
+                render_snap_picker();
+                xcb_flush(conn_);
+            }
+        }
+        if (snap_picker_visible_ && max_hover_win_ != snap_picker_target_) {
+            snap_picker_leave_pending_ = true;
+            snap_picker_leave_since_ = std::chrono::steady_clock::now();
+        }
+        return;
+    }
     auto fit = frame_to_client_.find(ev->event);
     if (fit != frame_to_client_.end()) {
-        auto cit = clients_.find(fit->second);
+        const xcb_window_t cwin = fit->second;
+        if (max_hover_win_ == cwin) {
+            max_hover_win_ = XCB_WINDOW_NONE;
+        }
+        if (snap_picker_visible_ && snap_picker_target_ == cwin &&
+            !snap_picker_pointer_inside_ && !snap_picker_leave_pending_) {
+            snap_picker_leave_pending_ = true;
+            snap_picker_leave_since_ = std::chrono::steady_clock::now();
+        }
+        auto cit = clients_.find(cwin);
         if (cit != clients_.end() && cit->second.hover_btn != 0) {
             cit->second.hover_btn = 0;
             draw_titlebar(cit->second);
@@ -4106,6 +4143,10 @@ void WindowManager::on_expose(const xcb_expose_event_t* ev) {
     if (ev->count > 0) return;
     if (alt_tab_active_ && ev->window == alt_tab_win_) {
         render_alt_tab();
+        return;
+    }
+    if (snap_picker_visible_ && ev->window == snap_picker_win_) {
+        render_snap_picker();
         return;
     }
     if (ev->window == desktop_overlay_win_ && desktop_overlay_mapped_) {
@@ -4125,6 +4166,26 @@ void WindowManager::on_button_press(const xcb_button_press_event_t* ev) {
     super_tap_pending_ = false;
     has_last_super_tap_ = false;
     const xcb_window_t ev_win = ev->event;
+
+    if (snap_picker_visible_ && ev_win == snap_picker_win_) {
+        if (ev->detail == XCB_BUTTON_INDEX_1) {
+            const int zone = hit_test_snap_picker_zone(ev->event_x, ev->event_y);
+            const xcb_window_t target = snap_picker_target_;
+            hide_snap_picker();
+            max_hover_win_ = XCB_WINDOW_NONE;
+            if (zone >= 0 && target != XCB_WINDOW_NONE) {
+                snap_window_to_zone(target, zone);
+            }
+        } else {
+            hide_snap_picker();
+            max_hover_win_ = XCB_WINDOW_NONE;
+        }
+        return;
+    }
+    if (snap_picker_visible_) {
+        hide_snap_picker();
+    }
+    max_hover_win_ = XCB_WINDOW_NONE;
 
     if (ev_win == screen_->root) {
         const int hit_idx = hit_test_desktop_icon(ev->root_x, ev->root_y);
@@ -4373,6 +4434,10 @@ void WindowManager::on_xi_button_press(const xcb_ge_generic_event_t* ge) {
     }
     super_tap_pending_ = false;
     has_last_super_tap_ = false;
+    if (snap_picker_visible_ && ev_win != snap_picker_win_) {
+        hide_snap_picker();
+        max_hover_win_ = XCB_WINDOW_NONE;
+    }
     auto it = clients_.find(ev_win);
     if (it != clients_.end()) {
         send_panel_action(ipc::kPanelDismissPopups);
@@ -4488,14 +4553,44 @@ void WindowManager::on_motion_notify(const xcb_motion_notify_event_t* ev) {
     }
 
     if (drag_mode_ == DragMode::None) {
+        if (snap_picker_visible_ && ev->event == snap_picker_win_) {
+            snap_picker_pointer_inside_ = true;
+            snap_picker_leave_pending_ = false;
+            const int z = hit_test_snap_picker_zone(ev->event_x, ev->event_y);
+            if (z != snap_picker_hover_zone_) {
+                snap_picker_hover_zone_ = z;
+                render_snap_picker();
+                xcb_flush(conn_);
+            }
+            return;
+        }
         auto fit = frame_to_client_.find(ev->event);
         if (fit != frame_to_client_.end()) {
-            auto cit = clients_.find(fit->second);
+            const xcb_window_t cwin = fit->second;
+            auto cit = clients_.find(cwin);
             if (cit != clients_.end()) {
                 const int next_btn = hit_test_titlebar_button(cit->second, ev->event_x, ev->event_y);
                 if (next_btn != cit->second.hover_btn) {
                     cit->second.hover_btn = next_btn;
                     draw_titlebar(cit->second);
+                }
+                if (next_btn == 2 && !cit->second.fullscreen) {
+                    if (max_hover_win_ != cwin) {
+                        max_hover_win_ = cwin;
+                        max_hover_since_ = std::chrono::steady_clock::now();
+                    }
+                    if (snap_picker_visible_ && snap_picker_target_ == cwin) {
+                        snap_picker_leave_pending_ = false;
+                    }
+                } else {
+                    if (max_hover_win_ == cwin) {
+                        max_hover_win_ = XCB_WINDOW_NONE;
+                    }
+                    if (snap_picker_visible_ && snap_picker_target_ == cwin &&
+                        !snap_picker_pointer_inside_ && !snap_picker_leave_pending_) {
+                        snap_picker_leave_pending_ = true;
+                        snap_picker_leave_since_ = std::chrono::steady_clock::now();
+                    }
                 }
             }
         }
@@ -4991,6 +5086,12 @@ void WindowManager::on_key_press(const xcb_key_press_event_t* ev) {
         return;
     }
 
+    if (snap_picker_visible_ && ks == XK_Escape) {
+        hide_snap_picker();
+        max_hover_win_ = XCB_WINDOW_NONE;
+        return;
+    }
+
     if (ks == XK_Super_L || ks == XK_Super_R) {
         super_tap_pending_ = true;
         super_keycode_ = ev->detail;
@@ -5160,6 +5261,15 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
                 } else {
                     minimize_window(target);
                 }
+            }
+        } else if (ev->data.data32[0] == ipc::kWmSnapLayout) {
+            xcb_window_t target = ev->data.data32[1];
+            if (target == XCB_WINDOW_NONE) {
+                target = focused_window_;
+            }
+            const int zone_id = static_cast<int>(ev->data.data32[2]);
+            if (target != XCB_WINDOW_NONE && clients_.contains(target)) {
+                snap_window_to_zone(target, zone_id);
             }
         }
     } else if (lunar_user_kbd_atom_ != XCB_ATOM_NONE &&
@@ -5592,8 +5702,11 @@ void WindowManager::set_maximized(xcb_window_t win, bool enable, bool animate) {
 
     if (enable) {
         const Rect mon_wa = workarea_for_rect(cw.rect);
-        cw.saved_rect = cw.rect;
+        if (!cw.snapped) {
+            cw.saved_rect = cw.rect;
+        }
         cw.maximized = true;
+        cw.snapped = false;
         const Rect target{
             mon_wa.x,
             mon_wa.y,
@@ -5605,6 +5718,7 @@ void WindowManager::set_maximized(xcb_window_t win, bool enable, bool animate) {
         configure_client_rect(win, target, 0);
     } else {
         cw.maximized = false;
+        cw.snapped = false;
         Rect target = cw.saved_rect;
         clamp_rect_to_workarea(target);
         update_wm_state_property(win, cw);
@@ -5624,6 +5738,7 @@ void WindowManager::begin_window_move(xcb_window_t win, int16_t root_x, int16_t 
     raise_client(win);
     focus_window(win);
     raise_docks();
+    cw.snapped = false;
 
     if (cw.maximized) {
         const Rect mon_wa = workarea_for_monitor(monitor_for_point(monitors_, root_x, root_y));
@@ -5688,6 +5803,7 @@ void WindowManager::begin_window_resize(xcb_window_t win, int16_t root_x, int16_
     raise_client(win);
     focus_window(win);
     raise_docks();
+    cw.snapped = false;
 
     if (cw.maximized) {
         cw.maximized = false;
@@ -5870,6 +5986,443 @@ void WindowManager::snap_window(xcb_window_t win, bool left_half) {
     update_wm_state_property(win, cw);
     raise_docks();
     configure_client_rect(win, target, border_width());
+}
+
+namespace {
+
+constexpr uint16_t kSnapPickerW = 264;
+constexpr uint16_t kSnapPickerH = 148;
+
+struct SnapPickerZoneBox {
+    int zone_id;
+    int x;
+    int y;
+    int w;
+    int h;
+    const char* label;
+};
+
+constexpr std::array<SnapPickerZoneBox, 11> kSnapPickerZones = {{
+    // 1. 50 / 50 Split
+    {0,  12,  24, 55, 52, "Left 50%"},
+    {1,  71,  24, 55, 52, "Right 50%"},
+    // 2. 60 / 40 Coding
+    {2, 138,  24, 66, 52, "Left 60%"},
+    {3, 208,  24, 44, 52, "Right 40%"},
+    // 3. Thirds
+    {4,  12,  86, 35, 52, "Left Third"},
+    {5,  51,  86, 36, 52, "Center Third"},
+    {6,  91,  86, 35, 52, "Right Third"},
+    // 4. Quad Grid
+    {7, 138,  86, 55, 24, "Top-Left"},
+    {8, 197,  86, 55, 24, "Top-Right"},
+    {9, 138, 114, 55, 24, "Bottom-Left"},
+    {10, 197, 114, 55, 24, "Bottom-Right"},
+}};
+
+} // namespace
+
+void WindowManager::snap_window_to_zone(xcb_window_t win, int zone_id) {
+    if (zone_id < 0 || zone_id > 10) return;
+    auto it = clients_.find(win);
+    if (it == clients_.end()) return;
+    ClientWindow& cw = it->second;
+
+    if (cw.minimized) {
+        restore_window(win);
+    }
+    window_anims_.erase(win);
+    if (cw.fullscreen) {
+        set_fullscreen(win, false);
+    }
+    if (!cw.maximized && !cw.snapped) {
+        cw.saved_rect = cw.rect;
+    }
+    cw.maximized = false;
+    cw.snapped = true;
+
+    const Rect mon = monitors_.empty() ? Rect{0, 0, screen_width_, screen_height_}
+                                       : monitor_for_rect(monitors_, cw.rect);
+    const Rect wa = strut_workarea_for_monitor(mon);
+    const int bw = static_cast<int>(border_width());
+    constexpr int kGap = 4;
+
+    const int ux0 = static_cast<int>(wa.x) + kGap;
+    const int uy0 = static_cast<int>(wa.y) + kGap;
+    const int uw = std::max(1, static_cast<int>(wa.width) - 2 * kGap);
+    const int uh = std::max(1, static_cast<int>(wa.height) - 2 * kGap);
+
+    int zx = ux0;
+    int zy = uy0;
+    int zw = uw;
+    int zh = uh;
+
+    switch (zone_id) {
+    case 0: { // Left 50%
+        const int w0 = (uw - kGap) / 2;
+        zx = ux0;
+        zw = w0;
+        break;
+    }
+    case 1: { // Right 50%
+        const int w0 = (uw - kGap) / 2;
+        zx = ux0 + w0 + kGap;
+        zw = uw - kGap - w0;
+        break;
+    }
+    case 2: { // Left 60%
+        const int w0 = ((uw - kGap) * 60) / 100;
+        zx = ux0;
+        zw = w0;
+        break;
+    }
+    case 3: { // Right 40%
+        const int w0 = ((uw - kGap) * 60) / 100;
+        zx = ux0 + w0 + kGap;
+        zw = uw - kGap - w0;
+        break;
+    }
+    case 4: { // Left Third
+        const int w0 = (uw - 2 * kGap) / 3;
+        zx = ux0;
+        zw = w0;
+        break;
+    }
+    case 5: { // Center Third
+        const int w0 = (uw - 2 * kGap) / 3;
+        const int w1 = (uw - 2 * kGap) / 3;
+        zx = ux0 + w0 + kGap;
+        zw = w1;
+        break;
+    }
+    case 6: { // Right Third
+        const int w0 = (uw - 2 * kGap) / 3;
+        const int w1 = (uw - 2 * kGap) / 3;
+        zx = ux0 + w0 + kGap + w1 + kGap;
+        zw = uw - 2 * kGap - w0 - w1;
+        break;
+    }
+    case 7: { // Quad Top-Left
+        const int w0 = (uw - kGap) / 2;
+        const int h0 = (uh - kGap) / 2;
+        zx = ux0;
+        zy = uy0;
+        zw = w0;
+        zh = h0;
+        break;
+    }
+    case 8: { // Quad Top-Right
+        const int w0 = (uw - kGap) / 2;
+        const int h0 = (uh - kGap) / 2;
+        zx = ux0 + w0 + kGap;
+        zy = uy0;
+        zw = uw - kGap - w0;
+        zh = h0;
+        break;
+    }
+    case 9: { // Quad Bottom-Left
+        const int w0 = (uw - kGap) / 2;
+        const int h0 = (uh - kGap) / 2;
+        zx = ux0;
+        zy = uy0 + h0 + kGap;
+        zw = w0;
+        zh = uh - kGap - h0;
+        break;
+    }
+    case 10: { // Quad Bottom-Right
+        const int w0 = (uw - kGap) / 2;
+        const int h0 = (uh - kGap) / 2;
+        zx = ux0 + w0 + kGap;
+        zy = uy0 + h0 + kGap;
+        zw = uw - kGap - w0;
+        zh = uh - kGap - h0;
+        break;
+    }
+    default:
+        return;
+    }
+
+    const Rect target{
+        static_cast<int16_t>(zx),
+        static_cast<int16_t>(zy),
+        static_cast<uint16_t>(std::max<int>(kMinClientWidth, zw - 2 * bw)),
+        static_cast<uint16_t>(std::max<int>(kMinClientHeight, zh - 2 * bw))
+    };
+
+    update_wm_state_property(win, cw);
+    configure_client_rect(win, target, border_width());
+    focus_window(win);
+    raise_client(win);
+    raise_docks();
+    xcb_flush(conn_);
+}
+
+int WindowManager::hit_test_snap_picker_zone(int16_t x, int16_t y) const noexcept {
+    for (const auto& z : kSnapPickerZones) {
+        if (x >= z.x && x < z.x + z.w && y >= z.y && y < z.y + z.h) {
+            return z.zone_id;
+        }
+    }
+    return -1;
+}
+
+void WindowManager::show_snap_picker(xcb_window_t win) {
+    if (!conn_ || !screen_) return;
+    auto it = clients_.find(win);
+    if (it == clients_.end() || !it->second.decorated || it->second.fullscreen ||
+        !it->second.mapped || it->second.minimized) {
+        return;
+    }
+    const ClientWindow& cw = it->second;
+
+    const int close_x = static_cast<int>(cw.rect.width) - kBtnRightPad - kBtnSize;
+    const int max_x = close_x - kBtnGap - kBtnSize;
+    const int bw = static_cast<int>(effective_border_width(cw));
+    const int btn_root_cx = static_cast<int>(cw.rect.x) + bw + max_x + kBtnSize / 2;
+    const int btn_root_bottom = static_cast<int>(cw.rect.y) + bw + kTitlebarHeight;
+
+    const Rect mon = monitors_.empty() ? Rect{0, 0, screen_width_, screen_height_}
+                                       : monitor_for_rect(monitors_, cw.rect);
+    const int min_x = static_cast<int>(mon.x) + 6;
+    const int max_px = std::max(min_x, static_cast<int>(mon.x) + static_cast<int>(mon.width) - static_cast<int>(kSnapPickerW) - 6);
+    const int min_y = static_cast<int>(mon.y) + 6;
+    const int max_py = std::max(min_y, static_cast<int>(mon.y) + static_cast<int>(mon.height) - static_cast<int>(kSnapPickerH) - 6);
+
+    const int16_t px = static_cast<int16_t>(std::clamp(btn_root_cx - static_cast<int>(kSnapPickerW) / 2, min_x, max_px));
+    const int16_t py = static_cast<int16_t>(std::clamp(btn_root_bottom + 4, min_y, max_py));
+
+    compositor_active_ = is_compositor_active(conn_, screen_idx_);
+    const bool want_argb = compositor_active_ && (argb32_visual_ != XCB_NONE);
+    if (snap_picker_win_ != XCB_WINDOW_NONE && ((snap_picker_depth_ == 32) != want_argb)) {
+        destroy_snap_picker();
+    }
+
+    if (snap_picker_win_ == XCB_WINDOW_NONE) {
+        const xcb_visualid_t argb_vis = want_argb ? argb32_visual_ : XCB_NONE;
+        snap_picker_win_ = xcb_generate_id(conn_);
+        const uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE |
+                                 XCB_EVENT_MASK_POINTER_MOTION |
+                                 XCB_EVENT_MASK_BUTTON_PRESS |
+                                 XCB_EVENT_MASK_ENTER_WINDOW |
+                                 XCB_EVENT_MASK_LEAVE_WINDOW;
+        if (argb_vis != XCB_NONE) {
+            snap_picker_depth_ = 32;
+            snap_picker_cmap_ = xcb_generate_id(conn_);
+            xcb_create_colormap(conn_, XCB_COLORMAP_ALLOC_NONE, snap_picker_cmap_, screen_->root, argb_vis);
+            const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL |
+                                  XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK | XCB_CW_COLORMAP;
+            const uint32_t vals[] = {0, 0, 1, ev_mask, snap_picker_cmap_};
+            xcb_create_window(conn_, 32, snap_picker_win_, screen_->root,
+                              px, py, kSnapPickerW, kSnapPickerH, 0,
+                              XCB_WINDOW_CLASS_INPUT_OUTPUT, argb_vis, mask, vals);
+        } else {
+            snap_picker_depth_ = screen_->root_depth;
+            const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL |
+                                  XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK;
+            const uint32_t vals[] = {0x141923, 0x334155, 1, ev_mask};
+            xcb_create_window(conn_, XCB_COPY_FROM_PARENT, snap_picker_win_, screen_->root,
+                              px, py, kSnapPickerW, kSnapPickerH, 0,
+                              XCB_WINDOW_CLASS_INPUT_OUTPUT, screen_->root_visual, mask, vals);
+        }
+        const char* title = "lunar-snap-picker";
+        if (ewmh_initialized_) {
+            xcb_ewmh_set_wm_name(&ewmh_, snap_picker_win_, static_cast<uint32_t>(std::strlen(title)), title);
+            xcb_atom_t wtype = ewmh_._NET_WM_WINDOW_TYPE_POPUP_MENU;
+            xcb_ewmh_set_wm_window_type(&ewmh_, snap_picker_win_, 1, &wtype);
+        }
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, snap_picker_win_,
+                            XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                            static_cast<uint32_t>(std::strlen(title)), title);
+
+        snap_picker_backbuf_ = xcb_generate_id(conn_);
+        xcb_create_pixmap(conn_, snap_picker_depth_, snap_picker_backbuf_, snap_picker_win_,
+                          kSnapPickerW, kSnapPickerH);
+        snap_picker_gc_ = xcb_generate_id(conn_);
+        const uint32_t gc_vals[] = {0};
+        xcb_create_gc(conn_, snap_picker_gc_, snap_picker_backbuf_, XCB_GC_GRAPHICS_EXPOSURES, gc_vals);
+        apply_rounded_shape(conn_, snap_picker_win_, kSnapPickerW, kSnapPickerH, 10);
+    } else {
+        const uint32_t pos[] = {
+            static_cast<uint32_t>(static_cast<int32_t>(px)),
+            static_cast<uint32_t>(static_cast<int32_t>(py))
+        };
+        xcb_configure_window(conn_, snap_picker_win_, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, pos);
+    }
+
+    snap_picker_rect_ = Rect{px, py, kSnapPickerW, kSnapPickerH};
+    snap_picker_target_ = win;
+    snap_picker_hover_zone_ = -1;
+    snap_picker_pointer_inside_ = false;
+    snap_picker_leave_pending_ = false;
+    snap_picker_visible_ = true;
+
+    const uint32_t stack_above = XCB_STACK_MODE_ABOVE;
+    xcb_configure_window(conn_, snap_picker_win_, XCB_CONFIG_WINDOW_STACK_MODE, &stack_above);
+    xcb_map_window(conn_, snap_picker_win_);
+    render_snap_picker();
+
+    if (keysyms_ && !snap_picker_esc_grabbed_) {
+        UniqueMalloc<xcb_keycode_t> codes(xcb_key_symbols_get_keycode(keysyms_, XK_Escape));
+        if (codes) {
+            const std::array<uint16_t, 4> extra_mods = {
+                0,
+                XCB_MOD_MASK_LOCK,
+                numlock_mask_,
+                static_cast<uint16_t>(XCB_MOD_MASK_LOCK | numlock_mask_)
+            };
+            for (int i = 0; codes.get()[i] != XCB_NO_SYMBOL; ++i) {
+                for (uint16_t em : extra_mods) {
+                    xcb_grab_key(conn_, 1, screen_->root, em, codes.get()[i],
+                                 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+                }
+            }
+            snap_picker_esc_grabbed_ = true;
+        }
+    }
+    xcb_flush(conn_);
+}
+
+void WindowManager::hide_snap_picker() {
+    if (snap_picker_esc_grabbed_ && conn_ && screen_ && keysyms_) {
+        UniqueMalloc<xcb_keycode_t> codes(xcb_key_symbols_get_keycode(keysyms_, XK_Escape));
+        if (codes) {
+            const std::array<uint16_t, 4> extra_mods = {
+                0,
+                XCB_MOD_MASK_LOCK,
+                numlock_mask_,
+                static_cast<uint16_t>(XCB_MOD_MASK_LOCK | numlock_mask_)
+            };
+            for (int i = 0; codes.get()[i] != XCB_NO_SYMBOL; ++i) {
+                for (uint16_t em : extra_mods) {
+                    xcb_ungrab_key(conn_, codes.get()[i], screen_->root, em);
+                }
+            }
+        }
+        snap_picker_esc_grabbed_ = false;
+    }
+    if (snap_picker_visible_ && conn_ && snap_picker_win_ != XCB_WINDOW_NONE) {
+        xcb_unmap_window(conn_, snap_picker_win_);
+        xcb_flush(conn_);
+    }
+    snap_picker_visible_ = false;
+    snap_picker_target_ = XCB_WINDOW_NONE;
+    snap_picker_hover_zone_ = -1;
+    snap_picker_pointer_inside_ = false;
+    snap_picker_leave_pending_ = false;
+}
+
+void WindowManager::destroy_snap_picker() {
+    hide_snap_picker();
+    if (!conn_) return;
+    if (snap_picker_gc_ != XCB_NONE) {
+        xcb_free_gc(conn_, snap_picker_gc_);
+        snap_picker_gc_ = XCB_NONE;
+    }
+    if (snap_picker_backbuf_ != XCB_PIXMAP_NONE) {
+        xcb_free_pixmap(conn_, snap_picker_backbuf_);
+        snap_picker_backbuf_ = XCB_PIXMAP_NONE;
+    }
+    if (snap_picker_win_ != XCB_WINDOW_NONE) {
+        xcb_destroy_window(conn_, snap_picker_win_);
+        snap_picker_win_ = XCB_WINDOW_NONE;
+    }
+    if (snap_picker_cmap_ != XCB_NONE) {
+        xcb_free_colormap(conn_, snap_picker_cmap_);
+        snap_picker_cmap_ = XCB_NONE;
+    }
+}
+
+void WindowManager::render_snap_picker() {
+    if (!snap_picker_visible_ || snap_picker_win_ == XCB_WINDOW_NONE ||
+        snap_picker_backbuf_ == XCB_PIXMAP_NONE || snap_picker_gc_ == XCB_NONE) {
+        return;
+    }
+
+    const uint32_t acc = accent_primary_rgb(settings_.accent_color);
+    snap_picker_canvas_.width = kSnapPickerW;
+    snap_picker_canvas_.height = kSnapPickerH;
+    snap_picker_canvas_.pixels.assign(static_cast<size_t>(kSnapPickerW) * kSnapPickerH, 0x141923);
+
+    // Subtle glass header sheen & outer rounded border
+    fill_rect_alpha(snap_picker_canvas_, 0, 0, kSnapPickerW, 20, 0xffffff, 0.035f);
+    stroke_rounded_rect_aa(snap_picker_canvas_, 0.5f, 0.5f,
+                           static_cast<float>(kSnapPickerW - 1),
+                           static_cast<float>(kSnapPickerH - 1),
+                           9.5f, 1.0f, 0x3b475c, 0.90f);
+
+    if (has_title_font_) {
+        const char* hdr = "Snap Layouts";
+        if (snap_picker_hover_zone_ >= 0 &&
+            static_cast<size_t>(snap_picker_hover_zone_) < kSnapPickerZones.size()) {
+            hdr = kSnapPickerZones[static_cast<size_t>(snap_picker_hover_zone_)].label;
+        }
+        title_font_.draw_text(snap_picker_canvas_, 12, 15, hdr, 10,
+                              snap_picker_hover_zone_ >= 0 ? 0xf8fafc : 0x94a3b8);
+    }
+
+    for (const auto& z : kSnapPickerZones) {
+        const bool hovered = (z.zone_id == snap_picker_hover_zone_);
+        const uint32_t fill_col = hovered ? acc : 0x263142;
+        const float fill_alpha = hovered ? 0.88f : 0.92f;
+        const uint32_t stroke_col = hovered ? 0xf8fafc : 0x475569;
+        const float stroke_alpha = hovered ? 0.72f : 0.65f;
+        fill_rounded_rect_aa(snap_picker_canvas_,
+                             static_cast<float>(z.x), static_cast<float>(z.y),
+                             static_cast<float>(z.w), static_cast<float>(z.h),
+                             4.5f, fill_col, fill_alpha);
+        stroke_rounded_rect_aa(snap_picker_canvas_,
+                               static_cast<float>(z.x) + 0.5f, static_cast<float>(z.y) + 0.5f,
+                               static_cast<float>(z.w - 1), static_cast<float>(z.h - 1),
+                               4.0f, 1.0f, stroke_col, stroke_alpha);
+    }
+
+    if (snap_picker_depth_ == 32) {
+        snap_picker_argb_buf_.resize(snap_picker_canvas_.pixels.size());
+        constexpr uint32_t kAlpha = 236u;
+        for (size_t i = 0; i < snap_picker_canvas_.pixels.size(); ++i) {
+            const uint32_t p = snap_picker_canvas_.pixels[i];
+            const uint32_t r = (((p >> 16) & 0xFFu) * kAlpha + 127u) / 255u;
+            const uint32_t g = (((p >> 8) & 0xFFu) * kAlpha + 127u) / 255u;
+            const uint32_t b = ((p & 0xFFu) * kAlpha + 127u) / 255u;
+            snap_picker_argb_buf_[i] = (kAlpha << 24) | (r << 16) | (g << 8) | b;
+        }
+        xcb_put_image(conn_, XCB_IMAGE_FORMAT_Z_PIXMAP, snap_picker_backbuf_, snap_picker_gc_,
+                      kSnapPickerW, kSnapPickerH, 0, 0, 0, 32,
+                      static_cast<uint32_t>(snap_picker_argb_buf_.size() * sizeof(uint32_t)),
+                      reinterpret_cast<const uint8_t*>(snap_picker_argb_buf_.data()));
+    } else {
+        upload_pixels_to_drawable(conn_, screen_, snap_picker_backbuf_, snap_picker_gc_,
+                                  kSnapPickerW, kSnapPickerH, snap_picker_canvas_.pixels);
+    }
+    xcb_copy_area(conn_, snap_picker_backbuf_, snap_picker_win_, snap_picker_gc_,
+                  0, 0, 0, 0, kSnapPickerW, kSnapPickerH);
+}
+
+void WindowManager::tick_snap_picker() {
+    const auto now = std::chrono::steady_clock::now();
+
+    if (max_hover_win_ != XCB_WINDOW_NONE) {
+        if (drag_mode_ != DragMode::None || alt_tab_active_ || !clients_.contains(max_hover_win_)) {
+            max_hover_win_ = XCB_WINDOW_NONE;
+        } else if (!snap_picker_visible_ || snap_picker_target_ != max_hover_win_) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - max_hover_since_).count() >= 260) {
+                show_snap_picker(max_hover_win_);
+            }
+        }
+    }
+
+    if (snap_picker_visible_) {
+        if (!clients_.contains(snap_picker_target_) || drag_mode_ != DragMode::None || alt_tab_active_) {
+            hide_snap_picker();
+            return;
+        }
+        if (snap_picker_leave_pending_ && !snap_picker_pointer_inside_ &&
+            max_hover_win_ != snap_picker_target_) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - snap_picker_leave_since_).count() >= 220) {
+                hide_snap_picker();
+            }
+        }
+    }
 }
 
 void WindowManager::toggle_fullscreen(xcb_window_t win) {

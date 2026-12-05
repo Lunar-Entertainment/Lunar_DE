@@ -48,6 +48,12 @@ struct LunarSettings {
     bool connect_enabled = false;
     int connect_port = 17161;              // 1024..65535
     std::string connect_remote_url;        // optional custom HTTPS/Funnel URL
+    bool adaptive_wallpaper_colors = false;
+    bool adaptive_cursor_sync = false;
+    bool auto_game_mode = true;
+    bool game_mode_pause_live_wallpaper = true;
+    bool game_mode_silence_notifications = true;
+    bool game_mode_pause_compositor = false;
 
     std::string shortcut_terminal = "Super+Return";
     std::string shortcut_run_dialog = "Alt+F2";
@@ -445,6 +451,18 @@ inline LunarSettings load_lunar_settings() {
                 s.connect_port = detail::parse_int_val(v, s.connect_port, 1024, 65535);
             } else if (k == "connect_remote_url") {
                 s.connect_remote_url = v;
+            } else if (k == "adaptive_wallpaper_colors") {
+                s.adaptive_wallpaper_colors = detail::parse_bool_val(v, s.adaptive_wallpaper_colors);
+            } else if (k == "adaptive_cursor_sync") {
+                s.adaptive_cursor_sync = detail::parse_bool_val(v, s.adaptive_cursor_sync);
+            } else if (k == "auto_game_mode") {
+                s.auto_game_mode = detail::parse_bool_val(v, s.auto_game_mode);
+            } else if (k == "game_mode_pause_live_wallpaper") {
+                s.game_mode_pause_live_wallpaper = detail::parse_bool_val(v, s.game_mode_pause_live_wallpaper);
+            } else if (k == "game_mode_silence_notifications") {
+                s.game_mode_silence_notifications = detail::parse_bool_val(v, s.game_mode_silence_notifications);
+            } else if (k == "game_mode_pause_compositor") {
+                s.game_mode_pause_compositor = detail::parse_bool_val(v, s.game_mode_pause_compositor);
             } else {
                 for (const auto& sf : kShortcutFields) {
                     if (k == sf.ini_key) {
@@ -528,7 +546,16 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
             << "cursor_size=" << s.cursor_size << '\n'
             << "connect_enabled=" << (s.connect_enabled ? "true" : "false") << '\n'
             << "connect_port=" << s.connect_port << '\n'
-            << "connect_remote_url=" << s.connect_remote_url << '\n';
+            << "connect_remote_url=" << s.connect_remote_url << '\n'
+            << "adaptive_wallpaper_colors=" << (s.adaptive_wallpaper_colors ? "true" : "false") << '\n'
+            << "adaptive_cursor_sync=" << (s.adaptive_cursor_sync ? "true" : "false") << '\n'
+            << "auto_game_mode=" << (s.auto_game_mode ? "true" : "false") << '\n'
+            << "game_mode_pause_live_wallpaper="
+            << (s.game_mode_pause_live_wallpaper ? "true" : "false") << '\n'
+            << "game_mode_silence_notifications="
+            << (s.game_mode_silence_notifications ? "true" : "false") << '\n'
+            << "game_mode_pause_compositor="
+            << (s.game_mode_pause_compositor ? "true" : "false") << '\n';
         for (const auto& sf : kShortcutFields) {
             out << sf.ini_key << '=' << s.*(sf.member) << '\n';
         }

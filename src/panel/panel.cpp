@@ -45,6 +45,8 @@ constexpr int kGridTopY = 104;
 constexpr int kCellW = 166;
 constexpr int kCellH = 92;
 constexpr int kIconSize = 40;
+constexpr int kPaletteRowH = 34;
+constexpr int kMaxPaletteItems = 5;
 
 // Quick Settings layout constants
 constexpr uint16_t kQuickW = 328;
@@ -66,6 +68,14 @@ constexpr int kTileX1 = 16;
 constexpr int kTileX2 = 170;
 constexpr int kMediaCardY = 282;
 constexpr int kMediaCardH = 72;
+constexpr int kMaxMixerStreams = 5;
+constexpr int kMixerHeaderY = kMediaCardY + kMediaCardH + 10;
+constexpr int kMixerRowStartY = kMixerHeaderY + 22;
+constexpr int kMixerRowH = 42;
+constexpr int kMixerMuteX = kQsPad + 8;
+constexpr int kMixerMuteW = 22;
+constexpr int kMixerSliderX = kQsPad + 36;
+constexpr int kMixerSliderW = kQuickW - 2 * kQsPad - 48;
 
 // Power Menu layout constants
 constexpr uint16_t kPowerMenuW = 296;
@@ -248,6 +258,298 @@ bool try_eval_math_expr(const std::string& raw, std::string& out_formatted) {
         out_formatted = buf;
     }
     return true;
+}
+
+std::string format_unit_number(double val) {
+    if (std::fabs(val) < 1e14 && std::fabs(val - std::llround(val)) < 1e-6) {
+        return std::to_string(std::llround(val));
+    }
+    char buf[64]{};
+    if (std::fabs(val) >= 0.01 && std::fabs(val) < 1e9) {
+        std::snprintf(buf, sizeof(buf), "%.2f", val);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.4g", val);
+    }
+    std::string out(buf);
+    if (out.find('.') != std::string::npos && out.find('e') == std::string::npos &&
+        out.find('E') == std::string::npos) {
+        while (!out.empty() && out.back() == '0') out.pop_back();
+        if (!out.empty() && out.back() == '.') out.pop_back();
+    }
+    return out;
+}
+
+bool try_eval_unit_conversion(const std::string& raw, std::string& out_title, std::string& out_copy) {
+    std::string s = raw;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= s.size()) return false;
+
+    const size_t num_start = i;
+    if (s[i] == '+' || s[i] == '-') ++i;
+    bool has_digit = false;
+    bool has_dot = false;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (std::isdigit(c)) { has_digit = true; ++i; }
+        else if (c == '.' && !has_dot) { has_dot = true; ++i; }
+        else break;
+    }
+    if (!has_digit) return false;
+    const double val = std::strtod(s.substr(num_start, i - num_start).c_str(), nullptr);
+    if (!std::isfinite(val)) return false;
+
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    const size_t u1_start = i;
+    while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == u1_start) return false;
+    std::string u1 = s.substr(u1_start, i - u1_start);
+
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    const size_t kw_start = i;
+    while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+    const std::string kw = s.substr(kw_start, i - kw_start);
+    if (kw != "to" && kw != "in") return false;
+
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    const size_t u2_start = i;
+    while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == u2_start) return false;
+    std::string u2 = s.substr(u2_start, i - u2_start);
+
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i != s.size()) return false;
+
+    auto norm = [](const std::string& u) -> std::string {
+        if (u == "kms") return "km";
+        if (u == "mile" || u == "miles") return "mi";
+        if (u == "meter" || u == "meters") return "m";
+        if (u == "foot" || u == "feet") return "ft";
+        if (u == "inch" || u == "inches") return "in";
+        if (u == "kgs") return "kg";
+        if (u == "lbs" || u == "pound" || u == "pounds") return "lb";
+        if (u == "celsius" || u == "degc") return "c";
+        if (u == "fahrenheit" || u == "degf") return "f";
+        if (u == "degree" || u == "degrees") return "deg";
+        if (u == "radian" || u == "radians") return "rad";
+        return u;
+    };
+    u1 = norm(u1);
+    u2 = norm(u2);
+
+    double res = 0.0;
+    bool matched = true;
+    constexpr double kPi = 3.14159265358979323846;
+    if (u1 == "km" && u2 == "mi") res = val * 0.621371192;
+    else if (u1 == "mi" && u2 == "km") res = val * 1.609344;
+    else if (u1 == "m" && u2 == "ft") res = val * 3.280839895;
+    else if (u1 == "ft" && u2 == "m") res = val * 0.3048;
+    else if (u1 == "cm" && u2 == "in") res = val * 0.393700787;
+    else if (u1 == "in" && u2 == "cm") res = val * 2.54;
+    else if (u1 == "kg" && u2 == "lb") res = val * 2.204622622;
+    else if (u1 == "lb" && u2 == "kg") res = val * 0.45359237;
+    else if (u1 == "c" && u2 == "f") res = val * 9.0 / 5.0 + 32.0;
+    else if (u1 == "f" && u2 == "c") res = (val - 32.0) * 5.0 / 9.0;
+    else if (u1 == "gb" && u2 == "mb") res = val * 1024.0;
+    else if (u1 == "mb" && u2 == "gb") res = val / 1024.0;
+    else if (u1 == "px" && u2 == "rem") res = val / 16.0;
+    else if (u1 == "rem" && u2 == "px") res = val * 16.0;
+    else if (u1 == "deg" && u2 == "rad") res = val * kPi / 180.0;
+    else if (u1 == "rad" && u2 == "deg") res = val * 180.0 / kPi;
+    else matched = false;
+
+    if (!matched || !std::isfinite(res)) return false;
+
+    const std::string src_num = format_unit_number(val);
+    const std::string dst_num = format_unit_number(res);
+    out_copy = dst_num + " " + u2;
+    out_title = src_num + " " + u1 + " = " + out_copy;
+    return true;
+}
+
+struct PaletteEmoji {
+    const char* emoji;
+    const char* name;
+    const char* keywords;
+};
+
+constexpr std::array<PaletteEmoji, 36> kPaletteEmojis = {{
+    {"🔥", "fire", "hot flame lit"},
+    {"🚀", "rocket", "launch ship space"},
+    {"✅", "check", "done yes ok"},
+    {"🌙", "moon", "lunar night crescent"},
+    {"🎮", "game", "gaming controller play"},
+    {"💻", "code", "laptop dev computer"},
+    {"❤️", "heart", "love red like"},
+    {"😂", "joy", "laugh funny lol"},
+    {"👍", "thumbsup", "like good yes"},
+    {"✨", "sparkles", "magic shine stars"},
+    {"🎉", "party", "celebrate tada"},
+    {"⚡", "zap", "lightning fast bolt"},
+    {"🐛", "bug", "issue debug insect"},
+    {"🧠", "brain", "smart think ai"},
+    {"🎵", "music", "song note audio"},
+    {"⭐", "star", "favorite gold"},
+    {"💡", "bulb", "idea tip light"},
+    {"🔒", "lock", "secure private"},
+    {"🔑", "key", "password unlock"},
+    {"📁", "folder", "files directory"},
+    {"📌", "pin", "tack bookmark"},
+    {"🔔", "bell", "notify alert"},
+    {"⚠️", "warn", "warning caution"},
+    {"❌", "cross", "no error cancel"},
+    {"💬", "chat", "message comment"},
+    {"📸", "camera", "photo screenshot"},
+    {"🎧", "headphones", "audio sound"},
+    {"🖥️", "desktop", "monitor screen"},
+    {"☕", "coffee", "cafe drink"},
+    {"🍕", "pizza", "food slice"},
+    {"🌈", "rainbow", "color pride"},
+    {"☀️", "sun", "day bright"},
+    {"❄️", "snow", "cold frost ice"},
+    {"👀", "eyes", "look watch see"},
+    {"🙌", "hands", "hooray praise"},
+    {"💯", "hundred", "perfect 100"},
+}};
+
+constexpr std::array<const char*, 8> kLunarCursorThemes = {
+    "Lunar-Midnight",
+    "Lunar-Frost",
+    "Lunar-Cyber",
+    "Lunar-Aurora",
+    "Lunar-Emerald",
+    "Lunar-Solar",
+    "Lunar-Crimson",
+    "Lunar-Glass",
+};
+
+int fuzzy_match_score(const std::string& hay_lower, const std::string& needle_lower) {
+    if (needle_lower.empty() || hay_lower.empty()) return 0;
+    if (hay_lower == needle_lower) return 100;
+    if (hay_lower.rfind(needle_lower, 0) == 0) return 80;
+    if (hay_lower.find(needle_lower) != std::string::npos) return 60;
+    size_t ni = 0;
+    for (char c : hay_lower) {
+        if (c == needle_lower[ni]) {
+            ++ni;
+            if (ni == needle_lower.size()) return 30;
+        }
+    }
+    return 0;
+}
+
+std::filesystem::path lunar_config_dir_path() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) return std::filesystem::path(xdg) / "lunar-de";
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::filesystem::path(home) / ".config" / "lunar-de";
+    return {};
+}
+
+std::vector<std::string> load_workspace_profile_names() {
+    std::vector<std::string> names = {"Coding", "Gaming"};
+    const std::filesystem::path p = lunar_config_dir_path() / "workspace_profiles.json";
+    std::ifstream in(p);
+    if (!in.is_open()) return names;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto add_unique = [&](const std::string& n) {
+        if (n.empty()) return;
+        for (const auto& ex : names) {
+            if (ex == n) return;
+        }
+        names.push_back(n);
+    };
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        const size_t q1 = content.find('"', pos);
+        if (q1 == std::string::npos) break;
+        const size_t q2 = content.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        const std::string key = content.substr(q1 + 1, q2 - q1 - 1);
+        size_t after = q2 + 1;
+        while (after < content.size() && std::isspace(static_cast<unsigned char>(content[after]))) ++after;
+        if (after < content.size() && content[after] == ':') {
+            ++after;
+            while (after < content.size() && std::isspace(static_cast<unsigned char>(content[after]))) ++after;
+            if (key == "name" && after < content.size() && content[after] == '"') {
+                const size_t v2 = content.find('"', after + 1);
+                if (v2 != std::string::npos) {
+                    add_unique(content.substr(after + 1, v2 - after - 1));
+                    pos = v2 + 1;
+                    continue;
+                }
+            } else if (after < content.size() && content[after] == '{' &&
+                       key != "profiles" && key != "workspaces" && key != "apps" && key != "windows") {
+                add_unique(key);
+            }
+        }
+        pos = q2 + 1;
+    }
+    return names;
+}
+
+std::vector<std::pair<std::string, std::string>> load_window_scripts_list() {
+    std::vector<std::pair<std::string, std::string>> out;
+    const std::filesystem::path p = lunar_config_dir_path() / "window_scripts.json";
+    std::ifstream in(p);
+    if (!in.is_open()) return out;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    auto extract_str_field = [&](size_t start, size_t end, const char* field) -> std::string {
+        const std::string pat = std::string("\"") + field + "\"";
+        size_t f = content.find(pat, start);
+        if (f == std::string::npos || f >= end) return {};
+        f += pat.size();
+        while (f < end && (std::isspace(static_cast<unsigned char>(content[f])) || content[f] == ':')) ++f;
+        if (f >= end || content[f] != '"') return {};
+        const size_t close = content.find('"', f + 1);
+        if (close == std::string::npos || close > end) return {};
+        return content.substr(f + 1, close - f - 1);
+    };
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        const size_t obj_start = content.find('{', pos);
+        if (obj_start == std::string::npos) break;
+        int depth = 0;
+        size_t obj_end = obj_start;
+        bool has_nested = false;
+        for (size_t j = obj_start; j < content.size(); ++j) {
+            if (content[j] == '{') {
+                ++depth;
+                if (depth > 1) has_nested = true;
+            } else if (content[j] == '}') {
+                --depth;
+                if (depth == 0) { obj_end = j; break; }
+            }
+        }
+        if (obj_end > obj_start && !has_nested) {
+            std::string id = extract_str_field(obj_start, obj_end, "id");
+            std::string name = extract_str_field(obj_start, obj_end, "name");
+            if (id.empty() && obj_start > 2) {
+                size_t k = obj_start;
+                while (k > 0 && (std::isspace(static_cast<unsigned char>(content[k - 1])) || content[k - 1] == ':')) --k;
+                if (k > 0 && content[k - 1] == '"') {
+                    const size_t kq1 = content.rfind('"', k - 2);
+                    if (kq1 != std::string::npos) {
+                        id = content.substr(kq1 + 1, (k - 1) - (kq1 + 1));
+                    }
+                }
+            }
+            if (!id.empty() || !name.empty()) {
+                if (id.empty()) id = name;
+                if (name.empty()) name = id;
+                out.emplace_back(std::move(id), std::move(name));
+            }
+            pos = obj_end + 1;
+        } else {
+            pos = obj_start + 1;
+        }
+    }
+    return out;
 }
 
 std::string url_encode_query(const std::string& s) {
@@ -1058,18 +1360,30 @@ int Panel::run() {
         }
         if (quick_async_ && quick_async_->ready.exchange(false, std::memory_order_acq_rel)) {
             QuickStatus next_qs;
+            std::vector<AppAudioStream> next_streams;
             uint64_t rgen = 0;
             {
                 std::lock_guard<std::mutex> lk(quick_async_->mtx);
                 next_qs = quick_async_->result;
+                next_streams = quick_async_->streams;
                 rgen = quick_async_->result_gen;
             }
-            if (!dragging_volume_ && rgen == quick_async_->gen.load(std::memory_order_acquire)) {
+            if (!dragging_volume_ && dragging_app_stream_idx_ < 0 &&
+                rgen == quick_async_->gen.load(std::memory_order_acquire)) {
                 quick_status_ = std::move(next_qs);
+                app_audio_streams_ = std::move(next_streams);
                 if (popup_kind_ == PopupKind::QuickSettings) {
+                    resize_quick_settings_for_mixer();
                     popup_dirty_ = true;
                 }
             }
+        }
+        if (popup_kind_ == PopupKind::QuickSettings && !dragging_volume_ &&
+            dragging_app_stream_idx_ < 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                tick_now - last_qs_mixer_refresh_).count() >= 2000) {
+            last_qs_mixer_refresh_ = tick_now;
+            refresh_quick_status();
         }
         if (wallpaper_cycle_) {
             const int interval = std::max(5, settings_.wallpaper_cycle_seconds);
@@ -1582,6 +1896,15 @@ void Panel::on_button_release(const xcb_button_release_event_t* ev) {
             set_system_volume(final_pct);
         }
     }
+    if (dragging_app_stream_idx_ >= 0) {
+        const size_t idx = static_cast<size_t>(dragging_app_stream_idx_);
+        dragging_app_stream_idx_ = -1;
+        if (pending_drag_app_vol_ >= 0) {
+            const int final_pct = pending_drag_app_vol_;
+            pending_drag_app_vol_ = -1;
+            set_app_stream_volume(idx, final_pct);
+        }
+    }
     if (task_drag_kind_ == TaskDragKind::None) return;
 
     xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
@@ -1750,6 +2073,26 @@ void Panel::on_motion_notify(const xcb_motion_notify_event_t* ev) {
                 pending_drag_volume_ = -1;
             } else {
                 pending_drag_volume_ = pct;
+            }
+            popup_dirty_ = true;
+        }
+    }
+    if (popup_kind_ == PopupKind::QuickSettings && dragging_app_stream_idx_ >= 0 &&
+        static_cast<size_t>(dragging_app_stream_idx_) < app_audio_streams_.size()) {
+        const size_t idx = static_cast<size_t>(dragging_app_stream_idx_);
+        const int pct = std::clamp(
+            ((ev->event_x - kMixerSliderX) * 100) / std::max(1, kMixerSliderW), 0, 100);
+        if (pct != app_audio_streams_[idx].volume) {
+            app_audio_streams_[idx].volume = pct;
+            if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - last_app_vol_apply_time_).count() >= 50) {
+                set_app_stream_volume(idx, pct);
+                last_app_vol_apply_time_ = now;
+                pending_drag_app_vol_ = -1;
+            } else {
+                pending_drag_app_vol_ = pct;
             }
             popup_dirty_ = true;
         }
@@ -1945,6 +2288,11 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
         return;
     }
 
+    const int pal_count = std::min<int>(static_cast<int>(palette_items_.size()), kMaxPaletteItems);
+    const int pal_section_h = (pal_count > 0) ? (pal_count * kPaletteRowH + 10) : 0;
+    const int grid_top_y = kGridTopY + pal_section_h;
+    const int vis_app_rows = std::max(1, (static_cast<int>(popup_h_) - 38 - grid_top_y) / kCellH);
+
     if (ks == XK_BackSpace) {
         if (!search_query_.empty()) {
             search_query_.pop_back();
@@ -1952,6 +2300,11 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
             popup_dirty_ = true;
         }
     } else if (ks == XK_Return || ks == XK_KP_Enter) {
+        if (selected_palette_pos_ >= 0 && selected_palette_pos_ < pal_count) {
+            const PaletteItem item = palette_items_[selected_palette_pos_];
+            execute_palette_item(item);
+            return;
+        }
         if (selected_app_pos_ >= 0 &&
             static_cast<size_t>(selected_app_pos_) < filtered_app_indices_.size()) {
             const DesktopApp app = app_registry_.apps()[filtered_app_indices_[selected_app_pos_]];
@@ -1964,50 +2317,74 @@ void Panel::on_key_press(const xcb_key_press_event_t* ev) {
         }
     } else if (ks == XK_Page_Down || ks == XK_Next) {
         const int total_rows = static_cast<int>((filtered_app_indices_.size() + kAppCols - 1) / kAppCols);
-        const int max_scroll = std::max(0, total_rows - kAppVisibleRows);
+        const int max_scroll = std::max(0, total_rows - vis_app_rows);
         app_scroll_row_ = std::min(max_scroll, app_scroll_row_ + 1);
+        selected_palette_pos_ = -1;
         selected_app_pos_ = std::min(static_cast<int>(filtered_app_indices_.size()) - 1,
                                      std::max(0, app_scroll_row_ * kAppCols));
         popup_dirty_ = true;
         return;
     } else if (ks == XK_Page_Up || ks == XK_Prior) {
         app_scroll_row_ = std::max(0, app_scroll_row_ - 1);
+        selected_palette_pos_ = -1;
         selected_app_pos_ = std::max(0, app_scroll_row_ * kAppCols);
         popup_dirty_ = true;
         return;
     } else if (ks == XK_Right) {
-        if (selected_app_pos_ + 1 < static_cast<int>(filtered_app_indices_.size())) {
+        if (selected_palette_pos_ < 0 &&
+            selected_app_pos_ + 1 < static_cast<int>(filtered_app_indices_.size())) {
             ++selected_app_pos_;
             popup_dirty_ = true;
         }
     } else if (ks == XK_Left) {
-        if (selected_app_pos_ > 0) {
+        if (selected_palette_pos_ < 0 && selected_app_pos_ > 0) {
             --selected_app_pos_;
             popup_dirty_ = true;
         }
     } else if (ks == XK_Down) {
-        if (selected_app_pos_ + kAppCols < static_cast<int>(filtered_app_indices_.size())) {
+        if (selected_palette_pos_ >= 0) {
+            if (selected_palette_pos_ + 1 < pal_count) {
+                ++selected_palette_pos_;
+                popup_dirty_ = true;
+            } else if (!filtered_app_indices_.empty()) {
+                selected_palette_pos_ = -1;
+                selected_app_pos_ = 0;
+                app_scroll_row_ = 0;
+                popup_dirty_ = true;
+            }
+        } else if (selected_app_pos_ + kAppCols < static_cast<int>(filtered_app_indices_.size())) {
             selected_app_pos_ += kAppCols;
             popup_dirty_ = true;
         }
     } else if (ks == XK_Up) {
-        if (selected_app_pos_ - kAppCols >= 0) {
+        if (selected_palette_pos_ >= 0) {
+            if (selected_palette_pos_ > 0) {
+                --selected_palette_pos_;
+                popup_dirty_ = true;
+            }
+        } else if (selected_app_pos_ - kAppCols >= 0) {
             selected_app_pos_ -= kAppCols;
+            popup_dirty_ = true;
+        } else if (pal_count > 0) {
+            selected_app_pos_ = -1;
+            selected_palette_pos_ = pal_count - 1;
             popup_dirty_ = true;
         }
     } else if (!(ev->state & (XCB_MOD_MASK_1 | XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_4)) &&
                ks >= 0x20 && ks <= 0x7E) {
-        if (search_query_.size() < 40) {
+        if (search_query_.size() < 64) {
             search_query_.push_back(static_cast<char>(ks));
             update_filtered_apps();
             popup_dirty_ = true;
         }
     }
 
-    const int sel_row = selected_app_pos_ / kAppCols;
-    if (sel_row < app_scroll_row_) app_scroll_row_ = sel_row;
-    if (sel_row >= app_scroll_row_ + kAppVisibleRows) {
-        app_scroll_row_ = sel_row - kAppVisibleRows + 1;
+    if (selected_app_pos_ >= 0) {
+        const int sel_row = selected_app_pos_ / kAppCols;
+        if (sel_row < app_scroll_row_) app_scroll_row_ = sel_row;
+        if (sel_row >= app_scroll_row_ + vis_app_rows) {
+            app_scroll_row_ = sel_row - vis_app_rows + 1;
+        }
     }
 }
 
@@ -2352,9 +2729,17 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
             }
             return 0;
         }
-        if (y >= kGridTopY && y < kGridTopY + kAppVisibleRows * kCellH &&
+        const int pal_count = std::min<int>(static_cast<int>(palette_items_.size()), kMaxPaletteItems);
+        if (pal_count > 0 && x >= kAppPadX && x <= popup_w_ - kAppPadX &&
+            y >= kGridTopY && y < kGridTopY + pal_count * kPaletteRowH) {
+            return 500 + (y - kGridTopY) / kPaletteRowH;
+        }
+        const int pal_section_h = (pal_count > 0) ? (pal_count * kPaletteRowH + 10) : 0;
+        const int grid_top_y = kGridTopY + pal_section_h;
+        const int vis_app_rows = std::max(1, (static_cast<int>(popup_h_) - 38 - grid_top_y) / kCellH);
+        if (y >= grid_top_y && y < grid_top_y + vis_app_rows * kCellH &&
             x >= kAppPadX && x < kAppPadX + kAppCols * kCellW) {
-            return 300 + ((y - kGridTopY) / kCellH) * kAppCols + ((x - kAppPadX) / kCellW);
+            return 300 + ((y - grid_top_y) / kCellH) * kAppCols + ((x - kAppPadX) / kCellW);
         }
         if (y >= popup_h_ - 28 && x >= popup_w_ - kAppPadX - 104) {
             return 400;
@@ -2441,6 +2826,12 @@ int Panel::compute_popup_hover_id(int16_t x, int16_t y) const {
             if (x >= popup_w_ - 114 && x < popup_w_ - 82) return 30;
             if (x >= popup_w_ - 82 && x < popup_w_ - 48) return 31;
             if (x >= popup_w_ - 48 && x <= popup_w_ - 16) return 32;
+        }
+        const int vis_streams = std::min<int>(static_cast<int>(app_audio_streams_.size()), kMaxMixerStreams);
+        if (vis_streams > 0 && y >= kMixerRowStartY && y < kMixerRowStartY + vis_streams * kMixerRowH) {
+            const int row = (y - kMixerRowStartY) / kMixerRowH;
+            if (x >= kMixerMuteX && x <= kMixerMuteX + kMixerMuteW) return 100 + row * 2;
+            if (x >= kMixerSliderX - 4 && x <= kMixerSliderX + kMixerSliderW + 4) return 101 + row * 2;
         }
         return 0;
     }
@@ -2576,6 +2967,8 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
     last_popup_hover_id_ = -1;
     dragging_volume_ = false;
     pending_drag_volume_ = -1;
+    dragging_app_stream_idx_ = -1;
+    pending_drag_app_vol_ = -1;
     gnome_opening_anim_ = false;
     gnome_open_progress_ = 1.0f;
     gnome_page_anim_offset_ = 0.0f;
@@ -2622,11 +3015,15 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
         set_popup_wm_name("lunar-app-overview");
     } else if (kind == PopupKind::QuickSettings) {
         popup_w_ = kQuickW;
-        popup_h_ = kQuickH;
+        const int vis_streams = std::min<int>(static_cast<int>(app_audio_streams_.size()), kMaxMixerStreams);
+        const int extra_mixer_h = (vis_streams > 0) ? (26 + vis_streams * kMixerRowH + 8) : 0;
+        const int max_qs_h = std::max<int>(kQuickH, static_cast<int>(screen_height_) - static_cast<int>(height_) - 20);
+        popup_h_ = static_cast<uint16_t>(std::min<int>(kQuickH + extra_mixer_h, max_qs_h));
         px = static_cast<int16_t>(panel_x_ + std::max<int>(8, static_cast<int>(width_) - popup_w_ - 10));
         py = is_bottom
                  ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
                  : static_cast<int16_t>(panel_y_ + height_ + gap_y);
+        last_qs_mixer_refresh_ = std::chrono::steady_clock::now();
         refresh_quick_status();
         set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::ContextMenu) {
@@ -2853,6 +3250,8 @@ void Panel::close_popup() {
     popup_kind_ = PopupKind::None;
     dragging_volume_ = false;
     pending_drag_volume_ = -1;
+    dragging_app_stream_idx_ = -1;
+    pending_drag_app_vol_ = -1;
     popup_kb_grabbed_ = false;
     gnome_opening_anim_ = false;
     notify_slide_anim_ = false;
@@ -2905,7 +3304,306 @@ void Panel::update_filtered_apps() {
     gnome_page_ = 0;
     gnome_prev_page_ = 0;
     gnome_page_anim_offset_ = 0.0f;
-    selected_app_pos_ = filtered_app_indices_.empty() ? -1 : 0;
+    update_palette_items();
+    if (!palette_items_.empty()) {
+        selected_palette_pos_ = 0;
+        selected_app_pos_ = -1;
+    } else {
+        selected_palette_pos_ = -1;
+        selected_app_pos_ = filtered_app_indices_.empty() ? -1 : 0;
+    }
+}
+
+void Panel::update_palette_items() {
+    palette_items_.clear();
+    const std::string q = trim_copy(search_query_);
+    if (q.empty()) return;
+    const std::string ql = to_lower_copy(q);
+
+    auto add_item = [&](PaletteItem item) {
+        if (static_cast<int>(palette_items_.size()) >= kMaxPaletteItems) return;
+        for (const auto& ex : palette_items_) {
+            if (ex.kind == item.kind && ex.title == item.title && ex.payload == item.payload &&
+                ex.window == item.window) {
+                return;
+            }
+        }
+        palette_items_.push_back(std::move(item));
+    };
+
+    // 1. Instant Math Evaluator
+    {
+        std::string math_res;
+        if (try_eval_math_expr(q, math_res)) {
+            add_item(PaletteItem{
+                "calc", "=", "= " + math_res,
+                "Press Enter to copy result", math_res, XCB_WINDOW_NONE
+            });
+        }
+    }
+
+    // 2. Unit Conversion (<num> <unit> to|in <unit>)
+    {
+        std::string conv_title;
+        std::string conv_copy;
+        if (try_eval_unit_conversion(q, conv_title, conv_copy)) {
+            add_item(PaletteItem{
+                "unit", "UNIT", conv_title,
+                "Press Enter to copy (" + conv_copy + ")", conv_copy, XCB_WINDOW_NONE
+            });
+        }
+    }
+
+    // 3. Ask Gemini Live (? <question>)
+    if (q.front() == '?') {
+        const std::string question = trim_copy(q.substr(1));
+        if (!question.empty()) {
+            add_item(PaletteItem{
+                "gemini", "AI", "Ask Gemini Live: \"" + question + "\"",
+                "Send to Gemini Live assistant", question, XCB_WINDOW_NONE
+            });
+        }
+        return;
+    }
+
+    // 4. Emoji Picker (: or emoji <query>)
+    if (q.front() == ':' || ql == "emoji" || ql.rfind("emoji ", 0) == 0) {
+        std::string sub = (q.front() == ':') ? trim_copy(ql.substr(1))
+                                             : (ql.size() > 5 ? trim_copy(ql.substr(5)) : "");
+        for (const auto& e : kPaletteEmojis) {
+            const std::string name_l(e.name);
+            const std::string kw_l(e.keywords);
+            if (sub.empty() || name_l.find(sub) != std::string::npos ||
+                kw_l.find(sub) != std::string::npos) {
+                add_item(PaletteItem{
+                    "emoji", e.emoji, std::string(e.emoji) + "  " + e.name,
+                    "Copy emoji to clipboard", e.emoji, XCB_WINDOW_NONE
+                });
+            }
+        }
+        return;
+    }
+
+    // 5. Clipboard History (clip)
+    if (ql.rfind("clip", 0) == 0 ||
+        (ql.size() >= 3 && std::string("clipboard history").find(ql) != std::string::npos)) {
+        add_item(PaletteItem{
+            "clip", "CLIP", "Clipboard History",
+            "Open Lunar Clipboard Manager (lunar-clip)", "", XCB_WINDOW_NONE
+        });
+    }
+
+    // 6. Cursor Themes (cursor <q>)
+    if (ql == "cursor" || ql.rfind("cursor ", 0) == 0) {
+        const std::string sub = (ql.size() > 6) ? trim_copy(ql.substr(6)) : "";
+        for (const char* theme : kLunarCursorThemes) {
+            const std::string tl = to_lower_copy(theme);
+            if (sub.empty() || tl.find(sub) != std::string::npos) {
+                add_item(PaletteItem{
+                    "cursor", "CURSOR", std::string("Cursor Theme: ") + theme,
+                    std::string("lunar-cursor set ") + theme, theme, XCB_WINDOW_NONE
+                });
+            }
+        }
+    }
+
+    // 7. Pin PiP (pip <q>)
+    if (ql == "pip" || ql.rfind("pip ", 0) == 0) {
+        const std::string sub = (ql.size() > 3) ? trim_copy(ql.substr(3)) : "";
+        for (const auto& t : task_items_) {
+            if (t.window == XCB_WINDOW_NONE) continue;
+            const std::string title_l = to_lower_copy(t.title);
+            const std::string cls_l = to_lower_copy(t.wm_class);
+            if (sub.empty() || fuzzy_match_score(title_l, sub) > 0 || fuzzy_match_score(cls_l, sub) > 0) {
+                const std::string disp = t.title.empty() ? t.wm_class : t.title;
+                add_item(PaletteItem{
+                    "pip", "PIP", "Pin PiP: " + disp,
+                    "Float window in Picture-in-Picture", std::to_string(t.window), t.window
+                });
+            }
+        }
+    }
+
+    // 8. Workspace Profiles (profile <q>)
+    if (ql == "profile" || ql.rfind("profile ", 0) == 0 ||
+        ql == "profiles" || ql.rfind("profiles ", 0) == 0) {
+        const size_t sp = ql.find(' ');
+        const std::string sub = (sp == std::string::npos) ? "" : trim_copy(ql.substr(sp + 1));
+        for (const auto& prof : load_workspace_profile_names()) {
+            const std::string pl = to_lower_copy(prof);
+            if (sub.empty() || pl.find(sub) != std::string::npos) {
+                add_item(PaletteItem{
+                    "profile", "PROF", "Profile: " + prof,
+                    "lunar-profiles apply " + prof, prof, XCB_WINDOW_NONE
+                });
+            }
+        }
+    }
+
+    // 9. Game Mode (gamemode / game mode)
+    if (ql.find("gamemode") != std::string::npos || ql.find("game mode") != std::string::npos ||
+        (ql.size() >= 4 && std::string("gamemode").rfind(ql, 0) == 0)) {
+        add_item(PaletteItem{
+            "gamemode", "GAME", "Toggle Game Mode",
+            "Run lunar-gamemode toggle", "", XCB_WINDOW_NONE
+        });
+    }
+
+    // 10. Color / Accent Sync (sync / color sync)
+    if (ql.rfind("sync", 0) == 0 || ql.find("color sync") != std::string::npos ||
+        ql.find("accent sync") != std::string::npos) {
+        add_item(PaletteItem{
+            "sync", "SYNC", "Sync Accent & Cursor from Wallpaper",
+            "Run lunar-theme-sync sync --cursor", "", XCB_WINDOW_NONE
+        });
+    }
+
+    // 11. Window Scripts (script <q> or matching saved script name)
+    {
+        const bool explicit_script =
+            (ql == "script" || ql.rfind("script ", 0) == 0 ||
+             ql == "scripts" || ql.rfind("scripts ", 0) == 0);
+        const size_t sp = ql.find(' ');
+        const std::string sub = explicit_script
+                                    ? ((sp == std::string::npos) ? "" : trim_copy(ql.substr(sp + 1)))
+                                    : ql;
+        if (explicit_script || ql.size() >= 2) {
+            const auto scripts = load_window_scripts_list();
+            for (const auto& [sid, sname] : scripts) {
+                const std::string id_l = to_lower_copy(sid);
+                const std::string nm_l = to_lower_copy(sname);
+                if ((explicit_script && sub.empty()) ||
+                    id_l.find(sub) != std::string::npos ||
+                    nm_l.find(sub) != std::string::npos) {
+                    add_item(PaletteItem{
+                        "script", "SCRIPT", "Toggle Script: " + sname,
+                        "lunar-scripts toggle " + sid, sid, XCB_WINDOW_NONE
+                    });
+                }
+            }
+        }
+    }
+
+    // 12. Window Jumping (up to 3 fuzzy-matched open windows)
+    {
+        struct WinCandidate {
+            int score = 0;
+            size_t idx = 0;
+        };
+        std::vector<WinCandidate> cands;
+        for (size_t i = 0; i < task_items_.size(); ++i) {
+            const auto& t = task_items_[i];
+            if (t.window == XCB_WINDOW_NONE) continue;
+            const int s1 = fuzzy_match_score(to_lower_copy(t.title), ql);
+            const int s2 = fuzzy_match_score(to_lower_copy(t.wm_class), ql);
+            const int s3 = fuzzy_match_score(to_lower_copy(t.wm_instance), ql);
+            const int best = std::max({s1, s2, s3});
+            if (best > 0) {
+                cands.push_back(WinCandidate{best, i});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const WinCandidate& a, const WinCandidate& b) {
+            return a.score > b.score;
+        });
+        int added_wins = 0;
+        for (const auto& c : cands) {
+            if (added_wins >= 3) break;
+            const auto& t = task_items_[c.idx];
+            uint32_t desk = current_desktop_;
+            if (ewmh_initialized_) {
+                uint32_t dval = 0;
+                if (xcb_ewmh_get_wm_desktop_reply(
+                        &ewmh_, xcb_ewmh_get_wm_desktop(&ewmh_, t.window), &dval, nullptr)) {
+                    desk = dval;
+                }
+            }
+            const std::string ws_label =
+                (desk == 0xFFFFFFFFu) ? "All WS" : ("WS " + std::to_string(desk + 1));
+            const std::string disp = t.title.empty() ? t.wm_class : t.title;
+            add_item(PaletteItem{
+                "window", "WIN", "Jump to: " + disp + " (" + ws_label + ")",
+                t.wm_class.empty() ? "Activate window" : t.wm_class, "", t.window
+            });
+            ++added_wins;
+        }
+    }
+}
+
+void Panel::execute_palette_item(const PaletteItem& item) {
+    if (item.kind == "calc" || item.kind == "unit" || item.kind == "emoji") {
+        close_popup();
+        const std::string cmd =
+            "printf '%s' " + shell_single_quote(item.payload) +
+            " | (xclip -in -selection clipboard >/dev/null 2>&1 || "
+            "xsel --clipboard --input >/dev/null 2>&1)";
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "window") {
+        close_popup();
+        if (item.window != XCB_WINDOW_NONE) {
+            send_activate_window(item.window);
+        }
+        return;
+    }
+    if (item.kind == "gemini") {
+        ensure_gemini_live_daemon_running();
+        send_live_command(("prompt:" + item.payload).c_str());
+        open_popup(PopupKind::GeminiLive);
+        return;
+    }
+    if (item.kind == "clip") {
+        close_popup();
+        const std::string tool = resolve_lunar_tool("lunar-clip");
+        spawn_command(shell_single_quote(tool).c_str());
+        return;
+    }
+    if (item.kind == "cursor") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-cursor")) +
+            " set " + shell_single_quote(item.payload);
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "pip") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-pip")) +
+            " " + shell_single_quote(item.payload);
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "profile") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-profiles")) +
+            " apply " + shell_single_quote(item.payload);
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "gamemode") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-gamemode")) + " toggle";
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "sync") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-theme-sync")) + " sync --cursor";
+        spawn_command(cmd.c_str());
+        return;
+    }
+    if (item.kind == "script") {
+        close_popup();
+        const std::string cmd =
+            shell_single_quote(resolve_lunar_tool("lunar-scripts")) +
+            " toggle " + shell_single_quote(item.payload);
+        spawn_command(cmd.c_str());
+        return;
+    }
 }
 
 void Panel::handle_popup_button_press(const xcb_button_press_event_t* ev) {
@@ -3306,9 +4004,14 @@ void Panel::handle_gnome_app_grid_click(int16_t x, int16_t y, uint8_t button) {
 }
 
 void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
+    const int pal_count = std::min<int>(static_cast<int>(palette_items_.size()), kMaxPaletteItems);
+    const int pal_section_h = (pal_count > 0) ? (pal_count * kPaletteRowH + 10) : 0;
+    const int grid_top_y = kGridTopY + pal_section_h;
+    const int vis_app_rows = std::max(1, (static_cast<int>(popup_h_) - 38 - grid_top_y) / kCellH);
+
     const int total_rows = static_cast<int>(
         (filtered_app_indices_.size() + kAppCols - 1) / kAppCols);
-    const int max_scroll = std::max(0, total_rows - kAppVisibleRows);
+    const int max_scroll = std::max(0, total_rows - vis_app_rows);
 
     if (button == XCB_BUTTON_INDEX_4) {
         app_scroll_row_ = std::max(0, app_scroll_row_ - 1);
@@ -3367,11 +4070,23 @@ void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
         return;
     }
 
+    // Smart Command Palette item hit check
+    if (button == XCB_BUTTON_INDEX_1 && pal_count > 0 &&
+        x >= kAppPadX && x <= popup_w_ - kAppPadX &&
+        y >= kGridTopY && y < kGridTopY + pal_count * kPaletteRowH) {
+        const int idx = (y - kGridTopY) / kPaletteRowH;
+        if (idx >= 0 && idx < pal_count) {
+            const PaletteItem item = palette_items_[idx];
+            execute_palette_item(item);
+            return;
+        }
+    }
+
     // App grid tile hit check
-    if (y >= kGridTopY && x >= kAppPadX && x < kAppPadX + kAppCols * kCellW) {
+    if (y >= grid_top_y && x >= kAppPadX && x < kAppPadX + kAppCols * kCellW) {
         const int col = (x - kAppPadX) / kCellW;
-        const int vis_row = (y - kGridTopY) / kCellH;
-        if (col >= 0 && col < kAppCols && vis_row >= 0 && vis_row < kAppVisibleRows) {
+        const int vis_row = (y - grid_top_y) / kCellH;
+        if (col >= 0 && col < kAppCols && vis_row >= 0 && vis_row < vis_app_rows) {
             const int idx = (app_scroll_row_ + vis_row) * kAppCols + col;
             if (idx >= 0 && static_cast<size_t>(idx) < filtered_app_indices_.size()) {
                 const DesktopApp app = app_registry_.apps()[filtered_app_indices_[idx]];
@@ -3402,12 +4117,18 @@ void Panel::handle_app_menu_click(int16_t x, int16_t y, uint8_t button) {
 }
 
 void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
-    if (button == XCB_BUTTON_INDEX_4) {
-        set_system_volume(std::min(100, quick_status_.volume_pct + 5));
-        return;
-    }
-    if (button == XCB_BUTTON_INDEX_5) {
-        set_system_volume(std::max(0, quick_status_.volume_pct - 5));
+    const int vis_streams = std::min<int>(static_cast<int>(app_audio_streams_.size()), kMaxMixerStreams);
+    if (button == XCB_BUTTON_INDEX_4 || button == XCB_BUTTON_INDEX_5) {
+        const int delta = (button == XCB_BUTTON_INDEX_4) ? 5 : -5;
+        if (vis_streams > 0 && y >= kMixerRowStartY &&
+            y < kMixerRowStartY + vis_streams * kMixerRowH) {
+            const size_t row = static_cast<size_t>((y - kMixerRowStartY) / kMixerRowH);
+            if (row < app_audio_streams_.size()) {
+                set_app_stream_volume(row, std::clamp(app_audio_streams_[row].volume + delta, 0, 100));
+                return;
+            }
+        }
+        set_system_volume(std::clamp(quick_status_.volume_pct + delta, 0, 100));
         return;
     }
     if (button == XCB_BUTTON_INDEX_3) {
@@ -3511,6 +4232,28 @@ void Panel::handle_quick_settings_click(int16_t x, int16_t y, uint8_t button) {
             else spawn_command("playerctl next");
             schedule_media_refresh();
             return;
+        }
+    }
+
+    // Per-App Audio Mixer controls (Mute button + Volume slider)
+    if (vis_streams > 0 && y >= kMixerRowStartY &&
+        y < kMixerRowStartY + vis_streams * kMixerRowH) {
+        const int row = (y - kMixerRowStartY) / kMixerRowH;
+        const int local_y = (y - kMixerRowStartY) % kMixerRowH;
+        if (row >= 0 && static_cast<size_t>(row) < app_audio_streams_.size() && local_y <= 38) {
+            if (x >= kMixerMuteX - 2 && x <= kMixerMuteX + kMixerMuteW + 2) {
+                toggle_app_stream_mute(static_cast<size_t>(row));
+                return;
+            }
+            if (x >= kMixerSliderX - 4 && x <= kMixerSliderX + kMixerSliderW + 4) {
+                dragging_app_stream_idx_ = row;
+                const int pct = std::clamp(
+                    ((x - kMixerSliderX) * 100) / std::max(1, kMixerSliderW), 0, 100);
+                set_app_stream_volume(static_cast<size_t>(row), pct);
+                last_app_vol_apply_time_ = std::chrono::steady_clock::now();
+                pending_drag_app_vol_ = -1;
+                return;
+            }
         }
     }
 }
@@ -3867,9 +4610,75 @@ void Panel::refresh_quick_status() {
             }
         }
 
+        std::vector<AppAudioStream> streams;
+        if (FILE* spipe = popen("timeout 2 pactl list sink-inputs 2>/dev/null", "re")) {
+            AppAudioStream cur;
+            std::string app_name;
+            std::string media_name;
+            auto flush_cur = [&]() {
+                if (cur.index >= 0) {
+                    cur.name = !app_name.empty()
+                                   ? app_name
+                                   : (!media_name.empty() ? media_name
+                                                          : ("App #" + std::to_string(cur.index)));
+                    streams.push_back(std::move(cur));
+                }
+                cur = AppAudioStream{};
+                app_name.clear();
+                media_name.clear();
+            };
+
+            auto extract_quoted = [](const std::string& ln) -> std::string {
+                const size_t q1 = ln.find('"');
+                if (q1 == std::string::npos) return {};
+                const size_t q2 = ln.rfind('"');
+                if (q2 == std::string::npos || q2 <= q1) return {};
+                return ln.substr(q1 + 1, q2 - q1 - 1);
+            };
+
+            char lbuf[512];
+            while (std::fgets(lbuf, sizeof(lbuf), spipe)) {
+                std::string ln(lbuf);
+                while (!ln.empty() && (ln.back() == '\n' || ln.back() == '\r')) ln.pop_back();
+                const std::string tln = trim_copy(ln);
+                if (tln.rfind("Sink Input #", 0) == 0) {
+                    flush_cur();
+                    cur.index = std::atoi(tln.c_str() + 12);
+                    cur.volume = 100;
+                    cur.muted = false;
+                } else if (cur.index >= 0) {
+                    if (tln.rfind("Mute:", 0) == 0) {
+                        cur.muted = (tln.find("yes") != std::string::npos);
+                    } else if (tln.rfind("Volume:", 0) == 0) {
+                        const size_t pct_pos = tln.find('%');
+                        if (pct_pos != std::string::npos && pct_pos > 0) {
+                            size_t dstart = pct_pos;
+                            while (dstart > 0 &&
+                                   std::isdigit(static_cast<unsigned char>(tln[dstart - 1]))) {
+                                --dstart;
+                            }
+                            if (dstart < pct_pos) {
+                                cur.volume = std::clamp(
+                                    std::atoi(tln.substr(dstart, pct_pos - dstart).c_str()), 0, 100);
+                            }
+                        }
+                    } else if (tln.rfind("application.name =", 0) == 0) {
+                        const std::string v = extract_quoted(tln);
+                        if (!v.empty()) app_name = v;
+                    } else if (tln.rfind("media.name =", 0) == 0) {
+                        const std::string v = extract_quoted(tln);
+                        if (!v.empty()) media_name = v;
+                    }
+                }
+            }
+            flush_cur();
+            pclose(spipe);
+        }
+
         {
             std::lock_guard<std::mutex> lk(state->mtx);
             state->result = std::move(qs);
+            state->streams = std::move(streams);
             state->result_gen = req_gen;
         }
         state->ready.store(true, std::memory_order_release);
@@ -3888,6 +4697,71 @@ void Panel::toggle_system_mute() {
     if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
     quick_status_.muted = !quick_status_.muted;
     spawn_argv_detached({"pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle", nullptr});
+}
+
+void Panel::set_app_stream_volume(size_t stream_pos, int pct) {
+    if (stream_pos >= app_audio_streams_.size()) return;
+    if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
+    auto& st = app_audio_streams_[stream_pos];
+    st.volume = std::clamp(pct, 0, 100);
+    const std::string idx_arg = std::to_string(st.index);
+    const std::string pct_arg = std::to_string(st.volume) + "%";
+    spawn_argv_detached({"pactl", "set-sink-input-volume", idx_arg.c_str(), pct_arg.c_str(), nullptr});
+    popup_dirty_ = true;
+}
+
+void Panel::toggle_app_stream_mute(size_t stream_pos) {
+    if (stream_pos >= app_audio_streams_.size()) return;
+    if (quick_async_) quick_async_->gen.fetch_add(1, std::memory_order_acq_rel);
+    auto& st = app_audio_streams_[stream_pos];
+    st.muted = !st.muted;
+    const std::string idx_arg = std::to_string(st.index);
+    spawn_argv_detached({"pactl", "set-sink-input-mute", idx_arg.c_str(), "toggle", nullptr});
+    popup_dirty_ = true;
+}
+
+void Panel::resize_quick_settings_for_mixer() {
+    if (popup_kind_ != PopupKind::QuickSettings || !conn_ || popup_win_ == XCB_WINDOW_NONE) return;
+    const int vis_streams = std::min<int>(static_cast<int>(app_audio_streams_.size()), kMaxMixerStreams);
+    const int extra_mixer_h = (vis_streams > 0) ? (26 + vis_streams * kMixerRowH + 8) : 0;
+    const int max_qs_h = std::max<int>(kQuickH, static_cast<int>(screen_height_) - static_cast<int>(height_) - 20);
+    const uint16_t target_h = static_cast<uint16_t>(std::min<int>(kQuickH + extra_mixer_h, max_qs_h));
+    if (target_h == popup_h_) return;
+
+    popup_h_ = target_h;
+    const bool is_bottom = is_bottom_bar();
+    const int gap_y = is_floating_dock() ? 8 : 6;
+    const int16_t px = static_cast<int16_t>(panel_x_ + std::max<int>(8, static_cast<int>(width_) - popup_w_ - 10));
+    const int16_t py = is_bottom
+                           ? static_cast<int16_t>(panel_y_ - popup_h_ - gap_y)
+                           : static_cast<int16_t>(panel_y_ + height_ + gap_y);
+
+    if (popup_backbuf_ != XCB_PIXMAP_NONE) {
+        xcb_free_pixmap(conn_, popup_backbuf_);
+    }
+    popup_backbuf_ = xcb_generate_id(conn_);
+    xcb_create_pixmap(conn_, popup_depth_, popup_backbuf_, popup_win_, popup_w_, popup_h_);
+    popup_backbuf_w_ = popup_w_;
+    popup_backbuf_h_ = popup_h_;
+    popup_canvas_.width = popup_w_;
+    popup_canvas_.height = popup_h_;
+    popup_canvas_.pixels.assign(static_cast<size_t>(popup_w_) * popup_h_, 0x161a22);
+
+    const uint32_t vals[] = {
+        static_cast<uint32_t>(static_cast<int32_t>(px)),
+        static_cast<uint32_t>(static_cast<int32_t>(py)),
+        popup_w_,
+        popup_h_
+    };
+    xcb_configure_window(conn_, popup_win_,
+                         XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+                             XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
+                         vals);
+    if (!compositor_active_) {
+        apply_rounded_shape(conn_, popup_win_, popup_w_, popup_h_, 12, 0);
+        popup_has_xshape_ = true;
+    }
+    xcb_flush(conn_);
 }
 
 void Panel::toggle_wifi() {
@@ -3991,7 +4865,7 @@ void Panel::draw_app_menu() {
 
     if (search_query_.empty()) {
         f_reg.draw_text(popup_canvas_, kAppPadX + 34, kSearchBoxY + 22,
-                        "Search applications...", 13, 0x9ca3af);
+                        "Search apps, math, units, windows, :emoji, ?ask...", 13, 0x9ca3af);
     } else {
         const std::string q_disp = ellipsize(f_bold, search_query_ + "|", 13, search_w - 110);
         f_bold.draw_text(popup_canvas_, kAppPadX + 34, kSearchBoxY + 22, q_disp, 13, 0xf3f4f6);
@@ -4043,19 +4917,83 @@ void Panel::draw_app_menu() {
         cx += chip_w + 6;
     }
 
-    // 4x4 App Grid
+    // Unified Smart Command Palette top section (when search_query_ has smart hits)
+    const int pal_count = std::min<int>(static_cast<int>(palette_items_.size()), kMaxPaletteItems);
+    const int pal_section_h = (pal_count > 0) ? (pal_count * kPaletteRowH + 10) : 0;
+    const int grid_top_y = kGridTopY + pal_section_h;
+    const int vis_app_rows = std::max(1, (static_cast<int>(popup_h_) - 38 - grid_top_y) / kCellH);
+
+    if (pal_count > 0) {
+        const int row_w = popup_w_ - 2 * kAppPadX;
+        for (int i = 0; i < pal_count; ++i) {
+            const auto& item = palette_items_[i];
+            const int ry = kGridTopY + i * kPaletteRowH;
+            const bool hov = (last_popup_hover_id_ == 500 + i);
+            const bool sel = (selected_palette_pos_ == i);
+            const bool is_math_or_unit = (item.kind == "calc" || item.kind == "unit");
+
+            uint32_t bg = (hov || sel) ? 0x28354b : (is_math_or_unit ? 0x1e2c3e : 0x1e2534);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kAppPadX),
+                                 static_cast<float>(ry + 2),
+                                 static_cast<float>(row_w),
+                                 static_cast<float>(kPaletteRowH - 4),
+                                 8.0f, bg, 1.0f);
+            if (hov || sel || is_math_or_unit) {
+                stroke_rounded_rect_aa(popup_canvas_, static_cast<float>(kAppPadX) + 0.5f,
+                                       static_cast<float>(ry) + 2.5f,
+                                       static_cast<float>(row_w - 1),
+                                       static_cast<float>(kPaletteRowH - 5),
+                                       8.0f, 1.0f, (hov || sel) ? acc : 0x3b82f6,
+                                       (hov || sel) ? 0.90f : 0.45f);
+            }
+
+            uint32_t badge_bg = acc_fill;
+            if (item.kind == "calc" || item.kind == "unit") badge_bg = 0x10b981;
+            else if (item.kind == "window") badge_bg = 0x3b82f6;
+            else if (item.kind == "gemini") badge_bg = 0x8b5cf6;
+            else if (item.kind == "gamemode") badge_bg = 0xf59e0b;
+            else if (item.kind == "sync") badge_bg = 0x06b6d4;
+            else if (item.kind == "script") badge_bg = 0xec4899;
+
+            const int badge_w = std::max(38, f_bold.measure_text(item.badge, 10) + 14);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kAppPadX + 8),
+                                 static_cast<float>(ry + 7),
+                                 static_cast<float>(badge_w), 20.0f, 6.0f, badge_bg, 0.92f);
+            const int bw_txt = f_bold.measure_text(item.badge, 10);
+            f_bold.draw_text(popup_canvas_, kAppPadX + 8 + (badge_w - bw_txt) / 2,
+                             ry + 21, item.badge, 10, 0xffffff);
+
+            const int title_x = kAppPadX + 16 + badge_w;
+            const int sub_w = item.subtitle.empty() ? 0 : std::min(220, f_reg.measure_text(item.subtitle, 10) + 12);
+            const int max_title_w = std::max(80, row_w - (title_x - kAppPadX) - sub_w - 14);
+            f_bold.draw_text(popup_canvas_, title_x, ry + 21,
+                             ellipsize(f_bold, item.title, 12, max_title_w), 12,
+                             is_math_or_unit ? 0x6ee7b7 : 0xf8fafc);
+
+            if (!item.subtitle.empty()) {
+                const std::string sub_el = ellipsize(f_reg, item.subtitle, 10, 210);
+                const int sw = f_reg.measure_text(sub_el, 10);
+                f_reg.draw_text(popup_canvas_, kAppPadX + row_w - 10 - sw, ry + 20,
+                                sub_el, 10, 0x94a3b8);
+            }
+        }
+        fill_rect_alpha(popup_canvas_, kAppPadX, grid_top_y - 5,
+                        popup_w_ - 2 * kAppPadX, 1, 0xffffff, 0.08f);
+    }
+
+    // 4xN App Grid
     int hovered_app_idx = -1;
     const int start_idx = app_scroll_row_ * kAppCols;
-    for (int r = 0; r < kAppVisibleRows; ++r) {
+    for (int r = 0; r < vis_app_rows; ++r) {
         for (int c = 0; c < kAppCols; ++c) {
             const int idx = start_idx + r * kAppCols + c;
             if (idx < 0 || static_cast<size_t>(idx) >= filtered_app_indices_.size()) break;
 
             const int tx = kAppPadX + c * kCellW;
-            const int ty = kGridTopY + r * kCellH;
+            const int ty = grid_top_y + r * kCellH;
             const bool hovered = (popup_hover_x_ >= tx && popup_hover_x_ < tx + kCellW &&
                                   popup_hover_y_ >= ty && popup_hover_y_ < ty + kCellH);
-            const bool selected = (idx == selected_app_pos_);
+            const bool selected = (selected_palette_pos_ < 0 && idx == selected_app_pos_);
             if (hovered) hovered_app_idx = idx;
 
             const DesktopApp& app = app_registry_.apps()[filtered_app_indices_[idx]];
@@ -4112,11 +5050,11 @@ void Panel::draw_app_menu() {
     // Scroll indicator on right edge
     const int total_rows = static_cast<int>(
         (filtered_app_indices_.size() + kAppCols - 1) / kAppCols);
-    if (total_rows > kAppVisibleRows) {
-        const float track_h = static_cast<float>(kAppVisibleRows * kCellH - 12);
-        const float thumb_h = std::max(28.0f, track_h * (static_cast<float>(kAppVisibleRows) / total_rows));
-        const float max_scroll = static_cast<float>(total_rows - kAppVisibleRows);
-        const float thumb_y = static_cast<float>(kGridTopY + 6) +
+    if (total_rows > vis_app_rows) {
+        const float track_h = static_cast<float>(vis_app_rows * kCellH - 12);
+        const float thumb_h = std::max(28.0f, track_h * (static_cast<float>(vis_app_rows) / total_rows));
+        const float max_scroll = static_cast<float>(total_rows - vis_app_rows);
+        const float thumb_y = static_cast<float>(grid_top_y + 6) +
                               (track_h - thumb_h) * (static_cast<float>(app_scroll_row_) / max_scroll);
         fill_rounded_rect_aa(popup_canvas_, static_cast<float>(popup_w_ - 10),
                              thumb_y, 4.0f, thumb_h, 2.0f, 0x64748b, 0.85f);
@@ -4759,6 +5697,67 @@ void Panel::draw_quick_settings() {
         fill_circle_aa(popup_canvas_, next_cx, bcy, 13.0f,
                        last_popup_hover_id_ == 32 ? 0x334155 : 0x262d3b, 1.0f);
         f_bold.draw_text(popup_canvas_, static_cast<int>(next_cx) - 6, static_cast<int>(bcy) + 4, ">>", 10, 0xf1f5f9);
+    }
+
+    // Per-App Audio Mixer section (dynamically expanded when audio streams are active)
+    const int vis_streams = std::min<int>(static_cast<int>(app_audio_streams_.size()), kMaxMixerStreams);
+    if (vis_streams > 0) {
+        fill_rect_alpha(popup_canvas_, kQsPad, kMixerHeaderY,
+                        popup_w_ - 2 * kQsPad, 1, 0xffffff, 0.08f);
+        f_bold.draw_text(popup_canvas_, kQsPad, kMixerHeaderY + 15, "App Mixer", 11, 0x94a3b8);
+
+        for (int i = 0; i < vis_streams; ++i) {
+            const auto& st = app_audio_streams_[i];
+            const int ry = kMixerRowStartY + i * kMixerRowH;
+            if (ry + 38 > static_cast<int>(popup_h_)) break;
+
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kQsPad), static_cast<float>(ry),
+                                 static_cast<float>(popup_w_ - 2 * kQsPad), 36.0f, 9.0f, 0x1e2432, 1.0f);
+
+            // Top line: App name on left, % / Mute readout on right
+            const std::string pct_lbl = st.muted ? "Mute" : (std::to_string(st.volume) + "%");
+            const int pct_w = f_reg.measure_text(pct_lbl, 10);
+            const int max_name_w = std::max(60, popup_w_ - 2 * kQsPad - pct_w - 24);
+            f_bold.draw_text(popup_canvas_, kQsPad + 10, ry + 13,
+                             ellipsize(f_bold, st.name, 11, max_name_w), 11,
+                             st.muted ? 0x94a3b8 : 0xf1f5f9);
+            f_reg.draw_text(popup_canvas_, popup_w_ - kQsPad - 10 - pct_w, ry + 13,
+                            pct_lbl, 10, st.muted ? 0xef4444 : 0xcbd5e1);
+
+            // Bottom line: Mute toggle icon button + interactive volume slider
+            const float cy = static_cast<float>(ry + 26);
+            const bool mute_hov = (last_popup_hover_id_ == 100 + i * 2);
+            const uint32_t ico_col = st.muted ? 0xef4444 : (mute_hov ? acc : 0xcbd5e1);
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 2), cy - 2.5f,
+                                 3.5f, 5.0f, 1.0f, ico_col, 0.95f);
+            draw_line_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 5), cy - 2.0f,
+                         static_cast<float>(kMixerMuteX + 9.5f), cy - 5.0f, 1.4f, ico_col, 0.95f);
+            draw_line_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 9.5f), cy - 5.0f,
+                         static_cast<float>(kMixerMuteX + 9.5f), cy + 5.0f, 1.4f, ico_col, 0.95f);
+            draw_line_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 5), cy + 2.0f,
+                         static_cast<float>(kMixerMuteX + 9.5f), cy + 5.0f, 1.4f, ico_col, 0.95f);
+            if (st.muted) {
+                draw_line_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 12.0f), cy - 3.0f,
+                             static_cast<float>(kMixerMuteX + 16.5f), cy + 3.0f, 1.4f, 0xef4444, 0.95f);
+                draw_line_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 16.5f), cy - 3.0f,
+                             static_cast<float>(kMixerMuteX + 12.0f), cy + 3.0f, 1.4f, 0xef4444, 0.95f);
+            } else {
+                draw_arc_aa(popup_canvas_, static_cast<float>(kMixerMuteX + 10.5f), cy, 3.6f,
+                            -45.0f, 45.0f, 1.3f, ico_col, 0.9f);
+            }
+
+            const float track_y = cy - 2.0f;
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kMixerSliderX), track_y,
+                                 static_cast<float>(kMixerSliderW), 4.0f, 2.0f, 0x374151, 1.0f);
+            const float fw = (static_cast<float>(st.volume) / 100.0f) * kMixerSliderW;
+            fill_rounded_rect_aa(popup_canvas_, static_cast<float>(kMixerSliderX), track_y,
+                                 std::max(4.0f, fw), 4.0f, 2.0f,
+                                 st.muted ? 0x64748b : acc, 1.0f);
+            const bool slider_hov = (last_popup_hover_id_ == 101 + i * 2) ||
+                                    (dragging_app_stream_idx_ == i);
+            fill_circle_aa(popup_canvas_, static_cast<float>(kMixerSliderX) + fw, cy,
+                           slider_hov ? 6.0f : 5.0f, 0xf8fafc, 1.0f);
+        }
     }
 }
 

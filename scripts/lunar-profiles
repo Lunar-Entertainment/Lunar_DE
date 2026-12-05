@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""lunar-profiles — Per-Workspace Layout & App Profile Manager for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+# Built-in starter profiles seeded on first run
+STARTER_PROFILES: dict[str, dict[str, Any]] = {
+    "Coding": {
+        "name": "Coding",
+        "description": "IDE left 60%, Lunar Terminal top-right, Brave bottom-right",
+        "apps": [
+            {
+                "match": ["antigravity", "code", "code-oss", "vscodium"],
+                "cmd": ["antigravity"],
+                "fallback_cmds": [["code"], ["codium"]],
+                "geometry": {"x": 0.0, "y": 0.0, "w": 0.60, "h": 1.0},
+            },
+            {
+                "match": ["lunar-terminal", "kitty", "alacritty", "xterm"],
+                "cmd": ["lunar-terminal"],
+                "fallback_cmds": [["x-terminal-emulator"]],
+                "geometry": {"x": 0.60, "y": 0.0, "w": 0.40, "h": 0.50},
+            },
+            {
+                "match": ["brave-browser", "brave", "chromium", "firefox"],
+                "cmd": ["brave-browser"],
+                "fallback_cmds": [["brave"], ["chromium"], ["firefox"]],
+                "geometry": {"x": 0.60, "y": 0.50, "w": 0.40, "h": 0.50},
+            },
+        ],
+    },
+    "Gaming": {
+        "name": "Gaming",
+        "description": "Steam left 50%, Discord & Sober right 50%",
+        "apps": [
+            {
+                "match": ["steam"],
+                "cmd": ["steam"],
+                "fallback_cmds": [],
+                "geometry": {"x": 0.0, "y": 0.0, "w": 0.50, "h": 1.0},
+            },
+            {
+                "match": ["discord", "vesktop"],
+                "cmd": ["discord"],
+                "fallback_cmds": [["vesktop"]],
+                "geometry": {"x": 0.50, "y": 0.0, "w": 0.50, "h": 0.50},
+            },
+            {
+                "match": ["sober", "org.vinegarhq.sober"],
+                "cmd": ["flatpak", "run", "org.vinegarhq.Sober"],
+                "fallback_cmds": [["sober"]],
+                "geometry": {"x": 0.50, "y": 0.50, "w": 0.50, "h": 0.50},
+            },
+        ],
+    },
+}
+
+PANEL_TOP_MARGIN = 28
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def profiles_db_path() -> Path:
+    return config_dir() / "workspace_profiles.json"
+
+
+def resolve_lunar_win() -> str:
+    here = Path(__file__).resolve().parent / "lunar-win"
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which("lunar-win") or "/usr/bin/lunar-win"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_profiles() -> dict[str, dict[str, Any]]:
+    p = profiles_db_path()
+    if not p.is_file():
+        seeded = json.loads(json.dumps(STARTER_PROFILES))
+        save_profiles(seeded)
+        return seeded
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return json.loads(json.dumps(STARTER_PROFILES))
+
+
+def save_profiles(profiles: dict[str, dict[str, Any]]) -> None:
+    _atomic_write(profiles_db_path(), json.dumps(profiles, indent=2) + "\n")
+
+
+def get_window_list() -> dict[str, Any]:
+    lw = resolve_lunar_win()
+    try:
+        proc = subprocess.run(
+            [lw, "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"current_desktop": 0, "windows": []}
+
+
+def read_proc_cmdline(pid: int) -> list[str]:
+    if pid <= 1:
+        return []
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+        return parts
+    except OSError:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# X11 EWMH Helpers (Screen Size, Switch Workspace, Move/Resize Window)
+# ---------------------------------------------------------------------------
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("l", ctypes.c_long * 5),
+    ]
+
+
+class _X11Helper:
+    def __init__(self) -> None:
+        self.x11 = None
+        self.dpy = None
+        self.root = 0
+        disp = os.environ.get("DISPLAY")
+        if not disp:
+            return
+        try:
+            self.x11 = ctypes.CDLL("libX11.so.6")
+            self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            self.x11.XOpenDisplay.restype = ctypes.c_void_p
+            self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            self.x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+            self.x11.XDefaultScreen.restype = ctypes.c_int
+            self.x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.x11.XDisplayWidth.restype = ctypes.c_int
+            self.x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            self.x11.XDisplayHeight.restype = ctypes.c_int
+            self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            self.x11.XInternAtom.restype = ctypes.c_ulong
+            self.x11.XSendEvent.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p
+            ]
+            self.x11.XSendEvent.restype = ctypes.c_int
+            self.x11.XFlush.argtypes = [ctypes.c_void_p]
+
+            self.dpy = self.x11.XOpenDisplay(disp.encode("utf-8"))
+            if self.dpy:
+                self.root = self.x11.XDefaultRootWindow(self.dpy)
+        except Exception:
+            self.dpy = None
+
+    def close(self) -> None:
+        if self.dpy and self.x11:
+            try:
+                self.x11.XCloseDisplay(self.dpy)
+            except Exception:
+                pass
+            self.dpy = None
+
+    def get_workarea(self) -> tuple[int, int, int, int]:
+        """Return (x, y, width, height) of the usable primary screen workarea."""
+        # Prefer xrandr primary monitor geometry if available
+        if shutil.which("xrandr") and os.environ.get("DISPLAY"):
+            try:
+                out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=2.0)
+                for line in out.splitlines():
+                    if " connected primary " in line or " connected " in line:
+                        for tok in line.split():
+                            if "x" in tok and "+" in tok:
+                                dim, rest = tok.split("+", 1)
+                                ox, oy = rest.split("+", 1)
+                                w, h = dim.split("x", 1)
+                                return (int(ox), int(oy) + PANEL_TOP_MARGIN, int(w), max(200, int(h) - PANEL_TOP_MARGIN))
+            except Exception:
+                pass
+        if self.dpy and self.x11:
+            scr = self.x11.XDefaultScreen(self.dpy)
+            w = self.x11.XDisplayWidth(self.dpy, scr)
+            h = self.x11.XDisplayHeight(self.dpy, scr)
+            if w > 0 and h > 0:
+                return (0, PANEL_TOP_MARGIN, int(w), max(200, int(h) - PANEL_TOP_MARGIN))
+        return (0, PANEL_TOP_MARGIN, 1920, 1080 - PANEL_TOP_MARGIN)
+
+    def _send_root_client_msg(self, win: int, atom_name: bytes, data: list[int]) -> None:
+        if not self.dpy or not self.x11:
+            return
+        atom = self.x11.XInternAtom(self.dpy, atom_name, 0)
+        if not atom:
+            return
+        ev = _XClientMessageEvent()
+        ev.type = 33
+        ev.display = self.dpy
+        ev.window = win
+        ev.message_type = atom
+        ev.format = 32
+        for i, val in enumerate(data[:5]):
+            ev.l[i] = int(val)
+        self.x11.XSendEvent(self.dpy, self.root, 0, 0x00180000, ctypes.byref(ev))
+        self.x11.XFlush(self.dpy)
+
+    def switch_workspace(self, desktop_idx: int) -> None:
+        self._send_root_client_msg(self.root, b"_NET_CURRENT_DESKTOP", [desktop_idx, 0, 0, 0, 0])
+
+    def move_resize_window(self, wid: int, x: int, y: int, w: int, h: int, desktop: int | None = None) -> None:
+        if not self.dpy or not self.x11:
+            return
+        if desktop is not None:
+            self._send_root_client_msg(wid, b"_NET_WM_DESKTOP", [desktop, 2, 0, 0, 0])
+        # Unmaximize first so WM accepts geometry
+        max_h = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0)
+        max_v = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0)
+        self._send_root_client_msg(wid, b"_NET_WM_STATE", [0, max_h, max_v, 2, 0])
+        # _NET_MOVERESIZE_WINDOW flags: NorthWestGravity (1) | x|y|w|h bits (0xF << 8) | pager source (2 << 12)
+        flags = 1 | (0xF << 8) | (2 << 12)
+        self._send_root_client_msg(wid, b"_NET_MOVERESIZE_WINDOW", [flags, x, y, max(100, w), max(100, h)])
+
+
+def _window_matches_app(win: dict[str, Any], app: dict[str, Any]) -> bool:
+    patterns = [str(m).lower() for m in app.get("match", []) if m]
+    if not patterns:
+        return False
+    tokens = [
+        str(win.get("class", "")).lower(),
+        str(win.get("instance", "")).lower(),
+        str(win.get("comm", "")).lower(),
+        str(win.get("title", "")).lower(),
+    ]
+    for pat in patterns:
+        if any(pat == tok or pat in tok for tok in tokens if tok):
+            return True
+    return False
+
+
+def _launch_app(app: dict[str, Any]) -> list[str] | None:
+    candidates: list[list[str]] = []
+    primary = app.get("cmd")
+    if isinstance(primary, list) and primary:
+        candidates.append([str(c) for c in primary])
+    elif isinstance(primary, str) and primary.strip():
+        candidates.append(shlex.split(primary))
+    for fb in app.get("fallback_cmds", []):
+        if isinstance(fb, list) and fb:
+            candidates.append([str(c) for c in fb])
+
+    for cmd in candidates:
+        exe = cmd[0]
+        if os.path.isabs(exe) and os.access(exe, os.X_OK):
+            pass
+        elif shutil.which(exe):
+            pass
+        else:
+            continue
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0")
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return cmd
+    return None
+
+
+def cmd_save(name: str, as_json: bool) -> int:
+    wdata = get_window_list()
+    cur_desktop = int(wdata.get("current_desktop", 0))
+    windows = [
+        w for w in wdata.get("windows", [])
+        if int(w.get("desktop", cur_desktop)) in (cur_desktop, -1, 0xFFFFFFFF)
+        and w.get("mapped", True)
+        and not w.get("minimized", False)
+    ]
+
+    x11 = _X11Helper()
+    try:
+        wx, wy, ww, wh = x11.get_workarea()
+    finally:
+        x11.close()
+
+    apps: list[dict[str, Any]] = []
+    for w in windows:
+        cls = str(w.get("class", "")).strip()
+        inst = str(w.get("instance", "")).strip()
+        comm = str(w.get("comm", "")).strip()
+        pid = int(w.get("pid", 0))
+        cmdline = read_proc_cmdline(pid)
+        if not cmdline and comm:
+            cmdline = [comm]
+
+        # Compute relative screen fractions clamped to [0, 1]
+        rx = max(0.0, min(1.0, (float(w.get("x", wx)) - wx) / float(max(1, ww))))
+        ry = max(0.0, min(1.0, (float(w.get("y", wy)) - wy) / float(max(1, wh))))
+        rw = max(0.05, min(1.0, float(w.get("width", ww)) / float(max(1, ww))))
+        rh = max(0.05, min(1.0, float(w.get("height", wh)) / float(max(1, wh))))
+
+        matches = []
+        for m in (cls, inst, comm):
+            ml = m.lower()
+            if ml and ml not in matches:
+                matches.append(ml)
+
+        apps.append({
+            "match": matches or [str(w.get("title", "app")).lower()],
+            "cmd": cmdline[:4] if cmdline else [comm or cls or ""],
+            "fallback_cmds": [],
+            "geometry": {
+                "x": round(rx, 4),
+                "y": round(ry, 4),
+                "w": round(rw, 4),
+                "h": round(rh, 4),
+            },
+        })
+
+    profiles = load_profiles()
+    profiles[name] = {
+        "name": name,
+        "description": f"Saved workspace profile ({len(apps)} window{'s' if len(apps) != 1 else ''})",
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "apps": apps,
+    }
+    save_profiles(profiles)
+
+    res = {"ok": True, "name": name, "window_count": len(apps), "profile": profiles[name]}
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Saved profile '{name}' with {len(apps)} window(s).")
+    return 0
+
+
+def cmd_apply(name: str, workspace: int | None, as_json: bool) -> int:
+    profiles = load_profiles()
+    # Case-insensitive lookup fallback
+    profile = profiles.get(name)
+    if profile is None:
+        for k, v in profiles.items():
+            if k.lower() == name.lower():
+                profile = v
+                name = k
+                break
+    if profile is None:
+        err = {"ok": False, "error": f"Profile '{name}' not found."}
+        if as_json:
+            print(json.dumps(err))
+        else:
+            print(f"lunar-profiles: profile '{name}' not found.", file=sys.stderr)
+        return 1
+
+    x11 = _X11Helper()
+    try:
+        if workspace is not None:
+            x11.switch_workspace(workspace)
+            time.sleep(0.15)
+        wx, wy, ww, wh = x11.get_workarea()
+
+        apps = profile.get("apps", [])
+        wdata = get_window_list()
+        open_wins = wdata.get("windows", [])
+        launched: list[str] = []
+        used_wids: set[int] = set()
+
+        # Pass 1: Launch any missing apps without duplicating already-open windows
+        for app in apps:
+            existing = next(
+                (w for w in open_wins if int(w.get("wid", 0)) not in used_wids and _window_matches_app(w, app)),
+                None,
+            )
+            if existing is not None:
+                used_wids.add(int(existing["wid"]))
+            else:
+                cmd = _launch_app(app)
+                if cmd:
+                    launched.append(" ".join(cmd))
+
+        # Wait briefly for newly launched windows to map
+        if launched:
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                time.sleep(0.35)
+                wdata = get_window_list()
+                open_wins = wdata.get("windows", [])
+                matched_all = True
+                tmp_used: set[int] = set()
+                for app in apps:
+                    hit = next(
+                        (w for w in open_wins if int(w.get("wid", 0)) not in tmp_used and _window_matches_app(w, app)),
+                        None,
+                    )
+                    if hit is None:
+                        matched_all = False
+                        break
+                    tmp_used.add(int(hit["wid"]))
+                if matched_all:
+                    break
+
+        # Pass 2: Move & resize matched windows to their profile geometry
+        wdata = get_window_list()
+        open_wins = wdata.get("windows", [])
+        positioned: list[dict[str, Any]] = []
+        used_wids.clear()
+        for app in apps:
+            hit = next(
+                (w for w in open_wins if int(w.get("wid", 0)) not in used_wids and _window_matches_app(w, app)),
+                None,
+            )
+            if hit is None:
+                continue
+            wid = int(hit["wid"])
+            used_wids.add(wid)
+            geo = app.get("geometry", {})
+            px = int(round(wx + float(geo.get("x", 0.0)) * ww))
+            py = int(round(wy + float(geo.get("y", 0.0)) * wh))
+            pw = int(round(float(geo.get("w", 0.5)) * ww))
+            ph = int(round(float(geo.get("h", 1.0)) * wh))
+            x11.move_resize_window(wid, px, py, pw, ph, desktop=workspace)
+            positioned.append({"xid": hit.get("xid"), "class": hit.get("class"), "x": px, "y": py, "w": pw, "h": ph})
+    finally:
+        x11.close()
+
+    res = {
+        "ok": True,
+        "name": name,
+        "workspace": workspace,
+        "launched": launched,
+        "positioned": positioned,
+    }
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Applied profile '{name}': launched {len(launched)}, positioned {len(positioned)} window(s).")
+    return 0
+
+
+def cmd_delete(name: str, as_json: bool) -> int:
+    profiles = load_profiles()
+    target_key = None
+    if name in profiles:
+        target_key = name
+    else:
+        for k in profiles:
+            if k.lower() == name.lower():
+                target_key = k
+                break
+    if target_key is None:
+        err = {"ok": False, "error": f"Profile '{name}' not found."}
+        if as_json:
+            print(json.dumps(err))
+        else:
+            print(f"lunar-profiles: profile '{name}' not found.", file=sys.stderr)
+        return 1
+
+    del profiles[target_key]
+    save_profiles(profiles)
+    res = {"ok": True, "deleted": target_key}
+    if as_json:
+        print(json.dumps(res))
+    else:
+        print(f"Deleted profile '{target_key}'.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lunar-profiles",
+        description="Per-Workspace Layout & App Profile Manager for Lunar DE.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_ls = sub.add_parser("list", help="List saved workspace profiles.")
+    p_ls.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_pr = sub.add_parser("presets", help="List built-in starter presets.")
+    p_pr.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_sv = sub.add_parser("save", help="Save current workspace windows as a named profile.")
+    p_sv.add_argument("name", help="Profile name.")
+    p_sv.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_ap = sub.add_parser("apply", help="Apply a saved profile (launch missing apps & arrange windows).")
+    p_ap.add_argument("name", help="Profile name.")
+    p_ap.add_argument("--workspace", type=int, default=None, help="Target workspace index (0-based).")
+    p_ap.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_dl = sub.add_parser("delete", help="Delete a saved profile.")
+    p_dl.add_argument("name", help="Profile name.")
+    p_dl.add_argument("--json", action="store_true", help="Output JSON.")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "list":
+        profiles = load_profiles()
+        if args.json:
+            print(json.dumps(list(profiles.values()), indent=2))
+        else:
+            for name, p in profiles.items():
+                apps = p.get("apps", [])
+                desc = p.get("description", "")
+                print(f"  {name:18s}  ({len(apps)} apps)  {desc}")
+        return 0
+
+    if args.cmd == "presets":
+        if args.json:
+            print(json.dumps(list(STARTER_PROFILES.values()), indent=2))
+        else:
+            for name, p in STARTER_PROFILES.items():
+                print(f"  {name:18s}  {p.get('description', '')}")
+        return 0
+
+    if args.cmd == "save":
+        return cmd_save(args.name, args.json)
+
+    if args.cmd == "apply":
+        return cmd_apply(args.name, args.workspace, args.json)
+
+    if args.cmd == "delete":
+        return cmd_delete(args.name, args.json)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

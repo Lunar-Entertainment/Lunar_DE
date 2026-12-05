@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""lunar-gamemode — Auto Game Mode Service & CLI for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+XA_ATOM = 4
+XA_CARDINAL = 6
+XA_STRING = 31
+XA_WINDOW = 33
+PROP_MODE_REPLACE = 0
+
+GAME_CLASS_PATTERNS = (
+    "steam_app_",
+    "sober",
+    "minecraft",
+    "lutris",
+    "heroic",
+    "wine",
+    "gamescope",
+    "retroarch",
+    "rpcs3",
+    "dolphin",
+)
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def settings_ini_path() -> Path:
+    return config_dir() / "settings.ini"
+
+
+def state_file_path() -> Path:
+    return Path(f"/tmp/lunar-gamemode-{os.getuid()}.json")
+
+
+def dnd_flag_path() -> Path:
+    return Path(f"/tmp/lunar-dnd-{os.getuid()}")
+
+
+def notify_socket_path() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if rt and os.path.isdir(rt):
+        return Path(rt) / "lunar-notify.sock"
+    return Path(f"/tmp/lunar-de-{os.getuid()}") / "lunar-notify.sock"
+
+
+def read_settings_ini() -> dict[str, str]:
+    out: dict[str, str] = {}
+    ini = settings_ini_path()
+    if not ini.is_file():
+        return out
+    try:
+        for raw in ini.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def load_state() -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "active": False,
+        "manual": False,
+        "paused_live_wallpaper": False,
+        "live_wallpaper_pids": [],
+        "paused_compositor": False,
+        "compositor_cmd": [],
+        "silenced_notifications": False,
+        "created_dnd_flag": False,
+        "game_class": "",
+        "updated_at": 0.0,
+    }
+    p = state_file_path()
+    if not p.is_file():
+        return default_state
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            default_state.update(data)
+    except Exception:
+        pass
+    return default_state
+
+
+def save_state(state: dict[str, Any]) -> None:
+    p = state_file_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, indent=2) + "\n")
+            fh.flush()
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def send_osd(label: str) -> None:
+    sock_p = notify_socket_path()
+    if not sock_p.exists():
+        return
+    payload = json.dumps({
+        "cmd": "osd",
+        "kind": "gamemode",
+        "label": label,
+        "value": -1,
+        "muted": False,
+    }) + "\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.35)
+            s.connect(str(sock_p))
+            s.sendall(payload.encode("utf-8"))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# X11 Helpers (_LUNAR_GAME_MODE property + Active Fullscreen Game Detector)
+# ---------------------------------------------------------------------------
+
+def set_x11_gamemode_property(active: bool) -> bool:
+    disp = os.environ.get("DISPLAY")
+    if not disp:
+        return False
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return False
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            atom = x11.XInternAtom(dpy, b"_LUNAR_GAME_MODE", 0)
+            if atom:
+                val = ctypes.c_ulong(1 if active else 0)
+                x11.XChangeProperty(
+                    dpy, root, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE,
+                    ctypes.byref(val), 1,
+                )
+                x11.XFlush(dpy)
+                return True
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+    return False
+
+
+def _find_pids_by_match(substr: str) -> list[int]:
+    """Find PIDs owned by current user whose /proc/<pid>/cmdline contains substr."""
+    uid = os.getuid()
+    my_pid = os.getpid()
+    found: list[int] = []
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            try:
+                st = os.stat(f"/proc/{pid}")
+                if st.st_uid != uid:
+                    continue
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if substr in cmd:
+                    found.append(pid)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return found
+
+
+def _pause_live_wallpaper() -> list[int]:
+    pids = _find_pids_by_match("lunar-live-wallpaper")
+    if not pids:
+        return []
+    paused: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+            paused.append(pid)
+        except OSError:
+            pass
+    return paused
+
+
+def _resume_live_wallpaper(pids: list[int]) -> None:
+    targets = list(pids) if pids else _find_pids_by_match("lunar-live-wallpaper")
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+
+
+def _pause_picom() -> tuple[bool, list[str]]:
+    pids = _find_pids_by_match("picom")
+    if not pids:
+        return False, []
+    saved_cmd: list[str] = []
+    for pid in pids:
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+            if parts and "picom" in Path(parts[0]).name:
+                saved_cmd = parts
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    return bool(saved_cmd), saved_cmd
+
+
+def _resume_picom(saved_cmd: list[str]) -> None:
+    if _find_pids_by_match("picom"):
+        return
+    cmd = saved_cmd if saved_cmd else ([shutil.which("picom") or "picom", "-b"])
+    if not shutil.which(cmd[0]) and not os.path.isfile(cmd[0]):
+        return
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    try:
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def enable_gamemode(manual: bool = True, game_class: str = "") -> dict[str, Any]:
+    state = load_state()
+    settings = read_settings_ini()
+
+    if state.get("active"):
+        if manual and not state.get("manual"):
+            state["manual"] = True
+            state["updated_at"] = time.time()
+            save_state(state)
+        set_x11_gamemode_property(True)
+        return state
+
+    # 1. Pause live wallpaper
+    lw_pids = _pause_live_wallpaper()
+    state["paused_live_wallpaper"] = bool(lw_pids)
+    state["live_wallpaper_pids"] = lw_pids
+
+    # 2. Silence notifications via DND flag if configured (default true)
+    silence = settings.get("game_mode_silence_notifications", "true").lower() == "true"
+    state["silenced_notifications"] = silence
+    state["created_dnd_flag"] = False
+    if silence:
+        dnd = dnd_flag_path()
+        if not dnd.exists():
+            try:
+                dnd.write_text("gamemode\n", encoding="utf-8")
+                state["created_dnd_flag"] = True
+            except OSError:
+                pass
+
+    # 3. Optionally pause compositor (picom)
+    pause_comp = settings.get("game_mode_pause_compositor", "false").lower() == "true"
+    if pause_comp:
+        stopped, comp_cmd = _pause_picom()
+        state["paused_compositor"] = stopped
+        state["compositor_cmd"] = comp_cmd
+    else:
+        state["paused_compositor"] = False
+        state["compositor_cmd"] = []
+
+    state["active"] = True
+    state["manual"] = bool(manual)
+    state["game_class"] = game_class
+    state["updated_at"] = time.time()
+    save_state(state)
+    set_x11_gamemode_property(True)
+    send_osd("Game Mode ON")
+    return state
+
+
+def disable_gamemode() -> dict[str, Any]:
+    state = load_state()
+    was_active = bool(state.get("active"))
+
+    if state.get("paused_live_wallpaper"):
+        _resume_live_wallpaper(state.get("live_wallpaper_pids", []))
+
+    if state.get("created_dnd_flag"):
+        try:
+            dnd_flag_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if state.get("paused_compositor"):
+        _resume_picom(state.get("compositor_cmd", []))
+
+    state.update({
+        "active": False,
+        "manual": False,
+        "paused_live_wallpaper": False,
+        "live_wallpaper_pids": [],
+        "paused_compositor": False,
+        "compositor_cmd": [],
+        "silenced_notifications": False,
+        "created_dnd_flag": False,
+        "game_class": "",
+        "updated_at": time.time(),
+    })
+    save_state(state)
+    set_x11_gamemode_property(False)
+    if was_active:
+        send_osd("Game Mode OFF")
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Lightweight X11 Fullscreen Game Watcher (Daemon)
+# ---------------------------------------------------------------------------
+
+_XERR_FUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class _GameWatcher:
+    def __init__(self) -> None:
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x11.XInternAtom.restype = ctypes.c_ulong
+        self.x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.x11.XGetWindowProperty.restype = ctypes.c_int
+        self.x11.XFree.argtypes = [ctypes.c_void_p]
+        self.x11.XSetErrorHandler.argtypes = [_XERR_FUNC]
+        self.x11.XSetErrorHandler.restype = ctypes.c_void_p
+
+        self._err_cb = _XERR_FUNC(lambda _d, _e: 0)
+        self.dpy = None
+        self.root = 0
+        self.a_active = 0
+        self.a_wm_state = 0
+        self.a_fullscreen = 0
+        self.a_wm_class = 0
+
+    def connect(self) -> bool:
+        if self.dpy:
+            return True
+        disp = os.environ.get("DISPLAY")
+        if not disp:
+            return False
+        self.dpy = self.x11.XOpenDisplay(disp.encode("utf-8"))
+        if not self.dpy:
+            return False
+        self.x11.XSetErrorHandler(self._err_cb)
+        self.root = self.x11.XDefaultRootWindow(self.dpy)
+        self.a_active = self.x11.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", 0)
+        self.a_wm_state = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE", 0)
+        self.a_fullscreen = self.x11.XInternAtom(self.dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
+        self.a_wm_class = self.x11.XInternAtom(self.dpy, b"WM_CLASS", 0)
+        return True
+
+    def close(self) -> None:
+        if self.dpy:
+            try:
+                self.x11.XCloseDisplay(self.dpy)
+            except Exception:
+                pass
+            self.dpy = None
+
+    def active_fullscreen_game(self) -> str | None:
+        """Return matching game WM_CLASS if the active window is a fullscreen game, else None."""
+        if not self.connect():
+            return None
+
+        at = ctypes.c_ulong(0)
+        af = ctypes.c_int(0)
+        ni = ctypes.c_ulong(0)
+        ba = ctypes.c_ulong(0)
+        pdata = ctypes.c_void_p(0)
+
+        # 1. Read _NET_ACTIVE_WINDOW
+        if self.x11.XGetWindowProperty(
+            self.dpy, self.root, self.a_active, 0, 1, 0, XA_WINDOW,
+            ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni),
+            ctypes.byref(ba), ctypes.byref(pdata),
+        ) != 0 or not pdata.value:
+            return None
+        try:
+            if ni.value < 1 or af.value != 32:
+                return None
+            wid = int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0])
+        finally:
+            self.x11.XFree(pdata)
+
+        if not wid:
+            return None
+
+        # 2. Check _NET_WM_STATE for _NET_WM_STATE_FULLSCREEN
+        pdata = ctypes.c_void_p(0)
+        is_fs = False
+        if self.x11.XGetWindowProperty(
+            self.dpy, wid, self.a_wm_state, 0, 32, 0, XA_ATOM,
+            ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni),
+            ctypes.byref(ba), ctypes.byref(pdata),
+        ) == 0 and pdata.value:
+            try:
+                arr = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))
+                for i in range(int(ni.value)):
+                    if int(arr[i]) == int(self.a_fullscreen):
+                        is_fs = True
+                        break
+            finally:
+                self.x11.XFree(pdata)
+
+        if not is_fs:
+            return None
+
+        # 3. Read WM_CLASS
+        pdata = ctypes.c_void_p(0)
+        wm_class = ""
+        if self.x11.XGetWindowProperty(
+            self.dpy, wid, self.a_wm_class, 0, 128, 0, XA_STRING,
+            ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni),
+            ctypes.byref(ba), ctypes.byref(pdata),
+        ) == 0 and pdata.value:
+            try:
+                raw = ctypes.string_at(pdata, int(ni.value))
+                parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+                wm_class = " ".join(parts)
+            finally:
+                self.x11.XFree(pdata)
+
+        low = wm_class.lower()
+        for pat in GAME_CLASS_PATTERNS:
+            if pat in low:
+                return wm_class
+        return None
+
+
+def run_daemon() -> int:
+    running = True
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    watcher = _GameWatcher()
+    try:
+        while running:
+            settings = read_settings_ini()
+            auto_enabled = settings.get("auto_game_mode", "true").lower() == "true"
+            state = load_state()
+
+            if auto_enabled:
+                game = watcher.active_fullscreen_game()
+                if game:
+                    if not state.get("active"):
+                        enable_gamemode(manual=False, game_class=game)
+                else:
+                    # Only turn off if Game Mode was auto-triggered (never override manual `on`)
+                    if state.get("active") and not state.get("manual"):
+                        disable_gamemode()
+            else:
+                if state.get("active") and not state.get("manual"):
+                    disable_gamemode()
+
+            time.sleep(1.2)
+    finally:
+        watcher.close()
+        state = load_state()
+        if state.get("active") and not state.get("manual"):
+            disable_gamemode()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lunar-gamemode",
+        description="Auto Game Mode Service & CLI for Lunar DE.",
+    )
+    parser.add_argument(
+        "action",
+        choices=["on", "off", "toggle", "status", "daemon"],
+        help="Action: on, off, toggle, status, or daemon (background fullscreen game watcher).",
+    )
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    args = parser.parse_args(argv)
+
+    if args.action == "daemon":
+        return run_daemon()
+
+    if args.action == "on":
+        st = enable_gamemode(manual=True)
+    elif args.action == "off":
+        st = disable_gamemode()
+    elif args.action == "toggle":
+        cur = load_state()
+        st = disable_gamemode() if cur.get("active") else enable_gamemode(manual=True)
+    else:
+        st = load_state()
+
+    if args.json:
+        print(json.dumps({"ok": True, **st}, indent=2))
+    else:
+        status_str = "ON" if st.get("active") else "OFF"
+        mode_str = "manual" if st.get("manual") else "auto"
+        extra = f" ({st['game_class']})" if st.get("game_class") else ""
+        print(f"Lunar Game Mode: {status_str} [{mode_str}]{extra}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -106,6 +106,22 @@ private:
         int app_index = -1;
     };
 
+    struct PaletteItem {
+        std::string kind;     // calc, unit, window, gemini, emoji, clip, cursor, pip, profile, gamemode, sync, script
+        std::string badge;
+        std::string title;
+        std::string subtitle;
+        std::string payload;
+        xcb_window_t window = XCB_WINDOW_NONE;
+    };
+
+    struct AppAudioStream {
+        int index = -1;
+        std::string name;
+        int volume = 100;
+        bool muted = false;
+    };
+
     struct LiveStatus {
         std::string status = "listening"; // needs_key, listening, connecting, live, speaking, paused, error
         bool wake_enabled = true;
@@ -281,6 +297,8 @@ private:
     void save_gemini_api_key(const std::string& key);
     void refresh_background_apps();
     void update_filtered_apps();
+    void update_palette_items();
+    void execute_palette_item(const PaletteItem& item);
     void update_filtered_wallpapers();
     void apply_selected_wallpaper(const std::string& path, bool refresh_live_wp = true);
     void advance_cycle_wallpaper(bool refresh_live_wp = true);
@@ -289,6 +307,9 @@ private:
     void refresh_quick_status();
     void set_system_volume(int pct);
     void toggle_system_mute();
+    void set_app_stream_volume(size_t stream_pos, int pct);
+    void toggle_app_stream_mute(size_t stream_pos);
+    void resize_quick_settings_for_mixer();
     void toggle_wifi();
 
     void refresh_active_window();
@@ -336,6 +357,7 @@ private:
         std::atomic<uint64_t> gen{0};
         uint64_t result_gen = 0;
         QuickStatus result;
+        std::vector<AppAudioStream> streams;
     };
 
     xcb_connection_t* conn_ = nullptr;
@@ -376,6 +398,10 @@ private:
     bool dragging_volume_ = false;
     std::chrono::steady_clock::time_point last_vol_apply_time_{};
     int pending_drag_volume_ = -1;
+    int dragging_app_stream_idx_ = -1;
+    std::chrono::steady_clock::time_point last_app_vol_apply_time_{};
+    int pending_drag_app_vol_ = -1;
+    std::chrono::steady_clock::time_point last_qs_mixer_refresh_{};
     bool quick_pending_refresh_ = false;
     std::chrono::steady_clock::time_point quick_pending_refresh_at_{};
     bool popup_kb_grabbed_ = false;
@@ -415,10 +441,12 @@ private:
 
     AppRegistry app_registry_;
     std::vector<size_t> filtered_app_indices_;
+    std::vector<PaletteItem> palette_items_;
     std::string active_category_ = "All";
     std::string search_query_;
     int app_scroll_row_ = 0;
     int selected_app_pos_ = 0;
+    int selected_palette_pos_ = -1;
 
     int gnome_page_ = 0;
     int gnome_prev_page_ = 0;
@@ -441,6 +469,7 @@ private:
     std::unordered_map<std::string, ImageBuffer> wp_thumbs_;
 
     QuickStatus quick_status_;
+    std::vector<AppAudioStream> app_audio_streams_;
     LiveStatus live_status_;
     std::chrono::steady_clock::time_point last_live_stat_check_{};
     std::time_t last_live_mtime_sec_ = 0;

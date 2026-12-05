@@ -233,6 +233,12 @@ EOF
         fi
     fi
 
+    GAMEMODE_TOOL="$(resolve_bin lunar-gamemode)"
+    if [[ -x "${GAMEMODE_TOOL}" ]]; then
+        "${GAMEMODE_TOOL}" daemon </dev/null >"/tmp/lunar-gamemode-${UID_TAG}.log" 2>&1 &
+        echo "$!" >> "${PID_FILE}"
+    fi
+
     WHATS_NEW="$(resolve_bin lunar-whats-new)"
     if [[ -x "${WHATS_NEW}" ]]; then
         (sleep 1.1 && "${WHATS_NEW}" --check) </dev/null >"/tmp/lunar-whats-new-${UID_TAG}.log" 2>&1 &

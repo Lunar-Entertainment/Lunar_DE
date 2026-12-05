@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.1.14}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.2.0}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -75,6 +75,10 @@ install -m 0755 "${ROOT_DIR}/scripts/lunar-overview" "${STAGE_DIR}/usr/bin/lunar
 install -m 0755 "${ROOT_DIR}/scripts/lunar-whats-new" "${STAGE_DIR}/usr/bin/lunar-whats-new"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-greeter-admin" "${STAGE_DIR}/usr/bin/lunar-greeter-admin"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-cursor" "${STAGE_DIR}/usr/bin/lunar-cursor"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-theme-sync" "${STAGE_DIR}/usr/bin/lunar-theme-sync"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-pip" "${STAGE_DIR}/usr/bin/lunar-pip"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-profiles" "${STAGE_DIR}/usr/bin/lunar-profiles"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-gamemode" "${STAGE_DIR}/usr/bin/lunar-gamemode"
 
 install -m 0644 "${ROOT_DIR}/config/lunar-displays.desktop" "${STAGE_DIR}/usr/share/applications/lunar-displays.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-settings.desktop" "${STAGE_DIR}/usr/share/applications/lunar-settings.desktop"

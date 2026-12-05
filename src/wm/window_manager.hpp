@@ -53,6 +53,7 @@ struct ClientWindow {
     int hover_btn = 0; // 0=none, 1=minimize, 2=maximize, 3=close
     bool decorated = true;
     bool maximized = false;
+    bool snapped = false;
     bool fullscreen = false;
     bool minimized = false;
     bool mapped = true;
@@ -327,6 +328,13 @@ private:
     void toggle_maximize(xcb_window_t win);
     void set_maximized(xcb_window_t win, bool enable, bool animate = true);
     void snap_window(xcb_window_t win, bool left_half);
+    void snap_window_to_zone(xcb_window_t win, int zone_id);
+    void show_snap_picker(xcb_window_t win);
+    void hide_snap_picker();
+    void destroy_snap_picker();
+    void render_snap_picker();
+    void tick_snap_picker();
+    int hit_test_snap_picker_zone(int16_t x, int16_t y) const noexcept;
     void toggle_fullscreen(xcb_window_t win);
     void set_fullscreen(xcb_window_t win, bool enable);
     void minimize_window(xcb_window_t win);
@@ -520,6 +528,24 @@ private:
     xcb_window_t drag_window_ = XCB_WINDOW_NONE;
     xcb_window_t snap_preview_win_ = XCB_WINDOW_NONE;
     bool snap_preview_has_xshape_ = false;
+
+    xcb_window_t snap_picker_win_ = XCB_WINDOW_NONE;
+    xcb_pixmap_t snap_picker_backbuf_ = XCB_PIXMAP_NONE;
+    xcb_gcontext_t snap_picker_gc_ = XCB_NONE;
+    xcb_colormap_t snap_picker_cmap_ = XCB_NONE;
+    uint8_t snap_picker_depth_ = 24;
+    bool snap_picker_visible_ = false;
+    bool snap_picker_esc_grabbed_ = false;
+    xcb_window_t snap_picker_target_ = XCB_WINDOW_NONE;
+    Rect snap_picker_rect_{};
+    int snap_picker_hover_zone_ = -1;
+    bool snap_picker_pointer_inside_ = false;
+    ImageBuffer snap_picker_canvas_;
+    std::vector<uint32_t> snap_picker_argb_buf_;
+    xcb_window_t max_hover_win_ = XCB_WINDOW_NONE;
+    std::chrono::steady_clock::time_point max_hover_since_{};
+    bool snap_picker_leave_pending_ = false;
+    std::chrono::steady_clock::time_point snap_picker_leave_since_{};
     int16_t drag_start_root_x_ = 0;
     int16_t drag_start_root_y_ = 0;
     Rect drag_start_rect_{};

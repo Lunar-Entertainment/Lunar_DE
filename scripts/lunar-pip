@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""lunar-pip — Interactive Window Picture-in-Picture & Background Script Mini-Monitor for Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+COMPOSITE_REDIRECT_AUTOMATIC = 0
+Z_PIXMAP = 2
+ALL_PLANES = 0xFFFFFFFFFFFFFFFF
+XA_WINDOW = 33
+XA_CARDINAL = 6
+
+MIN_WIDTH = 220
+MAX_WIDTH = 640
+SCREEN_MARGIN = 20
+TOP_PANEL_CLEARANCE = 44
+
+
+def resolve_lunar_win() -> str:
+    here = Path(__file__).resolve().parent / "lunar-win"
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which("lunar-win") or "/usr/bin/lunar-win"
+
+
+def resolve_lunar_scripts() -> str:
+    here = Path(__file__).resolve().parent / "lunar-scripts"
+    if here.is_file() and os.access(here, os.X_OK):
+        return str(here)
+    return shutil.which("lunar-scripts") or "/usr/bin/lunar-scripts"
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def list_windows() -> list[dict[str, Any]]:
+    lw = resolve_lunar_win()
+    try:
+        proc = subprocess.run(
+            [lw, "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            wins = data.get("windows", [])
+            if isinstance(wins, list):
+                return wins
+    except Exception:
+        pass
+    return []
+
+
+def resolve_target_window(target: str) -> dict[str, Any] | None:
+    wins = list_windows()
+    if not wins:
+        return None
+    t = target.strip()
+    tl = t.lower()
+    # Direct XID match (hex or decimal)
+    if tl.startswith("0x"):
+        try:
+            want_wid = int(tl, 16)
+            for w in wins:
+                if int(w.get("wid", 0)) == want_wid:
+                    return w
+        except ValueError:
+            pass
+    elif t.isdigit():
+        want_wid = int(t)
+        for w in wins:
+            if int(w.get("wid", 0)) == want_wid:
+                return w
+
+    # Exact class / instance / comm match
+    for w in wins:
+        for key in ("class", "instance", "comm"):
+            if str(w.get(key, "")).lower() == tl:
+                return w
+
+    # Substring match on class / instance / comm / title
+    for w in wins:
+        hay = " ".join(
+            str(w.get(k, "")).lower() for k in ("class", "instance", "comm", "title")
+        )
+        if tl in hay:
+            return w
+    return None
+
+
+def find_matching_script(win_info: dict[str, Any], target_query: str) -> dict[str, Any] | None:
+    """Check lunar-scripts / window_scripts.json for a script targeting this window."""
+    scripts: list[dict[str, Any]] = []
+    ls_bin = resolve_lunar_scripts()
+    try:
+        proc = subprocess.run(
+            [ls_bin, "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, list):
+                scripts = parsed
+    except Exception:
+        pass
+
+    if not scripts:
+        p = config_dir() / "window_scripts.json"
+        if p.is_file():
+            try:
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(parsed, list):
+                    scripts = [x for x in parsed if isinstance(x, dict)]
+            except Exception:
+                pass
+
+    if not scripts:
+        return None
+
+    win_tokens = [
+        str(win_info.get("class", "")).lower(),
+        str(win_info.get("instance", "")).lower(),
+        str(win_info.get("comm", "")).lower(),
+        str(win_info.get("title", "")).lower(),
+        str(win_info.get("xid", "")).lower(),
+        target_query.lower(),
+    ]
+    win_tokens = [tok for tok in win_tokens if tok]
+
+    # Prefer currently running script matching target
+    matched: list[dict[str, Any]] = []
+    for s in scripts:
+        starget = str(s.get("target", "")).strip().lower()
+        if not starget:
+            continue
+        if any(starget == tok or starget in tok or tok in starget for tok in win_tokens):
+            matched.append(s)
+
+    if not matched:
+        return None
+    for m in matched:
+        if m.get("running"):
+            return m
+    return matched[0]
+
+
+# ---------------------------------------------------------------------------
+# X11 + XComposite Frame Grabber (ctypes)
+# ---------------------------------------------------------------------------
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_char_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+    ]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("l", ctypes.c_long * 5),
+    ]
+
+
+_XERROR_HANDLER_FUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class X11WindowGrabber:
+    """Captures frames from an X11 window (including occluded/offscreen via XComposite)."""
+
+    def __init__(self, target_wid: int) -> None:
+        self.target_wid = int(target_wid)
+        self.dpy: int | None = None
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        try:
+            self.xcomp = ctypes.CDLL("libXcomposite.so.1")
+        except OSError:
+            self.xcomp = None
+
+        self._last_error = False
+        self._err_cb = _XERROR_HANDLER_FUNC(self._on_xerror)
+
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XSetErrorHandler.argtypes = [_XERROR_HANDLER_FUNC]
+        self.x11.XSetErrorHandler.restype = ctypes.c_void_p
+        self.x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
+        self.x11.XGetWindowAttributes.restype = ctypes.c_int
+        self.x11.XGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+            ctypes.c_ulong, ctypes.c_int,
+        ]
+        self.x11.XGetImage.restype = ctypes.POINTER(XImage)
+        self.x11.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+        self.x11.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x11.XInternAtom.restype = ctypes.c_ulong
+        self.x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        self.x11.XSendEvent.restype = ctypes.c_int
+        self.x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+
+        if self.xcomp is not None:
+            self.xcomp.XCompositeRedirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+            self.xcomp.XCompositeNameWindowPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            self.xcomp.XCompositeNameWindowPixmap.restype = ctypes.c_ulong
+
+        disp = os.environ.get("DISPLAY", ":0").encode("utf-8")
+        self.dpy = self.x11.XOpenDisplay(disp)
+        if self.dpy:
+            self.x11.XSetErrorHandler(self._err_cb)
+            if self.xcomp is not None:
+                self._last_error = False
+                self.xcomp.XCompositeRedirectWindow(self.dpy, self.target_wid, COMPOSITE_REDIRECT_AUTOMATIC)
+                self.x11.XSync(self.dpy, 0)
+
+    def _on_xerror(self, _dpy: Any, _err: Any) -> int:
+        self._last_error = True
+        return 0
+
+    def close(self) -> None:
+        if self.dpy:
+            try:
+                self.x11.XCloseDisplay(self.dpy)
+            except Exception:
+                pass
+            self.dpy = None
+
+    def focus_target(self) -> None:
+        if not self.dpy:
+            return
+        self._last_error = False
+        root = self.x11.XDefaultRootWindow(self.dpy)
+        atom = self.x11.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", 0)
+        self.x11.XMapRaised(self.dpy, self.target_wid)
+        if atom:
+            ev = _XClientMessageEvent()
+            ev.type = 33
+            ev.display = self.dpy
+            ev.window = self.target_wid
+            ev.message_type = atom
+            ev.format = 32
+            ev.l[0] = 2  # pager/tool request
+            ev.l[1] = 0
+            ev.l[2] = 0
+            self.x11.XSendEvent(self.dpy, root, 0, 0x00180000, ctypes.byref(ev))
+        self.x11.XFlush(self.dpy)
+
+    def grab_bgra(self) -> tuple[bytes, int, int] | None:
+        """Return (bgra_bytes, width, height) or None if unavailable."""
+        if not self.dpy:
+            return None
+        attrs = XWindowAttributes()
+        self._last_error = False
+        ok = self.x11.XGetWindowAttributes(self.dpy, self.target_wid, ctypes.byref(attrs))
+        if not ok or self._last_error or attrs.width <= 1 or attrs.height <= 1:
+            return None
+
+        w, h = int(attrs.width), int(attrs.height)
+        pixmap = 0
+        img_ptr = None
+        try:
+            if self.xcomp is not None:
+                self._last_error = False
+                pixmap = self.xcomp.XCompositeNameWindowPixmap(self.dpy, self.target_wid)
+                self.x11.XSync(self.dpy, 0)
+                if self._last_error:
+                    pixmap = 0
+
+            drawable = pixmap if pixmap else self.target_wid
+            self._last_error = False
+            img_ptr = self.x11.XGetImage(
+                self.dpy, drawable, 0, 0, w, h, ALL_PLANES, Z_PIXMAP
+            )
+            if (not img_ptr or self._last_error) and pixmap:
+                # Fallback directly to window drawable
+                self._last_error = False
+                img_ptr = self.x11.XGetImage(
+                    self.dpy, self.target_wid, 0, 0, w, h, ALL_PLANES, Z_PIXMAP
+                )
+
+            if not img_ptr or self._last_error:
+                return None
+
+            img = img_ptr.contents
+            if img.bits_per_pixel != 32 or not img.data:
+                return None
+            nbytes = int(img.bytes_per_line) * int(img.height)
+            if nbytes <= 0:
+                return None
+            raw = ctypes.string_at(img.data, nbytes)
+            # If stride != w*4, compact rows
+            expected_stride = w * 4
+            if img.bytes_per_line != expected_stride:
+                rows = [
+                    raw[y * img.bytes_per_line : y * img.bytes_per_line + expected_stride]
+                    for y in range(h)
+                ]
+                raw = b"".join(rows)
+            return raw, w, h
+        except Exception:
+            return None
+        finally:
+            if img_ptr:
+                try:
+                    self.x11.XDestroyImage(img_ptr)
+                except Exception:
+                    pass
+            if pixmap:
+                try:
+                    self.x11.XFreePixmap(self.dpy, pixmap)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# GTK3 + Cairo Floating PiP Window
+# ---------------------------------------------------------------------------
+
+def run_pip_ui(
+    win_info: dict[str, Any],
+    target_query: str,
+    width: int,
+    height: int,
+    corner: str,
+    fps: int,
+) -> int:
+    import cairo
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None  # type: ignore[assignment]
+
+    def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+        r = max(0.0, min(r, w / 2.0, h / 2.0))
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+        cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+        cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+        cr.close_path()
+
+    class LunarPipWindow(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__(type=Gtk.WindowType.TOPLEVEL)
+            self.win_info = win_info
+            self.target_query = target_query
+            self.target_wid = int(win_info["wid"])
+            self.target_title = str(
+                win_info.get("title") or win_info.get("class") or win_info.get("xid") or "Window"
+            )
+            self.pip_w = max(MIN_WIDTH, min(MAX_WIDTH, int(width)))
+            self.pip_h = max(120, int(height))
+            self.aspect = self.pip_w / float(max(1, self.pip_h))
+            self.corner = corner
+            self.fps = max(1, min(60, int(fps)))
+
+            self.hovered = False
+            self.dragging = False
+            self.drag_off_x = 0.0
+            self.drag_off_y = 0.0
+
+            self.frame_surface: cairo.ImageSurface | None = None
+            self.frame_unavailable = False
+            self.script_info: dict[str, Any] | None = None
+            self._btn_rects: dict[str, tuple[float, float, float, float]] = {}
+
+            self.grabber = X11WindowGrabber(self.target_wid)
+
+            self.set_title(f"Lunar PiP — {self.target_title}")
+            self.set_decorated(False)
+            self.set_keep_above(True)
+            self.stick()
+            self.set_skip_taskbar_hint(True)
+            self.set_skip_pager_hint(True)
+            self.set_app_paintable(True)
+            self.set_resizable(False)
+            self.set_default_size(self.pip_w, self.pip_h)
+
+            screen = self.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual is not None and screen.is_composited():
+                self.set_visual(visual)
+
+            self.area = Gtk.DrawingArea()
+            self.area.set_size_request(self.pip_w, self.pip_h)
+            self.area.add_events(
+                Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.BUTTON_RELEASE_MASK
+                | Gdk.EventMask.POINTER_MOTION_MASK
+                | Gdk.EventMask.ENTER_NOTIFY_MASK
+                | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                | Gdk.EventMask.SCROLL_MASK
+            )
+            self.area.connect("draw", self.on_draw)
+            self.area.connect("button-press-event", self.on_button_press)
+            self.area.connect("button-release-event", self.on_button_release)
+            self.area.connect("motion-notify-event", self.on_motion)
+            self.area.connect("enter-notify-event", self.on_enter)
+            self.area.connect("leave-notify-event", self.on_leave)
+            self.area.connect("scroll-event", self.on_scroll)
+            self.add(self.area)
+
+            self.connect("destroy", self.on_destroy)
+            self.show_all()
+            self._place_in_corner()
+
+            self._refresh_script_status()
+            self._capture_frame()
+
+            GLib.timeout_add(int(1000 / self.fps), self._on_frame_tick)
+            GLib.timeout_add(1500, self._on_script_tick)
+
+        def _place_in_corner(self) -> None:
+            disp = Gdk.Display.get_default()
+            mon = disp.get_primary_monitor() if disp else None
+            if mon is None and disp and disp.get_n_monitors() > 0:
+                mon = disp.get_monitor(0)
+            if mon is not None:
+                geo = mon.get_geometry()
+                sx, sy, sw, sh = geo.x, geo.y, geo.width, geo.height
+            else:
+                sx, sy, sw, sh = 0, 0, 1920, 1080
+
+            if self.corner == "tl":
+                px = sx + SCREEN_MARGIN
+                py = sy + TOP_PANEL_CLEARANCE
+            elif self.corner == "tr":
+                px = sx + sw - self.pip_w - SCREEN_MARGIN
+                py = sy + TOP_PANEL_CLEARANCE
+            elif self.corner == "bl":
+                px = sx + SCREEN_MARGIN
+                py = sy + sh - self.pip_h - SCREEN_MARGIN
+            else:  # br
+                px = sx + sw - self.pip_w - SCREEN_MARGIN
+                py = sy + sh - self.pip_h - SCREEN_MARGIN
+            self.move(int(px), int(py))
+
+        def on_destroy(self, *_args: Any) -> None:
+            self.grabber.close()
+            Gtk.main_quit()
+
+        def _on_script_tick(self) -> bool:
+            self._refresh_script_status()
+            return True
+
+        def _refresh_script_status(self) -> None:
+            self.script_info = find_matching_script(self.win_info, self.target_query)
+
+        def _on_frame_tick(self) -> bool:
+            self._capture_frame()
+            self.area.queue_draw()
+            return True
+
+        def _capture_frame(self) -> None:
+            grab = self.grabber.grab_bgra()
+            if grab is None:
+                self.frame_unavailable = True
+                return
+            raw, src_w, src_h = grab
+            self.frame_unavailable = False
+
+            dst_w, dst_h = self.pip_w, self.pip_h
+            if Image is not None and (src_w != dst_w or src_h != dst_h):
+                try:
+                    # X11 32-bit ZPixmap is BGRX/BGRA in memory on little-endian
+                    im = Image.frombuffer("RGBA", (src_w, src_h), raw, "raw", "BGRX", 0, 1)
+                    im = im.resize((dst_w, dst_h), Image.Resampling.BILINEAR)
+                    # Convert RGBA -> BGRA for Cairo FORMAT_ARGB32 (little-endian)
+                    r, g, b, a = im.split()
+                    bgra = Image.merge("RGBA", (b, g, r, a)).tobytes()
+                    buf = bytearray(bgra)
+                    self.frame_surface = cairo.ImageSurface.create_for_data(
+                        buf, cairo.FORMAT_RGB24, dst_w, dst_h, dst_w * 4
+                    )
+                    return
+                except Exception:
+                    pass
+
+            # Direct Cairo surface (scaled at draw time)
+            buf = bytearray(raw)
+            self.frame_surface = cairo.ImageSurface.create_for_data(
+                buf, cairo.FORMAT_RGB24, src_w, src_h, src_w * 4
+            )
+
+        def on_enter(self, *_args: Any) -> bool:
+            self.hovered = True
+            self.area.queue_draw()
+            return False
+
+        def on_leave(self, _widget: Any, ev: Any) -> bool:
+            if ev.detail != Gdk.NotifyType.INFERIOR:
+                self.hovered = False
+                self.area.queue_draw()
+            return False
+
+        def _hit_test(self, x: float, y: float) -> str | None:
+            for name, (rx, ry, rw, rh) in self._btn_rects.items():
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    return name
+            return None
+
+        def on_button_press(self, _widget: Any, ev: Any) -> bool:
+            if ev.button != 1:
+                return False
+            hit = self._hit_test(ev.x, ev.y)
+            if hit == "close":
+                self.destroy()
+                return True
+            if hit == "focus":
+                self.grabber.focus_target()
+                return True
+            if hit == "toggle_script" and self.script_info and self.script_info.get("id"):
+                sid = str(self.script_info["id"])
+                subprocess.Popen(
+                    [resolve_lunar_scripts(), "toggle", sid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                # Optimistically flip indicator and refresh shortly after
+                self.script_info["running"] = not bool(self.script_info.get("running"))
+                GLib.timeout_add(350, self._delayed_script_refresh)
+                self.area.queue_draw()
+                return True
+
+            # Start dragging PiP window
+            self.dragging = True
+            wx, wy = self.get_position()
+            self.drag_off_x = ev.x_root - wx
+            self.drag_off_y = ev.y_root - wy
+            return True
+
+        def _delayed_script_refresh(self) -> bool:
+            self._refresh_script_status()
+            self.area.queue_draw()
+            return False
+
+        def on_button_release(self, _widget: Any, ev: Any) -> bool:
+            if ev.button == 1:
+                self.dragging = False
+            return False
+
+        def on_motion(self, _widget: Any, ev: Any) -> bool:
+            if self.dragging:
+                nx = int(ev.x_root - self.drag_off_x)
+                ny = int(ev.y_root - self.drag_off_y)
+                self.move(nx, ny)
+                return True
+            return False
+
+        def on_scroll(self, _widget: Any, ev: Any) -> bool:
+            step = 28
+            if ev.direction == Gdk.ScrollDirection.UP:
+                new_w = min(MAX_WIDTH, self.pip_w + step)
+            elif ev.direction == Gdk.ScrollDirection.DOWN:
+                new_w = max(MIN_WIDTH, self.pip_w - step)
+            else:
+                return False
+            if new_w == self.pip_w:
+                return True
+            new_h = max(120, int(round(new_w / self.aspect)))
+            self.pip_w = new_w
+            self.pip_h = new_h
+            self.area.set_size_request(new_w, new_h)
+            self.resize(new_w, new_h)
+            self._capture_frame()
+            self.area.queue_draw()
+            return True
+
+        def on_draw(self, _widget: Any, cr: cairo.Context) -> bool:
+            w, h = float(self.pip_w), float(self.pip_h)
+            radius = 14.0
+            self._btn_rects.clear()
+
+            # Clear fully transparent background
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+
+            # Clip to rounded PiP canvas
+            cr.save()
+            _rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, radius)
+            cr.clip()
+
+            # Base dark surface
+            cr.set_source_rgba(0.07, 0.08, 0.11, 0.96)
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+
+            # Draw captured frame
+            if self.frame_surface is not None and not self.frame_unavailable:
+                sw = self.frame_surface.get_width()
+                sh = self.frame_surface.get_height()
+                if sw > 0 and sh > 0:
+                    cr.save()
+                    cr.scale(w / float(sw), h / float(sh))
+                    cr.set_source_surface(self.frame_surface, 0, 0)
+                    cr.paint()
+                    cr.restore()
+            else:
+                # Unavailable / closed placeholder
+                cr.set_source_rgba(0.70, 0.76, 0.86, 0.85)
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(12.5)
+                msg = "Window unavailable or closed"
+                ext = cr.text_extents(msg)
+                cr.move_to((w - ext.width) / 2.0, h / 2.0 + 4.0)
+                cr.show_text(msg)
+
+            # Top glassmorphic pill bar (always shown subtly; full opacity on hover)
+            alpha_scale = 1.0 if self.hovered else 0.72
+            script_running = bool(self.script_info and self.script_info.get("running"))
+
+            # Top gradient scrim
+            pat_top = cairo.LinearGradient(0, 0, 0, 44)
+            pat_top.add_color_stop_rgba(0.0, 0.05, 0.06, 0.09, 0.78 * alpha_scale)
+            pat_top.add_color_stop_rgba(1.0, 0.05, 0.06, 0.09, 0.0)
+            cr.set_source(pat_top)
+            cr.rectangle(0, 0, w, 44)
+            cr.fill()
+
+            # Title pill (top-left)
+            title_txt = self.target_title
+            if len(title_txt) > 24:
+                title_txt = title_txt[:22] + "…"
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(11.0)
+            text_ext = cr.text_extents(title_txt)
+            dot_pad = 14.0 if script_running else 0.0
+            pill_w = min(w - 52.0, text_ext.width + 20.0 + dot_pad)
+            pill_h = 22.0
+            pill_x, pill_y = 10.0, 9.0
+
+            _rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, 11.0)
+            cr.set_source_rgba(0.08, 0.10, 0.14, 0.82 * alpha_scale)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * alpha_scale)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            tx = pill_x + 10.0
+            if script_running:
+                cr.arc(pill_x + 12.0, pill_y + pill_h / 2.0, 4.0, 0, 2 * math.pi)
+                cr.set_source_rgba(0.13, 0.88, 0.52, 1.0)
+                cr.fill()
+                tx = pill_x + 21.0
+
+            cr.set_source_rgba(0.94, 0.96, 1.0, 0.95 * alpha_scale)
+            cr.move_to(tx, pill_y + 15.0)
+            cr.show_text(title_txt)
+
+            # Close button (top-right)
+            close_r = 22.0
+            cx, cy = w - close_r - 10.0, 9.0
+            self._btn_rects["close"] = (cx, cy, close_r, close_r)
+            _rounded_rect(cr, cx, cy, close_r, close_r, 11.0)
+            cr.set_source_rgba(0.10, 0.12, 0.16, 0.84 * alpha_scale)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.18 * alpha_scale)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            cr.set_source_rgba(0.95, 0.96, 0.99, 0.95 * alpha_scale)
+            cr.set_font_size(13.0)
+            cr.move_to(cx + 7.0, cy + 15.5)
+            cr.show_text("×")
+
+            # Bottom glassmorphic action bar (shown on hover or when a script is linked)
+            if self.hovered or self.script_info is not None:
+                bar_h = 34.0
+                pat_bot = cairo.LinearGradient(0, h - 46, 0, h)
+                pat_bot.add_color_stop_rgba(0.0, 0.05, 0.06, 0.09, 0.0)
+                pat_bot.add_color_stop_rgba(1.0, 0.05, 0.06, 0.09, 0.84 * alpha_scale)
+                cr.set_source(pat_bot)
+                cr.rectangle(0, h - 46, w, 46)
+                cr.fill()
+
+                bx = 10.0
+                by = h - bar_h + 4.0
+                bh = 24.0
+
+                if self.script_info is not None:
+                    label = "Pause Script" if script_running else "Resume Script"
+                    cr.set_font_size(10.5)
+                    ext = cr.text_extents(label)
+                    bw = ext.width + 20.0
+                    self._btn_rects["toggle_script"] = (bx, by, bw, bh)
+                    _rounded_rect(cr, bx, by, bw, bh, 12.0)
+                    if script_running:
+                        cr.set_source_rgba(0.09, 0.68, 0.45, 0.88 * alpha_scale)
+                    else:
+                        cr.set_source_rgba(0.22, 0.48, 0.92, 0.86 * alpha_scale)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 * alpha_scale)
+                    cr.set_line_width(1.0)
+                    cr.stroke()
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+                    cr.move_to(bx + 10.0, by + 15.5)
+                    cr.show_text(label)
+                    bx += bw + 8.0
+
+                # Focus button
+                flabel = "Focus"
+                cr.set_font_size(10.5)
+                fext = cr.text_extents(flabel)
+                fw = fext.width + 20.0
+                fx = w - fw - 10.0
+                self._btn_rects["focus"] = (fx, by, fw, bh)
+                _rounded_rect(cr, fx, by, fw, bh, 12.0)
+                cr.set_source_rgba(0.12, 0.15, 0.21, 0.86 * alpha_scale)
+                cr.fill_preserve()
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.20 * alpha_scale)
+                cr.set_line_width(1.0)
+                cr.stroke()
+                cr.set_source_rgba(0.95, 0.97, 1.0, 0.96)
+                cr.move_to(fx + 10.0, by + 15.5)
+                cr.show_text(flabel)
+
+            cr.restore()
+
+            # Subtle outer glass border
+            _rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, radius)
+            if script_running:
+                cr.set_source_rgba(0.13, 0.88, 0.52, 0.55)
+            else:
+                cr.set_source_rgba(0.45, 0.72, 1.0, 0.38 if self.hovered else 0.22)
+            cr.set_line_width(1.5)
+            cr.stroke()
+            return True
+
+    LunarPipWindow()
+    Gtk.main()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lunar-pip",
+        description="Interactive Window Picture-in-Picture & Background Script Mini-Monitor for Lunar DE.",
+    )
+    parser.add_argument(
+        "target_window",
+        nargs="?",
+        help="Target window XID (0x...), WM_CLASS, process name, or title substring.",
+    )
+    parser.add_argument("--list", action="store_true", help="List available X11 windows and exit.")
+    parser.add_argument("--json", action="store_true", help="Output JSON (used with --list).")
+    parser.add_argument("--width", type=int, default=360, help="Initial PiP width in pixels (default: 360).")
+    parser.add_argument("--height", type=int, default=210, help="Initial PiP height in pixels (default: 210).")
+    parser.add_argument(
+        "--corner",
+        choices=["br", "tr", "bl", "tl"],
+        default="br",
+        help="Initial screen corner placement (default: br).",
+    )
+    parser.add_argument("--fps", type=int, default=12, help="Capture refresh rate in FPS (default: 12).")
+
+    args = parser.parse_args(argv)
+
+    if args.list:
+        wins = list_windows()
+        if args.json:
+            print(json.dumps(wins, indent=2))
+        else:
+            if not wins:
+                print("No X11 windows found (is DISPLAY set?).")
+            else:
+                for w in wins:
+                    xid = w.get("xid", "")
+                    cls = w.get("class") or w.get("comm") or "?"
+                    title = w.get("title", "")
+                    geo = f"{w.get('width', 0)}x{w.get('height', 0)}"
+                    print(f"{xid:12s}  {cls:20s}  {geo:10s}  {title}")
+        return 0
+
+    if not args.target_window:
+        parser.print_help()
+        return 1
+
+    if not os.environ.get("DISPLAY"):
+        print("lunar-pip: DISPLAY environment variable is not set.", file=sys.stderr)
+        return 1
+
+    win_info = resolve_target_window(args.target_window)
+    if win_info is None:
+        print(f"lunar-pip: no open window matched '{args.target_window}'.", file=sys.stderr)
+        return 1
+
+    return run_pip_ui(
+        win_info=win_info,
+        target_query=args.target_window,
+        width=args.width,
+        height=args.height,
+        corner=args.corner,
+        fps=args.fps,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

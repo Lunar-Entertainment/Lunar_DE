@@ -181,6 +181,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "terminal_opacity": 92,
     "cursor_theme": "Lunar-Midnight",
     "cursor_size": 24,
+    "adaptive_wallpaper_colors": False,
+    "adaptive_cursor_sync": False,
+    "auto_game_mode": True,
+    "game_mode_pause_live_wallpaper": True,
+    "game_mode_silence_notifications": True,
+    "game_mode_pause_compositor": False,
     "connect_enabled": False,
     "connect_port": 17161,
     "connect_remote_url": "",
@@ -402,6 +408,18 @@ def load_settings() -> dict[str, Any]:
                     s["cursor_theme"] = v.strip()
                 elif k == "cursor_size":
                     s["cursor_size"] = _parse_int(v, s["cursor_size"], 16, 64)
+                elif k == "adaptive_wallpaper_colors":
+                    s["adaptive_wallpaper_colors"] = _parse_bool(v, s["adaptive_wallpaper_colors"])
+                elif k == "adaptive_cursor_sync":
+                    s["adaptive_cursor_sync"] = _parse_bool(v, s["adaptive_cursor_sync"])
+                elif k == "auto_game_mode":
+                    s["auto_game_mode"] = _parse_bool(v, s["auto_game_mode"])
+                elif k == "game_mode_pause_live_wallpaper":
+                    s["game_mode_pause_live_wallpaper"] = _parse_bool(v, s["game_mode_pause_live_wallpaper"])
+                elif k == "game_mode_silence_notifications":
+                    s["game_mode_silence_notifications"] = _parse_bool(v, s["game_mode_silence_notifications"])
+                elif k == "game_mode_pause_compositor":
+                    s["game_mode_pause_compositor"] = _parse_bool(v, s["game_mode_pause_compositor"])
                 elif k == "connect_enabled":
                     s["connect_enabled"] = _parse_bool(v, s["connect_enabled"])
                 elif k == "connect_port":
@@ -456,6 +474,12 @@ def save_settings(s: dict[str, Any]) -> None:
         f"terminal_opacity={int(s['terminal_opacity'])}",
         f"cursor_theme={str(s.get('cursor_theme', 'Lunar-Midnight') or 'Lunar-Midnight').strip()}",
         f"cursor_size={int(s.get('cursor_size', 24))}",
+        f"adaptive_wallpaper_colors={'true' if s.get('adaptive_wallpaper_colors', False) else 'false'}",
+        f"adaptive_cursor_sync={'true' if s.get('adaptive_cursor_sync', False) else 'false'}",
+        f"auto_game_mode={'true' if s.get('auto_game_mode', True) else 'false'}",
+        f"game_mode_pause_live_wallpaper={'true' if s.get('game_mode_pause_live_wallpaper', True) else 'false'}",
+        f"game_mode_silence_notifications={'true' if s.get('game_mode_silence_notifications', True) else 'false'}",
+        f"game_mode_pause_compositor={'true' if s.get('game_mode_pause_compositor', False) else 'false'}",
         f"connect_enabled={'true' if s['connect_enabled'] else 'false'}",
         f"connect_port={int(s['connect_port'])}",
         f"connect_remote_url={str(s.get('connect_remote_url', '') or '').strip().rstrip('/')}",
@@ -1310,6 +1334,60 @@ class LunarSettingsWindow(Gtk.Window):
             cursor_grid.attach(btn, idx % 2, idx // 2, 1, 1)
         card_cursor.pack_start(cursor_grid, False, False, 2)
         wrap.pack_start(card_cursor, False, False, 0)
+
+        # Dynamic Live-Wallpaper Color Sync (v1.2.0)
+        card_sync, _ = self._make_card(
+            "Dynamic Wallpaper Color Sync",
+            "Automatically sample your active static or live wallpaper to match accent color, panel glass tint, and cursor theme.",
+        )
+        sync_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw_adapt = self._switch_row(
+            "Adaptive Accent from Wallpaper",
+            "Automatically shift accent color and panel tint when changing wallpapers.",
+            "adaptive_wallpaper_colors",
+            reload_wm=True,
+            reload_panel=True,
+        )
+        sw_csync = self._switch_row(
+            "Auto-Sync Matching Cursor Theme",
+            "Also switch to the matching Lunar-* cursor theme when syncing colors.",
+            "adaptive_cursor_sync",
+            reload_wm=False,
+            reload_panel=False,
+        )
+        sync_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sync_status = Gtk.Label(label="", xalign=0)
+        sync_status.get_style_context().add_class("lunar-subtitle")
+        sync_now_btn = Gtk.Button(label="Sync Colors Now")
+        sync_now_btn.get_style_context().add_class("lunar-accent-btn")
+
+        def _on_sync_now(_b: Gtk.Button) -> None:
+            sync_status.set_text("Sampling wallpaper...")
+            tool = script_tool_path("lunar-theme-sync")
+            use_cur = bool(self.settings.get("adaptive_cursor_sync", False))
+            cmd = [tool, "sync", "--cursor" if use_cur else "--no-cursor", "--json"]
+            def _w() -> None:
+                msg = "Color sync failed."
+                try:
+                    cp = subprocess.run(cmd, capture_output=True, text=True, timeout=6, check=False)
+                    if cp.returncode == 0 and cp.stdout.strip():
+                        data = json.loads(cp.stdout)
+                        acc = data.get("accent_color", "")
+                        cur_t = data.get("cursor_theme", "")
+                        msg = f"Synced -> Accent: {acc}" + (f" · Cursor: {cur_t}" if use_cur and cur_t else "")
+                except Exception as exc:
+                    msg = f"Sync error: {exc}"
+                GLib.idle_add(sync_status.set_text, msg)
+            threading.Thread(target=_w, daemon=True).start()
+
+        sync_now_btn.connect("clicked", _on_sync_now)
+        sync_row.pack_start(sync_now_btn, False, False, 0)
+        sync_row.pack_start(sync_status, True, True, 4)
+        sync_box.pack_start(sw_adapt, False, False, 0)
+        sync_box.pack_start(sw_csync, False, False, 0)
+        sync_box.pack_start(sync_row, False, False, 2)
+        card_sync.pack_start(sync_box, False, False, 2)
+        wrap.pack_start(card_sync, False, False, 0)
 
         # Quick Live Wallpapers selector directly inside Appearance
         card_qlive, _ = self._make_card(
@@ -2775,6 +2853,146 @@ class LunarSettingsWindow(Gtk.Window):
         refresh_rules_ui()
         wrap.pack_start(card_rules, False, False, 0)
 
+        # Workspace Profiles (v1.2.0)
+        card_prof, _ = self._make_card(
+            "Workspace Profiles & Snap Layouts",
+            "Hover any window's Maximize button for snap zones (50/50, 60/40, Thirds, Quad) or save/restore full workspace layouts.",
+        )
+        prof_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        prof_status = Gtk.Label(label="", xalign=0)
+        prof_status.get_style_context().add_class("lunar-subtitle")
+        prof_bin = script_tool_path("lunar-profiles")
+
+        def _render_profiles(items: list[dict[str, Any]]) -> bool:
+            for ch in list(prof_list_box.get_children()):
+                prof_list_box.remove(ch)
+            for pr in items:
+                pname = str(pr.get("name", ""))
+                desc = str(pr.get("description", "")) or f"{len(pr.get('windows', []))} window(s)"
+                prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                plbl = Gtk.Label(xalign=0)
+                plbl.set_markup(f"<b>{GLib.markup_escape_text(pname)}</b>  <span alpha='70%'>{GLib.markup_escape_text(desc)}</span>")
+                prow.pack_start(plbl, True, True, 0)
+                apply_b = Gtk.Button(label="Apply")
+                apply_b.get_style_context().add_class("lunar-accent-btn")
+                def _on_apply(_b: Gtk.Button, n: str = pname) -> None:
+                    prof_status.set_text(f"Applying profile '{n}'...")
+                    def _w() -> None:
+                        subprocess.run([prof_bin, "apply", n], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+                        GLib.idle_add(prof_status.set_text, f"Applied profile '{n}'.")
+                    threading.Thread(target=_w, daemon=True).start()
+                apply_b.connect("clicked", _on_apply)
+                del_b = Gtk.Button(label="Delete")
+                def _on_del(_b: Gtk.Button, n: str = pname) -> None:
+                    def _w() -> None:
+                        subprocess.run([prof_bin, "delete", n], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                        _refresh_profiles()
+                    threading.Thread(target=_w, daemon=True).start()
+                del_b.connect("clicked", _on_del)
+                prow.pack_end(del_b, False, False, 0)
+                prow.pack_end(apply_b, False, False, 0)
+                prof_list_box.pack_start(prow, False, False, 0)
+            prof_list_box.show_all()
+            return False
+
+        def _refresh_profiles() -> None:
+            def _w() -> None:
+                items: list[dict[str, Any]] = []
+                try:
+                    cp = subprocess.run([prof_bin, "list", "--json"], capture_output=True, text=True, timeout=3, check=False)
+                    if cp.returncode == 0 and cp.stdout.strip():
+                        data = json.loads(cp.stdout)
+                        if isinstance(data, list):
+                            items = data
+                except Exception:
+                    pass
+                GLib.idle_add(_render_profiles, items)
+            threading.Thread(target=_w, daemon=True).start()
+
+        save_prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        prof_name_entry = Gtk.Entry()
+        prof_name_entry.set_placeholder_text("New profile name (e.g. Coding, Streaming)")
+        prof_save_btn = Gtk.Button(label="Save Current Workspace")
+        prof_save_btn.get_style_context().add_class("lunar-accent-btn")
+        def _on_save_prof(_b: Gtk.Button) -> None:
+            nm = prof_name_entry.get_text().strip()
+            if not nm:
+                return
+            prof_name_entry.set_text("")
+            prof_status.set_text(f"Saving '{nm}'...")
+            def _w() -> None:
+                subprocess.run([prof_bin, "save", nm], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                GLib.idle_add(prof_status.set_text, f"Saved workspace profile '{nm}'.")
+                _refresh_profiles()
+            threading.Thread(target=_w, daemon=True).start()
+        prof_save_btn.connect("clicked", _on_save_prof)
+        save_prof_row.pack_start(prof_name_entry, True, True, 0)
+        save_prof_row.pack_end(prof_save_btn, False, False, 0)
+        card_prof.pack_start(prof_list_box, False, False, 4)
+        card_prof.pack_start(save_prof_row, False, False, 4)
+        card_prof.pack_start(prof_status, False, False, 2)
+        _refresh_profiles()
+        wrap.pack_start(card_prof, False, False, 0)
+
+        # Auto Game Mode (v1.2.0)
+        card_gm, _ = self._make_card(
+            "Auto Game Mode",
+            "Automatically pause live wallpapers, silence non-critical notifications, and minimize overhead while fullscreen games run.",
+        )
+        gm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        gm_box.pack_start(self._switch_row(
+            "Enable Auto Game Mode",
+            "Detect fullscreen games (Steam, Sober/Roblox, Minecraft, Wine/Proton) automatically.",
+            "auto_game_mode",
+            reload_wm=False,
+            reload_panel=False,
+        ), False, False, 0)
+        gm_box.pack_start(self._switch_row(
+            "Pause Live Wallpapers in Game Mode",
+            "Freeze animated wallpapers to free GPU/CPU cycles while gaming.",
+            "game_mode_pause_live_wallpaper",
+            reload_wm=False,
+            reload_panel=False,
+        ), False, False, 0)
+        gm_box.pack_start(self._switch_row(
+            "Silence Non-Critical Notifications (DND)",
+            "Suppress popup toasts over fullscreen games while keeping critical alerts & history.",
+            "game_mode_silence_notifications",
+            reload_wm=False,
+            reload_panel=False,
+        ), False, False, 0)
+        gm_box.pack_start(self._switch_row(
+            "Pause Compositor (picom) in Game Mode",
+            "Optional: disable compositor effects for lowest possible frame latency.",
+            "game_mode_pause_compositor",
+            reload_wm=False,
+            reload_panel=False,
+        ), False, False, 0)
+        gm_btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        gm_toggle_btn = Gtk.Button(label="Toggle Game Mode Now")
+        gm_toggle_btn.get_style_context().add_class("lunar-accent-btn")
+        gm_lbl = Gtk.Label(label="", xalign=0)
+        gm_lbl.get_style_context().add_class("lunar-subtitle")
+        def _on_gm_toggle(_b: Gtk.Button) -> None:
+            tool = script_tool_path("lunar-gamemode")
+            def _w() -> None:
+                msg = "Toggled Game Mode"
+                try:
+                    cp = subprocess.run([tool, "toggle", "--json"], capture_output=True, text=True, timeout=5, check=False)
+                    if cp.returncode == 0 and cp.stdout.strip():
+                        d = json.loads(cp.stdout)
+                        msg = "Game Mode: ON" if d.get("active") else "Game Mode: OFF"
+                except Exception:
+                    pass
+                GLib.idle_add(gm_lbl.set_text, msg)
+            threading.Thread(target=_w, daemon=True).start()
+        gm_toggle_btn.connect("clicked", _on_gm_toggle)
+        gm_btn_row.pack_start(gm_toggle_btn, False, False, 0)
+        gm_btn_row.pack_start(gm_lbl, True, True, 4)
+        gm_box.pack_start(gm_btn_row, False, False, 2)
+        card_gm.pack_start(gm_box, False, False, 2)
+        wrap.pack_start(card_gm, False, False, 0)
+
         return wrap
 
     def _on_ws_clicked(self, _btn: Gtk.Button, n: int) -> None:
@@ -2881,7 +3099,19 @@ class LunarSettingsWindow(Gtk.Window):
                     _run_scripts_cmd_async([scripts_bin, "remove", script_id], timeout=5.0)
                 rm_btn.connect("clicked", _on_rm)
 
+                pip_btn = Gtk.Button(label="Pin PiP")
+                def _on_pip(_b: Gtk.Button, tgt: str = target) -> None:
+                    if not tgt:
+                        return
+                    pip_tool = script_tool_path("lunar-pip")
+                    try:
+                        subprocess.Popen([pip_tool, tgt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    except Exception:
+                        pass
+                pip_btn.connect("clicked", _on_pip)
+
                 row.pack_end(rm_btn, False, False, 0)
+                row.pack_end(pip_btn, False, False, 0)
                 row.pack_end(toggle_btn, False, False, 0)
                 list_box.pack_start(row, False, False, 0)
             list_box.show_all()

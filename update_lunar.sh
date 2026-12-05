@@ -25,7 +25,7 @@ plugin, and live-reloads the running Lunar DE session.
 
 Options:
   --build [VERSION]     Build .deb packages first via scripts/build_deb.sh
-                        (defaults to latest version in dist/ or 1.1.14)
+                        (defaults to latest version in dist/ or 1.2.0)
   --rebuild-wallpapers  When used with --build, also rebuild wallpaper packs
   --push                Commit docs/ (APT repo & website) and push to origin
   --no-system-upgrade   Skip apt-get full-upgrade / autoremove / flatpak / snap
@@ -184,7 +184,7 @@ resolve_packages
 
 if [[ "${DO_BUILD}" -eq 1 || -z "${MAIN_DEB}" ]]; then
     if [[ -z "${BUILD_VERSION}" ]]; then
-        BUILD_VERSION="${MAIN_VER:-1.1.14}"
+        BUILD_VERSION="${MAIN_VER:-1.2.0}"
     fi
     log "Building Debian package(s) version ${BUILD_VERSION}..."
     if [[ "${REBUILD_WALLPAPERS}" -eq 1 ]]; then
@@ -283,7 +283,7 @@ else
 fi
 
 STALE_LOCAL=()
-for bin_name in lunar-wm lunar-panel lunar-notify luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-greeter lunar-cursor; do
+for bin_name in lunar-wm lunar-panel lunar-notify luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-greeter lunar-cursor lunar-theme-sync lunar-pip lunar-profiles lunar-gamemode; do
     if [[ -e "/usr/local/bin/${bin_name}" ]]; then
         STALE_LOCAL+=("/usr/local/bin/${bin_name}")
     fi

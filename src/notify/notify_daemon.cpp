@@ -394,7 +394,7 @@ DBusHandlerResult NotifyDaemon::handle_dbus_message(DBusConnection* conn, DBusMe
         if (reply) {
             const char* name = "lunar-notify";
             const char* vendor = "Lunar DE";
-            const char* ver = "1.1.14";
+            const char* ver = "1.2.0";
             const char* spec = "1.2";
             dbus_message_append_args(reply,
                                      DBUS_TYPE_STRING, &name,
@@ -756,8 +756,10 @@ DBusHandlerResult NotifyDaemon::handle_notify_call(DBusConnection* conn, DBusMes
     // Reload settings in case accent or bar layout changed
     settings_ = load_lunar_settings();
 
-    // Suppress visual toast if Do Not Disturb is active, while still logging & broadcasting
-    if (!state_.dnd) {
+    // Suppress visual toast if Do Not Disturb or Game Mode DND is active, while still logging & broadcasting
+    const std::string game_dnd_path = "/tmp/lunar-dnd-" + std::to_string(static_cast<unsigned long>(getuid()));
+    const bool game_mode_dnd = (access(game_dnd_path.c_str(), F_OK) == 0) && (urgency < 2);
+    if (!state_.dnd && !game_mode_dnd) {
         int eff_ms = expire_timeout;
         if (eff_ms < 0) {
             if (urgency == 2) eff_ms = 0;       // Critical stays visible until dismissed
