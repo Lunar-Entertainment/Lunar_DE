@@ -302,7 +302,7 @@ if [[ -n "${GREETER_DEB}" ]] && dpkg-query -W -f='${Status}\n' lunar-greeter 2>/
     log "Upgrading already-installed optional lunar-greeter (${GREETER_VER})..."
     INSTALL_DEBS+=("${GREETER_DEB}")
 fi
-run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall "${INSTALL_DEBS[@]}"
+run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall --allow-downgrades "${INSTALL_DEBS[@]}"
 
 if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]]; then
     log "Upgrading all system packages..."
