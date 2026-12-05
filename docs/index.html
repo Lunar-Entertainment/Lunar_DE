@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.1.9 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.1.9: Modular C++20 libxcb X11 desktop environment featuring instant live XSETTINGS mouse cursor switching across all 8 Lunar Xcursor themes, Lunar Greeter, and Luna Shell.">
+<title>Lunar DE v1.1.10 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.1.10: Modular C++20 libxcb X11 desktop environment featuring server-wide XFixes + libXcursor live mouse cursor hot-swapping across desktop, live wallpaper, and all open apps, Lunar Greeter, and Luna Shell.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.1.9</span>
+      <span class="version-pill">v1.1.10</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.9 • LIVE XSETTINGS CURSOR SWITCHING • 8 LUNAR CURSOR THEMES</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.10 • XFIXES + LIBXCURSOR DESKTOP &amp; APP-WIDE LIVE CURSOR HOT-SWAP</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.1.10</strong></td><td><strong>Server-Wide Live Mouse Cursor Hot-Swap (Desktop + All Open Apps)</strong>: replaced <code>libxcb-cursor</code> (which silently fell back to an unnamed 32px default cursor and overwrote the desktop root cursor) with native <code>libXcursor.so.1</code> + <code>libXfixes.so.3</code> in <code>lunar-wm</code> (<code>apply_root_cursor()</code>) and added full X11 server-side cursor hot-swapping via <code>XFixesChangeCursorByName</code> across all 100+ X11, CSS, and legacy cursor names in <code>lunar-cursor</code> — ensuring the desktop, live wallpaper, panel, titlebars, Electron/Chromium, Firefox, Qt, and GTK apps all update their mouse cursor immediately on click.</td></tr>
           <tr><td><strong>v1.1.9</strong></td><td><strong>Instant Live Mouse Cursor Switching &amp; Built-In XSETTINGS</strong>: fixed cursor theme &amp; size clicks in <code>lunar-settings</code> (<code>_refresh_active_styles</code> + persisting <code>cursor_theme</code>/<code>cursor_size</code> in <code>save_settings()</code> + serialized rapid-click handling), added a native Freedesktop <code>_XSETTINGS_S0</code> cursor broadcaster directly inside <code>lunar-wm</code> publishing <code>Gtk/CursorThemeName</code> and <code>Gtk/CursorThemeSize</code> live so already-open GTK3/GTK4/Chromium/Electron/Firefox/Qt apps switch cursors immediately on click without restarting, and updated <code>lunar-cursor</code> to also reload <code>lunar-panel</code>'s cursor environment live.</td></tr>
           <tr><td><strong>v1.1.8</strong></td><td><strong>8 Custom Lunar DE Mouse Cursor Themes</strong>: added 8 supersampled anti-aliased multi-size (24px / 32px / 48px) Xcursor themes with soft drop shadows, 12-frame animated orbital <code>watch</code> &amp; <code>left_ptr_watch</code> spinners, and full X11/CSS/GTK/Qt/Electron alias coverage — <strong>Lunar-Midnight</strong> (default), <strong>Lunar-Frost</strong>, <strong>Lunar-Cyber</strong>, <strong>Lunar-Aurora</strong>, <strong>Lunar-Emerald</strong>, <strong>Lunar-Solar</strong>, <strong>Lunar-Crimson</strong>, and translucent <strong>Lunar-Glass</strong> (generated via <code>tools/gen_cursors.py</code> and installed to <code>/usr/share/icons/Lunar-*</code>). Added <strong><code>lunar-cursor</code></strong> CLI manager (<code>list</code> / <code>current</code> / <code>set</code> / <code>apply</code>) syncing <code>~/.icons/default/index.theme</code>, <code>~/.Xresources</code> + <code>xrdb</code>, GTK3/GTK4 <code>settings.ini</code>, <code>gsettings</code>, D-Bus activation env, and live X11 root cursor. Added visual <strong>Mouse Cursor Theme</strong> gallery &amp; size picker (24/32/48px) in <code>lunar-settings</code> (Appearance), native <code>libxcb-cursor</code> live root-cursor reload in <code>lunar-wm</code>, Flatpak cursor env forwarding in <code>desktop_apps.cpp</code>, and Login Screen cursor theming in <code>lunar-greeter</code>.</td></tr>
           <tr><td><strong>v1.1.7</strong></td><td><strong>Full-System Security, Stability &amp; Polish Audit (69 verified bugs fixed)</strong>: fixed PAM <code>ctypes</code> <code>strdup</code> heap corruption, multi-monitor primary placement, and seat-grab retry in <code>lunar-lock</code>; hardened <code>lunar-greeter-admin</code> polkit helper by dropping effective privileges to <code>PKEXEC_UID</code> and validating image decoding; fixed stacked multi-monitor <code>_NET_WM_STRUT_PARTIAL</code> workarea collapse, <code>window_rules.ini</code> 1-based workspace/opacity sync, unlimited workspace shrinking &amp; <code>Super+5..9</code> shortcuts, minimized window survival across WM restarts, Alt+Tab grab leaks &amp; custom modifier binding, resize clamp wraparound, drag-to-maximize <code>saved_rect</code> preservation, sticky-window stacking, and async-signal-safe <code>fork()</code> across <code>lunar-wm</code> and <code>lunar-panel</code>; fixed <code>lunar-panel</code> Notification Center IPC redraw wipe, non-blocking subscribe retry, Background Apps footer click guard, taskbar drag grab lock, <code>GnomeAppGrid</code> workspace &amp; dock focus behavior, MPRIS timeouts &amp; safe delimiter parsing, and System Tray sub-second reload + well-known D-Bus <code>NewIcon</code> tracking; fixed FreeType/PNG/JPEG memory safety and <code>draw_arc_aa</code>/newline wrapping in <code>image_utils.cpp</code>; fixed <code>lunar-notify</code> <code>&lt;</code> markup truncation and OSD click-through; fixed Xorg <code>MaxClients</code> leak, zombie reaping, and shell gating in <code>lunar_live.py</code>; fixed Flatpak <code>DISPLAY</code> injection and PID safety in <code>lunar_mcp.py</code>; hardened <code>lunar-connect</code> pairing rate-limiting, keep-alive timeouts, QR v13 BCH, and live-wallpaper status; fixed <code>lunar-settings</code> key preservation and non-blocking UI; and fixed bugs across <code>lunar-terminal</code>, <code>lunar-displays</code>, <code>lunar-capture</code>, <code>lunar-sandbox</code>, <code>lunar-clip</code>, <code>lunar-overview</code>, <code>lunar-desktop-action</code>, <code>lunar-live-wallpaper</code>, <code>lunar-session</code>, <code>lunar-restart-update</code>, <code>lunar-debug</code>, <code>build_deb.sh</code>, and <code>install.sh</code>.</td></tr>
@@ -1249,7 +1250,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.1.9 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.1.10 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1309,7 +1310,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.1.9 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.1.10 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1411,7 +1412,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.9 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.10 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();
