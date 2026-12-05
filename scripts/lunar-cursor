@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""lunar-cursor — List and live-apply Xcursor mouse themes across Lunar DE."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+DEFAULT_THEME = "Lunar-Midnight"
+DEFAULT_SIZE = 24
+VALID_SIZES = (24, 32, 48)
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "lunar-de"
+    return Path.home() / ".config" / "lunar-de"
+
+
+def settings_ini_path() -> Path:
+    return config_dir() / "settings.ini"
+
+
+def cursor_search_dirs() -> list[Path]:
+    dirs: list[Path] = [
+        Path.home() / ".icons",
+        Path.home() / ".local" / "share" / "icons",
+        Path("/usr/share/icons"),
+        Path("/usr/local/share/icons"),
+    ]
+    repo_cursors = Path(__file__).resolve().parent.parent / "assets" / "cursors"
+    if repo_cursors.is_dir():
+        dirs.append(repo_cursors)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        try:
+            key = str(d.resolve()) if d.exists() else str(d)
+        except OSError:
+            key = str(d)
+        if key not in seen and d.is_dir():
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def discover_cursor_themes() -> list[dict[str, str]]:
+    found: dict[str, dict[str, str]] = {}
+    for base in cursor_search_dirs():
+        try:
+            entries = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            tid = entry.name
+            if tid in ("default", "hicolor") or tid in found:
+                continue
+            cdir = entry / "cursors"
+            if not cdir.is_dir():
+                continue
+            if not any((cdir / n).exists() for n in ("left_ptr", "default", "arrow")):
+                continue
+            name = tid
+            comment = ""
+            for meta in (entry / "index.theme", entry / "cursor.theme"):
+                if meta.is_file():
+                    try:
+                        for ln in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            s = ln.strip()
+                            if s.startswith("Name=") and name == tid:
+                                name = s.split("=", 1)[1].strip() or tid
+                            elif s.startswith("Comment=") and not comment:
+                                comment = s.split("=", 1)[1].strip()
+                    except OSError:
+                        pass
+                    break
+            preview = entry / "preview.png"
+            found[tid] = {
+                "id": tid,
+                "name": name,
+                "comment": comment,
+                "path": str(entry),
+                "preview": str(preview) if preview.is_file() else "",
+                "is_lunar": "1" if tid.startswith("Lunar-") else "0",
+            }
+
+    # Sort Lunar-* themes first (Lunar-Midnight at top), then system themes alphabetically
+    def _sort_key(item: dict[str, str]) -> tuple[int, int, str]:
+        tid = item["id"]
+        is_lunar = 0 if tid.startswith("Lunar-") else 1
+        is_sig = 0 if tid == DEFAULT_THEME else 1
+        return (is_lunar, is_sig, tid.lower())
+
+    return sorted(found.values(), key=_sort_key)
+
+
+def read_current_cursor() -> tuple[str, int]:
+    theme = DEFAULT_THEME
+    size = DEFAULT_SIZE
+    ini = settings_ini_path()
+    if ini.is_file():
+        try:
+            for raw in ini.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                kl = k.strip().lower()
+                val = v.strip()
+                if kl == "cursor_theme" and val:
+                    theme = val
+                elif kl == "cursor_size" and val.isdigit():
+                    size = max(16, min(64, int(val)))
+        except OSError:
+            pass
+    return theme, size
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def save_cursor_to_settings(theme: str, size: int) -> None:
+    ini = settings_ini_path()
+    lines: list[str] = []
+    if ini.is_file():
+        try:
+            lines = ini.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+    out: list[str] = []
+    saw_theme = False
+    saw_size = False
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith(("#", ";", "[")) and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            if k == "cursor_theme":
+                out.append(f"cursor_theme={theme}")
+                saw_theme = True
+                continue
+            if k == "cursor_size":
+                out.append(f"cursor_size={size}")
+                saw_size = True
+                continue
+        out.append(ln)
+    if not saw_theme:
+        out.append(f"cursor_theme={theme}")
+    if not saw_size:
+        out.append(f"cursor_size={size}")
+    _atomic_write(ini, "\n".join(out) + "\n")
+
+
+def _update_gtk_settings_ini(path: Path, theme: str, size: int) -> None:
+    lines: list[str] = []
+    if path.is_file():
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+
+    out: list[str] = []
+    in_settings = False
+    has_settings_sec = False
+    wrote_theme = False
+    wrote_size = False
+
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if in_settings:
+                if not wrote_theme:
+                    out.append(f"gtk-cursor-theme-name={theme}")
+                    wrote_theme = True
+                if not wrote_size:
+                    out.append(f"gtk-cursor-theme-size={size}")
+                    wrote_size = True
+            in_settings = (st == "[Settings]")
+            if in_settings:
+                has_settings_sec = True
+            out.append(ln)
+            continue
+        if in_settings and "=" in st and not st.startswith(("#", ";")):
+            k = st.split("=", 1)[0].strip()
+            if k == "gtk-cursor-theme-name":
+                out.append(f"gtk-cursor-theme-name={theme}")
+                wrote_theme = True
+                continue
+            if k == "gtk-cursor-theme-size":
+                out.append(f"gtk-cursor-theme-size={size}")
+                wrote_size = True
+                continue
+        out.append(ln)
+
+    if in_settings:
+        if not wrote_theme:
+            out.append(f"gtk-cursor-theme-name={theme}")
+        if not wrote_size:
+            out.append(f"gtk-cursor-theme-size={size}")
+    elif not has_settings_sec:
+        if out and out[-1] != "":
+            out.append("")
+        out.append("[Settings]")
+        out.append(f"gtk-cursor-theme-name={theme}")
+        out.append(f"gtk-cursor-theme-size={size}")
+
+    _atomic_write(path, "\n".join(out) + "\n")
+
+
+def _update_xresources(theme: str, size: int) -> None:
+    xr = Path.home() / ".Xresources"
+    lines: list[str] = []
+    if xr.is_file():
+        try:
+            lines = xr.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+    out: list[str] = []
+    saw_theme = False
+    saw_size = False
+    for ln in lines:
+        if re.match(r"^\s*Xcursor\.theme\s*:", ln):
+            out.append(f"Xcursor.theme: {theme}")
+            saw_theme = True
+            continue
+        if re.match(r"^\s*Xcursor\.size\s*:", ln):
+            out.append(f"Xcursor.size: {size}")
+            saw_size = True
+            continue
+        out.append(ln)
+    if not saw_theme:
+        out.append(f"Xcursor.theme: {theme}")
+    if not saw_size:
+        out.append(f"Xcursor.size: {size}")
+    _atomic_write(xr, "\n".join(out) + "\n")
+
+
+def _notify_wm_reload() -> None:
+    """Send _LUNAR_WM_ACTION = 6 (reload settings) so lunar-wm refreshes root cursor live."""
+    disp_str = os.environ.get("DISPLAY")
+    if not disp_str:
+        return
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XSendEvent.restype = ctypes.c_int
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        class _XClientMessageEvent(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("l", ctypes.c_long * 5),
+            ]
+
+        dpy = x11.XOpenDisplay(disp_str.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            atom = x11.XInternAtom(dpy, b"_LUNAR_WM_ACTION", 0)
+            if atom:
+                ev = _XClientMessageEvent()
+                ev.type = 33  # ClientMessage
+                ev.display = dpy
+                ev.window = root
+                ev.message_type = atom
+                ev.format = 32
+                ev.l[0] = 6  # kWmReloadSettings
+                # SubstructureRedirectMask | SubstructureNotifyMask = 0x00180000
+                x11.XSendEvent(dpy, root, 0, 0x00180000, ctypes.byref(ev))
+                x11.XFlush(dpy)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def apply_cursor_theme(theme: str, size: int, notify_wm: bool = True) -> None:
+    size = max(16, min(64, int(size)))
+
+    # 1. ~/.icons/default/index.theme (universal Xcursor / Qt / Electron / SDL fallback)
+    default_idx = Path.home() / ".icons" / "default" / "index.theme"
+    _atomic_write(
+        default_idx,
+        "[Icon Theme]\n"
+        "Name=Default\n"
+        "Comment=Default Cursor Theme\n"
+        f"Inherits={theme}\n",
+    )
+
+    # 2. GTK3 & GTK4 settings.ini
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    _update_gtk_settings_ini(xdg_cfg / "gtk-3.0" / "settings.ini", theme, size)
+    _update_gtk_settings_ini(xdg_cfg / "gtk-4.0" / "settings.ini", theme, size)
+
+    # 3. ~/.Xresources + xrdb -merge
+    _update_xresources(theme, size)
+
+    env = os.environ.copy()
+    env["XCURSOR_THEME"] = theme
+    env["XCURSOR_SIZE"] = str(size)
+    if shutil.which("xrdb") and env.get("DISPLAY"):
+        subprocess.run(
+            ["xrdb", "-merge"],
+            input=f"Xcursor.theme: {theme}\nXcursor.size: {size}\n",
+            text=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+
+    # 4. gsettings (GNOME / GTK portals / Flatpaks)
+    if shutil.which("gsettings"):
+        for key, val in (("cursor-theme", theme), ("cursor-size", str(size))):
+            subprocess.run(
+                ["gsettings", "set", "org.gnome.desktop.interface", key, val],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+
+    # 5. Propagate to D-Bus / systemd user activation environment
+    if shutil.which("dbus-update-activation-environment") and env.get("DBUS_SESSION_BUS_ADDRESS"):
+        subprocess.run(
+            ["dbus-update-activation-environment", "--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+
+    # 6. Apply to live X11 root window immediately + notify lunar-wm
+    if shutil.which("xsetroot") and env.get("DISPLAY"):
+        subprocess.run(
+            ["xsetroot", "-cursor_name", "left_ptr"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    if notify_wm:
+        _notify_wm_reload()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lunar DE Mouse Cursor Theme Manager")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_list = sub.add_parser("list", help="List available cursor themes")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_cur = sub.add_parser("current", help="Show active cursor theme and size")
+    p_cur.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_set = sub.add_parser("set", help="Save and live-apply a cursor theme")
+    p_set.add_argument("theme", help="Cursor theme ID (e.g. Lunar-Midnight)")
+    p_set.add_argument("size", nargs="?", type=int, default=None, help="Cursor size in px (24, 32, 48)")
+    p_set.add_argument("--no-wm-notify", action="store_true")
+
+    p_apply = sub.add_parser("apply", help="Apply saved cursor theme from settings.ini")
+    p_apply.add_argument("--no-wm-notify", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "list":
+        themes = discover_cursor_themes()
+        if args.json:
+            print(json.dumps(themes, indent=2))
+        else:
+            cur_t, cur_s = read_current_cursor()
+            for t in themes:
+                mark = "*" if t["id"] == cur_t else " "
+                print(f"{mark} {t['id']:18s}  {t['name']}  ({t['path']})")
+        return 0
+
+    if args.cmd == "current":
+        theme, size = read_current_cursor()
+        if args.json:
+            print(json.dumps({"theme": theme, "size": size}))
+        else:
+            print(f"{theme} {size}")
+        return 0
+
+    if args.cmd == "set":
+        cur_t, cur_s = read_current_cursor()
+        target_theme = str(args.theme).strip()
+        target_size = int(args.size) if args.size is not None else cur_s
+        target_size = max(16, min(64, target_size))
+        available = {t["id"] for t in discover_cursor_themes()}
+        if available and target_theme not in available:
+            print(f"lunar-cursor: theme '{target_theme}' not found (available: {', '.join(sorted(available))})", file=sys.stderr)
+            return 1
+        save_cursor_to_settings(target_theme, target_size)
+        apply_cursor_theme(target_theme, target_size, notify_wm=not args.no_wm_notify)
+        print(json.dumps({"ok": True, "theme": target_theme, "size": target_size}))
+        return 0
+
+    if args.cmd == "apply":
+        theme, size = read_current_cursor()
+        apply_cursor_theme(theme, size, notify_wm=not args.no_wm_notify)
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

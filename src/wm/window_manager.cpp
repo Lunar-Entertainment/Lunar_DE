@@ -277,7 +277,53 @@ void WindowManager::setup_root_visuals() {
     xcb_clear_area(conn_, 0, screen_->root, 0, 0, 0, 0);
     prev_wallpaper_pixels_.assign(static_cast<size_t>(screen_width_) * screen_height_, 0x0b101b);
     apply_wallpaper(false);
+    apply_root_cursor();
+}
 
+void WindowManager::apply_root_cursor() {
+    if (!conn_ || !screen_) return;
+    if (!settings_.cursor_theme.empty()) {
+        setenv("XCURSOR_THEME", settings_.cursor_theme.c_str(), 1);
+    }
+    const std::string sz_str = std::to_string(std::clamp(settings_.cursor_size, 16, 64));
+    setenv("XCURSOR_SIZE", sz_str.c_str(), 1);
+
+    // Prefer themed Xcursor via libxcb-cursor.so.0 (dynamically loaded)
+    struct xcb_cursor_context_t;
+    using CtxNewFn = int (*)(xcb_connection_t*, xcb_screen_t*, xcb_cursor_context_t**);
+    using LoadCurFn = xcb_cursor_t (*)(xcb_cursor_context_t*, const char*);
+    using CtxFreeFn = void (*)(xcb_cursor_context_t*);
+
+    static void* xcur_handle = dlopen("libxcb-cursor.so.0", RTLD_LAZY | RTLD_LOCAL);
+    static auto ctx_new_fn = xcur_handle
+        ? reinterpret_cast<CtxNewFn>(dlsym(xcur_handle, "xcb_cursor_context_new"))
+        : nullptr;
+    static auto load_cur_fn = xcur_handle
+        ? reinterpret_cast<LoadCurFn>(dlsym(xcur_handle, "xcb_cursor_load_cursor"))
+        : nullptr;
+    static auto ctx_free_fn = xcur_handle
+        ? reinterpret_cast<CtxFreeFn>(dlsym(xcur_handle, "xcb_cursor_context_free"))
+        : nullptr;
+
+    if (ctx_new_fn && load_cur_fn && ctx_free_fn) {
+        xcb_cursor_context_t* cctx = nullptr;
+        if (ctx_new_fn(conn_, screen_, &cctx) >= 0 && cctx) {
+            xcb_cursor_t cur = load_cur_fn(cctx, "left_ptr");
+            if (cur == XCB_NONE) {
+                cur = load_cur_fn(cctx, "default");
+            }
+            if (cur != XCB_NONE) {
+                xcb_change_window_attributes(conn_, screen_->root, XCB_CW_CURSOR, &cur);
+                xcb_free_cursor(conn_, cur);
+                ctx_free_fn(cctx);
+                xcb_flush(conn_);
+                return;
+            }
+            ctx_free_fn(cctx);
+        }
+    }
+
+    // Fallback to core X11 cursor font
     xcb_font_t cursor_font = xcb_generate_id(conn_);
     auto font_cookie = xcb_open_font_checked(conn_, cursor_font, 6, "cursor");
     UniqueMalloc<xcb_generic_error_t> font_err(xcb_request_check(conn_, font_cookie));
@@ -288,6 +334,7 @@ void WindowManager::setup_root_visuals() {
         xcb_change_window_attributes(conn_, screen_->root, XCB_CW_CURSOR, &cursor);
         xcb_free_cursor(conn_, cursor);
         xcb_close_font(conn_, cursor_font);
+        xcb_flush(conn_);
     }
 }
 
@@ -866,6 +913,7 @@ void WindowManager::set_num_desktops(uint32_t next_desks) {
 void WindowManager::reload_settings() {
     settings_ = load_lunar_settings();
     load_window_rules();
+    apply_root_cursor();
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
     set_num_desktops(static_cast<uint32_t>(std::clamp(settings_.workspaces, 1, 100)));
 

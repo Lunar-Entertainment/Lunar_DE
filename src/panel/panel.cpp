@@ -7695,6 +7695,11 @@ constexpr std::array<RunActionDef, 28> kRunActions = {{
 
 void Panel::load_bar_layout() {
     settings_ = load_lunar_settings();
+    if (!settings_.cursor_theme.empty()) {
+        setenv("XCURSOR_THEME", settings_.cursor_theme.c_str(), 1);
+    }
+    const std::string xcs = std::to_string(std::clamp(settings_.cursor_size, 16, 64));
+    setenv("XCURSOR_SIZE", xcs.c_str(), 1);
     const std::string n = normalize_panel_layout(settings_.panel_layout);
     if (n == "taskbar") bar_layout_ = BarLayout::Taskbar;
     else if (n == "taskbar-top") bar_layout_ = BarLayout::TaskbarTop;

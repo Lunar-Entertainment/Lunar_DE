@@ -70,6 +70,13 @@ fi
 if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
     export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 fi
+CURSOR_TOOL="${BIN_DIR}/lunar-cursor"
+[[ -x "${CURSOR_TOOL}" ]] || CURSOR_TOOL="$(command -v lunar-cursor || true)"
+if [[ -n "${CURSOR_TOOL}" && -x "${CURSOR_TOOL}" ]]; then
+    read -r _CUR_THEME _CUR_SIZE < <("${CURSOR_TOOL}" current 2>/dev/null || echo "Lunar-Midnight 24")
+    export XCURSOR_THEME="${_CUR_THEME:-Lunar-Midnight}"
+    export XCURSOR_SIZE="${_CUR_SIZE:-24}"
+fi
 
 if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
@@ -102,9 +109,14 @@ EOF
             XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
             SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
             GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
+            ${XCURSOR_THEME:+XCURSOR_THEME} \
+            ${XCURSOR_SIZE:+XCURSOR_SIZE} \
             ${LUNAR_LIVE_TMP_DIR:+LUNAR_LIVE_TMP_DIR} \
             ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
             2>/dev/null || true
+    fi
+    if [[ -n "${CURSOR_TOOL}" && -x "${CURSOR_TOOL}" ]]; then
+        "${CURSOR_TOOL}" apply --no-wm-notify 2>/dev/null || true
     fi
 
     if command -v systemctl >/dev/null 2>&1; then

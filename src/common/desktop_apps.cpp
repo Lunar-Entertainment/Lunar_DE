@@ -1199,6 +1199,28 @@ void AppRegistry::launch_app(const DesktopApp& app) {
             " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
             " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
             " --unset-env=GIO_USE_VFS";
+        if (const char* xct = std::getenv("XCURSOR_THEME"); xct && *xct) {
+            bool safe_theme = true;
+            for (const char* p = xct; *p; ++p) {
+                const unsigned char ch = static_cast<unsigned char>(*p);
+                if (!(std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.')) {
+                    safe_theme = false;
+                    break;
+                }
+            }
+            if (safe_theme) {
+                extra += " --env=XCURSOR_THEME=" + std::string(xct);
+            }
+        }
+        if (const char* xcs = std::getenv("XCURSOR_SIZE"); xcs && *xcs) {
+            bool digits = true;
+            for (const char* p = xcs; *p; ++p) {
+                if (!std::isdigit(static_cast<unsigned char>(*p))) { digits = false; break; }
+            }
+            if (digits) {
+                extra += " --env=XCURSOR_SIZE=" + std::string(xcs);
+            }
+        }
         if (has_nvidia_gpu() && cmd.find("WEBKIT_DISABLE_DMABUF_RENDERER") == std::string::npos) {
             extra += " --env=WEBKIT_DISABLE_DMABUF_RENDERER=1";
         }

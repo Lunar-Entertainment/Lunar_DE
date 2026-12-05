@@ -221,6 +221,7 @@ private:
     void ensure_root_pixmaps();
     bool publish_root_pixels(const std::vector<uint32_t>& pixels);
     void apply_wallpaper(bool animate = false);
+    void apply_root_cursor();
     void finalize_root_wallpaper(const ImageBuffer& img);
     void reload_desktop_icons();
     void reload_settings();

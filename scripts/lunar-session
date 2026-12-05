@@ -40,6 +40,17 @@ if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
     export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 fi
 
+# Apply configured Lunar DE mouse cursor theme & size (default: Lunar-Midnight 24px)
+LUNAR_CURSOR_TOOL="$(resolve_bin lunar-cursor)"
+if [[ -x "${LUNAR_CURSOR_TOOL}" ]]; then
+    read -r _CUR_THEME _CUR_SIZE < <("${LUNAR_CURSOR_TOOL}" current 2>/dev/null || echo "Lunar-Midnight 24")
+    export XCURSOR_THEME="${_CUR_THEME:-Lunar-Midnight}"
+    export XCURSOR_SIZE="${_CUR_SIZE:-24}"
+else
+    export XCURSOR_THEME="${XCURSOR_THEME:-Lunar-Midnight}"
+    export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+fi
+
 UID_TAG="$(id -u)"
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && -w "${XDG_RUNTIME_DIR}" ]]; then
     export LUNAR_LIVE_TMP_DIR="${XDG_RUNTIME_DIR}"
@@ -114,6 +125,7 @@ EOF
             XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
             SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
             GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
+            XCURSOR_THEME XCURSOR_SIZE \
             ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
             2>/dev/null || true
     fi
@@ -124,8 +136,13 @@ EOF
             XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
             SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
             GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
+            XCURSOR_THEME XCURSOR_SIZE \
             ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
             2>/dev/null || true
+    fi
+
+    if [[ -x "${LUNAR_CURSOR_TOOL}" ]]; then
+        "${LUNAR_CURSOR_TOOL}" apply --no-wm-notify 2>/dev/null || true
     fi
 
     if command -v systemctl >/dev/null 2>&1; then

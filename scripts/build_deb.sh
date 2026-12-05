@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.1.7}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.1.8}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -74,6 +74,7 @@ install -m 0755 "${ROOT_DIR}/scripts/lunar-clip" "${STAGE_DIR}/usr/bin/lunar-cli
 install -m 0755 "${ROOT_DIR}/scripts/lunar-overview" "${STAGE_DIR}/usr/bin/lunar-overview"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-whats-new" "${STAGE_DIR}/usr/bin/lunar-whats-new"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-greeter-admin" "${STAGE_DIR}/usr/bin/lunar-greeter-admin"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-cursor" "${STAGE_DIR}/usr/bin/lunar-cursor"
 
 install -m 0644 "${ROOT_DIR}/config/lunar-displays.desktop" "${STAGE_DIR}/usr/share/applications/lunar-displays.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-settings.desktop" "${STAGE_DIR}/usr/share/applications/lunar-settings.desktop"
@@ -109,6 +110,11 @@ mkdir -p "${DIST_DIR}"
 # and every .deb remains under GitHub's 100 MB push limit.
 if [[ -d "${ROOT_DIR}/assets/live-wallpapers" ]]; then
     cp -a "${ROOT_DIR}/assets/live-wallpapers/." "${STAGE_DIR}/usr/share/lunar-de/assets/live-wallpapers/"
+fi
+
+if [[ -d "${ROOT_DIR}/assets/cursors" ]]; then
+    mkdir -p "${STAGE_DIR}/usr/share/icons"
+    cp -a "${ROOT_DIR}/assets/cursors/." "${STAGE_DIR}/usr/share/icons/"
 fi
 
 if [[ -d "${ROOT_DIR}/antigravity-plugin/lunar-de" ]]; then
@@ -175,7 +181,7 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
 Depends: libc6, libstdc++6, libdbus-1-3, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= ${WP_VERSION}), lunar-de-wallpapers-2 (>= ${WP_VERSION}), lunar-de-wallpapers-3 (>= ${WP_VERSION})
-Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr
+Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcb-cursor0
 Description: Minimal modular C++20 X11 Desktop Environment
  Lunar DE is built from scratch in C++20 directly on libxcb and libdbus-1,
  featuring multi-monitor RandR support, Aero Snap, 6 panel & dock layouts

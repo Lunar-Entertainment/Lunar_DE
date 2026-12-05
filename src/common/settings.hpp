@@ -43,6 +43,8 @@ struct LunarSettings {
     bool live_wallpaper_pause_fullscreen = true;
     std::string terminal_theme = "midnight"; // midnight, aurora, cyber, ember, frost
     int terminal_opacity = 92;             // 75..100
+    std::string cursor_theme = "Lunar-Midnight";
+    int cursor_size = 24;                  // 16..64
     bool connect_enabled = false;
     int connect_port = 17161;              // 1024..65535
     std::string connect_remote_url;        // optional custom HTTPS/Funnel URL
@@ -433,6 +435,10 @@ inline LunarSettings load_lunar_settings() {
                 s.terminal_theme = normalize_terminal_theme(v);
             } else if (k == "terminal_opacity") {
                 s.terminal_opacity = detail::parse_int_val(v, s.terminal_opacity, 55, 100);
+            } else if (k == "cursor_theme") {
+                if (!v.empty()) s.cursor_theme = v;
+            } else if (k == "cursor_size") {
+                s.cursor_size = detail::parse_int_val(v, s.cursor_size, 16, 64);
             } else if (k == "connect_enabled") {
                 s.connect_enabled = detail::parse_bool_val(v, s.connect_enabled);
             } else if (k == "connect_port") {
@@ -479,6 +485,8 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
     s.live_wallpaper_engine = normalize_live_engine(s.live_wallpaper_engine);
     s.terminal_theme = normalize_terminal_theme(s.terminal_theme);
     s.terminal_opacity = std::clamp(s.terminal_opacity, 55, 100);
+    if (s.cursor_theme.empty()) s.cursor_theme = "Lunar-Midnight";
+    s.cursor_size = std::clamp(s.cursor_size, 16, 64);
     s.connect_port = std::clamp(s.connect_port, 1024, 65535);
 
     const std::filesystem::path ini_path = dir / "settings.ini";
@@ -516,6 +524,8 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
             << (s.live_wallpaper_pause_fullscreen ? "true" : "false") << '\n'
             << "terminal_theme=" << s.terminal_theme << '\n'
             << "terminal_opacity=" << s.terminal_opacity << '\n'
+            << "cursor_theme=" << s.cursor_theme << '\n'
+            << "cursor_size=" << s.cursor_size << '\n'
             << "connect_enabled=" << (s.connect_enabled ? "true" : "false") << '\n'
             << "connect_port=" << s.connect_port << '\n'
             << "connect_remote_url=" << s.connect_remote_url << '\n';

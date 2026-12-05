@@ -64,6 +64,8 @@ class GreeterConfig:
     clock_format: str = "24h"
     unknown_de_mode: str = "custom"  # custom | auto
     allow_power_actions: bool = True
+    cursor_theme: str = "Lunar-Midnight"
+    cursor_size: int = 24
 
 
 @dataclasses.dataclass
@@ -168,6 +170,10 @@ def load_greeter_config(explicit_path: str | None = None) -> GreeterConfig:
         cfg.unknown_de_mode = "auto" if um == "auto" else "custom"
     if "allow_power_actions" in kv:
         cfg.allow_power_actions = _parse_bool(kv["allow_power_actions"], True)
+    if "cursor_theme" in kv and kv["cursor_theme"]:
+        cfg.cursor_theme = kv["cursor_theme"]
+    if "cursor_size" in kv:
+        cfg.cursor_size = _parse_int(kv["cursor_size"], 24, 16, 64)
     return cfg
 
 
@@ -1895,6 +1901,10 @@ def main(argv: list[str] | None = None) -> int:
             "categories": {cat: [dataclasses.asdict(s) for s in items] for cat, items in grouped},
         }, indent=2))
         return 0
+
+    if cfg.cursor_theme:
+        os.environ["XCURSOR_THEME"] = cfg.cursor_theme
+    os.environ["XCURSOR_SIZE"] = str(max(16, min(64, cfg.cursor_size)))
 
     import gi
     gi.require_version("Gtk", "3.0")

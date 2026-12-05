@@ -19,7 +19,7 @@ for script_name in \
     lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings \
     lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal \
     lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher \
-    lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin
+    lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-cursor
 do
     sudo install -Dm755 "${ROOT_DIR}/scripts/${script_name}" "/usr/local/bin/${script_name}"
 done
@@ -46,6 +46,10 @@ sudo mkdir -p /usr/local/share/lunar-de/assets/wallpapers /usr/local/share/lunar
 sudo cp -f "${ROOT_DIR}/assets/wallpapers/"* /usr/local/share/lunar-de/assets/wallpapers/
 if [[ -d "${ROOT_DIR}/assets/live-wallpapers" ]]; then
     sudo cp -a "${ROOT_DIR}/assets/live-wallpapers/." /usr/local/share/lunar-de/assets/live-wallpapers/
+fi
+if [[ -d "${ROOT_DIR}/assets/cursors" ]]; then
+    sudo mkdir -p /usr/share/icons
+    sudo cp -a "${ROOT_DIR}/assets/cursors/." /usr/share/icons/
 fi
 
 sudo install -Dm644 "${ROOT_DIR}/scripts/lunar.desktop" /usr/share/xsessions/lunar.desktop
