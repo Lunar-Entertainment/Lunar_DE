@@ -23,7 +23,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 OUT_ROOT = ROOT_DIR / "assets" / "cursors"
 
 SIZES = (24, 32, 48)
-SS = 4  # 4x supersampling for crisp vector anti-aliasing
+SS = 6  # 6x supersampling for ultra-smooth anti-aliased rounded corners
 XCURSOR_IMAGE_TYPE = 0xFFFD0002
 
 # ---------------------------------------------------------------------------
@@ -258,12 +258,12 @@ def _render_vector(
         sr, sg, sb, sa = _rgba(theme, "shadow")
         alpha_ch = im_premul.getchannel("A")
         sh_im = Image.new("RGBA", (hi, hi), (int(sr * 255), int(sg * 255), int(sb * 255), 0))
-        sh_alpha = alpha_ch.point(lambda v: int(v * sa))
+        sh_alpha = alpha_ch.point(lambda v: int(v * sa * 0.88))
         sh_im.putalpha(sh_alpha)
-        sh_im = sh_im.filter(ImageFilter.GaussianBlur(radius=max(1.5, hi * 0.032)))
-        # Offset shadow slightly down-right
-        off_x = max(1, int(round(hi * 0.025)))
-        off_y = max(1, int(round(hi * 0.038)))
+        sh_im = sh_im.filter(ImageFilter.GaussianBlur(radius=max(1.8, hi * 0.036)))
+        # Subtle modern down-right shadow offset
+        off_x = max(1, int(round(hi * 0.018)))
+        off_y = max(1, int(round(hi * 0.034)))
         canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
         canvas.paste(sh_im, (off_x, off_y))
         # Unpremultiply foreground before alpha_composite
@@ -337,6 +337,50 @@ def _write_xcursor(path: Path, frames: list[tuple[int, int, int, int, bytes]]) -
     path.write_bytes(file_hdr + toc_bytes + chunks)
 
 
+def _rounded_polygon(
+    ctx: cairo.Context,
+    pts: list[tuple[float, float]],
+    radii: float | list[float],
+) -> None:
+    """Trace a closed polygon with smooth tangent Bezier corner fillets at every vertex."""
+    n = len(pts)
+    if n < 3:
+        return
+    r_list = [radii] * n if isinstance(radii, (int, float)) else list(radii)
+    starts: list[tuple[float, float]] = []
+    ends: list[tuple[float, float]] = []
+    for i in range(n):
+        p_prev = pts[(i - 1) % n]
+        p_curr = pts[i]
+        p_next = pts[(i + 1) % n]
+        v1x, v1y = p_prev[0] - p_curr[0], p_prev[1] - p_curr[1]
+        v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        if l1 < 1e-6 or l2 < 1e-6:
+            starts.append(p_curr)
+            ends.append(p_curr)
+            continue
+        r = max(0.0, min(r_list[i], l1 * 0.45, l2 * 0.45))
+        starts.append((p_curr[0] + v1x / l1 * r, p_curr[1] + v1y / l1 * r))
+        ends.append((p_curr[0] + v2x / l2 * r, p_curr[1] + v2y / l2 * r))
+
+    ctx.new_sub_path()
+    ctx.move_to(*ends[-1])
+    for i in range(n):
+        p_curr = pts[i]
+        s = starts[i]
+        e = ends[i]
+        ctx.line_to(*s)
+        # Smooth cubic approximation of a quadratic fillet through vertex p_curr
+        c1x = s[0] + (2.0 / 3.0) * (p_curr[0] - s[0])
+        c1y = s[1] + (2.0 / 3.0) * (p_curr[1] - s[1])
+        c2x = e[0] + (2.0 / 3.0) * (p_curr[0] - e[0])
+        c2y = e[1] + (2.0 / 3.0) * (p_curr[1] - e[1])
+        ctx.curve_to(c1x, c1y, c2x, c2y, e[0], e[1])
+    ctx.close_path()
+
+
 def _fill_grad(ctx: cairo.Context, theme: dict[str, object], x0: float, y0: float, x1: float, y1: float) -> None:
     pat = cairo.LinearGradient(x0, y0, x1, y1)
     pat.add_color_stop_rgba(0.0, *_rgba(theme, "fill2"))
@@ -344,19 +388,29 @@ def _fill_grad(ctx: cairo.Context, theme: dict[str, object], x0: float, y0: floa
     ctx.set_source(pat)
 
 
-def _stroke_and_fill(ctx: cairo.Context, theme: dict[str, object], lw: float = 1.65,
+def _stroke_and_fill(ctx: cairo.Context, theme: dict[str, object], lw: float = 1.55,
                      gx0: float = 4, gy0: float = 4, gx1: float = 26, gy1: float = 28) -> None:
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     _fill_grad(ctx, theme, gx0, gy0, gx1, gy1)
     ctx.fill_preserve()
+    # Subtle inner glass sheen along top-left edge for modern depth
+    ctx.save()
+    ctx.clip_preserve()
+    sheen = cairo.LinearGradient(gx0, gy0, gx1, gy1)
+    sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14)
+    sheen.add_color_stop_rgba(0.45, 1.0, 1.0, 1.0, 0.02)
+    sheen.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+    ctx.set_source(sheen)
+    ctx.paint()
+    ctx.restore()
     ctx.set_source_rgba(*_rgba(theme, "stroke"))
     ctx.set_line_width(lw)
     ctx.stroke()
 
 
 # ---------------------------------------------------------------------------
-# Vector Cursor Shapes (32x32 design space)
+# Vector Cursor Shapes (32x32 design space — Modern Smooth Rounded Geometry)
 # ---------------------------------------------------------------------------
 
 def draw_left_ptr(ctx: cairo.Context, theme: dict[str, object], scale: float = 1.0,
@@ -365,23 +419,37 @@ def draw_left_ptr(ctx: cairo.Context, theme: dict[str, object], scale: float = 1
     ctx.translate(ox, oy)
     ctx.scale(scale, scale)
 
-    # Modern sculpted asymmetric arrow with subtle curved inner notch
-    ctx.move_to(5.0, 3.0)
-    ctx.line_to(5.0, 23.2)
-    ctx.line_to(9.7, 18.7)
-    ctx.line_to(13.1, 26.5)
-    ctx.curve_to(13.6, 27.6, 15.1, 27.7, 15.9, 27.1)
-    ctx.curve_to(16.7, 26.5, 16.9, 25.4, 16.3, 24.3)
-    ctx.line_to(12.9, 17.1)
-    ctx.line_to(19.6, 16.9)
+    # Modern Bibata/macOS-inspired sculpted pointer:
+    # Smoothly rounded precision tip, gently curved wings, soft rounded outer corners,
+    # and an organic concave inner sweep flowing into a sleek pill-rounded tail.
+    ctx.move_to(6.2, 3.8)
+    # Soft rounded apex (hotspot at 5.2, 3.2)
+    ctx.curve_to(5.1, 2.9, 4.7, 3.6, 4.7, 5.0)
+    # Smooth left spine curving gently down to rounded bottom-left wing
+    ctx.curve_to(4.7, 10.6, 4.8, 16.5, 4.9, 20.6)
+    ctx.curve_to(4.95, 22.3, 6.2, 22.9, 7.6, 21.8)
+    # Smooth inner left notch flowing into tail
+    ctx.curve_to(8.8, 20.8, 9.6, 19.9, 10.3, 19.6)
+    ctx.curve_to(10.8, 19.4, 11.2, 20.1, 11.7, 21.2)
+    # Sleek tapered rounded tail
+    ctx.line_to(13.2, 24.8)
+    ctx.curve_to(13.8, 26.2, 15.4, 26.7, 16.6, 26.0)
+    ctx.curve_to(17.7, 25.3, 17.9, 23.9, 17.2, 22.5)
+    ctx.line_to(15.5, 19.0)
+    # Smooth inner right notch sweeping cleanly to rounded right wing
+    ctx.curve_to(15.0, 18.0, 15.4, 17.5, 16.6, 17.4)
+    ctx.curve_to(17.8, 17.3, 19.1, 17.2, 20.1, 17.1)
+    ctx.curve_to(21.7, 16.9, 22.1, 15.5, 20.9, 14.3)
+    # Gently bowed modern right edge sweeping back to apex
+    ctx.curve_to(16.9, 10.7, 11.2, 6.8, 6.2, 3.8)
     ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.7, gx0=5, gy0=3, gx1=19, gy1=26)
+    _stroke_and_fill(ctx, theme, lw=1.6, gx0=4.5, gy0=3.0, gx1=21.0, gy1=26.0)
 
-    # Crisp subtle accent spine inside pointer
-    ctx.move_to(7.3, 7.6)
-    ctx.line_to(7.3, 17.5)
-    ctx.set_source_rgba(*_rgba(theme, "accent", 0.78))
-    ctx.set_line_width(1.15)
+    # Subtle curved inner accent gleam following the left spine
+    ctx.move_to(7.5, 8.2)
+    ctx.curve_to(7.5, 11.5, 7.55, 14.3, 7.6, 16.7)
+    ctx.set_source_rgba(*_rgba(theme, "accent", 0.72))
+    ctx.set_line_width(1.2)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.stroke()
     ctx.restore()
@@ -396,77 +464,80 @@ def draw_right_ptr(ctx: cairo.Context, theme: dict[str, object]) -> None:
 
 
 def draw_hand_pointer(ctx: cairo.Context, theme: dict[str, object]) -> None:
-    # Sleek modern pointing hand (hotspot at fingertip 12, 4)
+    # Smooth modern rounded pointing hand (hotspot at fingertip 12, 4)
     ctx.save()
-    ctx.move_to(12.0, 3.5)
-    ctx.curve_to(13.6, 3.5, 14.3, 4.6, 14.3, 6.0)
-    ctx.line_to(14.3, 12.2)
-    # Middle finger
-    ctx.curve_to(14.8, 11.4, 16.4, 11.3, 17.3, 12.0)
-    ctx.curve_to(18.0, 12.6, 18.2, 13.4, 18.2, 14.0)
-    # Ring finger
-    ctx.curve_to(18.9, 13.3, 20.4, 13.4, 21.2, 14.2)
-    ctx.curve_to(21.8, 14.8, 22.0, 15.6, 22.0, 16.1)
-    # Pinky finger
-    ctx.curve_to(22.7, 15.5, 24.1, 15.8, 24.7, 16.8)
-    ctx.curve_to(25.2, 17.6, 25.1, 19.6, 24.6, 21.6)
-    ctx.curve_to(23.8, 24.8, 21.7, 27.3, 18.0, 27.5)
-    ctx.line_to(13.2, 27.5)
-    ctx.curve_to(10.7, 27.5, 9.2, 25.9, 7.8, 23.6)
-    ctx.line_to(5.1, 18.7)
-    ctx.curve_to(4.3, 17.3, 5.1, 15.6, 6.6, 15.4)
-    ctx.curve_to(7.8, 15.2, 8.8, 16.1, 9.7, 17.4)
-    ctx.line_to(9.7, 6.0)
-    ctx.curve_to(9.7, 4.5, 10.5, 3.5, 12.0, 3.5)
+    ctx.move_to(12.2, 3.4)
+    # Rounded index fingertip
+    ctx.curve_to(13.8, 3.4, 14.6, 4.5, 14.6, 6.1)
+    ctx.line_to(14.6, 11.8)
+    # Smooth rounded middle finger
+    ctx.curve_to(15.2, 10.9, 17.1, 10.9, 17.9, 11.9)
+    ctx.curve_to(18.3, 12.4, 18.4, 13.0, 18.4, 13.6)
+    # Smooth rounded ring finger
+    ctx.curve_to(19.1, 12.7, 20.9, 12.8, 21.7, 13.8)
+    ctx.curve_to(22.1, 14.3, 22.2, 15.0, 22.2, 15.6)
+    # Smooth rounded pinky & outer palm curve
+    ctx.curve_to(22.9, 14.9, 24.5, 15.3, 25.0, 16.6)
+    ctx.curve_to(25.6, 18.1, 25.4, 20.4, 24.7, 22.5)
+    ctx.curve_to(23.7, 25.5, 21.5, 27.6, 17.8, 27.7)
+    ctx.line_to(13.6, 27.7)
+    ctx.curve_to(10.8, 27.7, 9.1, 26.2, 7.6, 23.7)
+    ctx.curve_to(6.6, 22.0, 5.7, 20.2, 4.8, 18.5)
+    # Soft rounded thumb
+    ctx.curve_to(3.9, 16.9, 4.9, 14.9, 6.7, 14.9)
+    ctx.curve_to(8.0, 14.9, 8.9, 15.8, 9.8, 17.1)
+    ctx.line_to(9.8, 6.1)
+    ctx.curve_to(9.8, 4.5, 10.6, 3.4, 12.2, 3.4)
     ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.6, gx0=6, gy0=4, gx1=24, gy1=27)
+    _stroke_and_fill(ctx, theme, lw=1.55, gx0=5, gy0=3.5, gx1=25, gy1=27.5)
 
-    # Accent dot / nail highlight at fingertip
-    ctx.arc(12.0, 6.2, 1.15, 0, math.tau)
+    # Soft pill highlight on fingertip
+    ctx.arc(12.2, 6.2, 1.15, 0, math.tau)
     ctx.set_source_rgba(*_rgba(theme, "accent", 0.90))
     ctx.fill()
 
-    # Subtle knuckle detail lines
-    ctx.set_source_rgba(*_rgba(theme, "stroke", 0.40))
-    ctx.set_line_width(1.0)
-    for lx in (14.4, 18.1, 21.7):
-        ctx.move_to(lx, 14.8)
-        ctx.line_to(lx, 18.5)
+    # Subtle rounded knuckle creases
+    ctx.set_source_rgba(*_rgba(theme, "stroke", 0.34))
+    ctx.set_line_width(1.05)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    for lx, y0, y1 in ((14.6, 14.6, 18.4), (18.3, 15.2, 18.8), (21.9, 16.2, 19.2)):
+        ctx.move_to(lx, y0)
+        ctx.line_to(lx, y1)
     ctx.stroke()
     ctx.restore()
 
 
 def draw_xterm(ctx: cairo.Context, theme: dict[str, object]) -> None:
     ctx.save()
-    # Crisp serif I-beam with contrasting outline
+    # Sleek modern smooth-curved I-beam with soft rounded serifs
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
     def _path() -> None:
-        ctx.move_to(11.5, 5.0)
-        ctx.curve_to(13.8, 5.0, 15.4, 5.8, 16.0, 7.2)
-        ctx.curve_to(16.6, 5.8, 18.2, 5.0, 20.5, 5.0)
-        ctx.move_to(16.0, 7.0)
-        ctx.line_to(16.0, 25.0)
-        ctx.move_to(11.5, 27.0)
-        ctx.curve_to(13.8, 27.0, 15.4, 26.2, 16.0, 24.8)
-        ctx.curve_to(16.6, 26.2, 18.2, 27.0, 20.5, 27.0)
+        ctx.move_to(11.6, 5.2)
+        ctx.curve_to(13.8, 5.2, 15.2, 6.0, 16.0, 7.6)
+        ctx.curve_to(16.8, 6.0, 18.2, 5.2, 20.4, 5.2)
+        ctx.move_to(16.0, 7.3)
+        ctx.line_to(16.0, 24.7)
+        ctx.move_to(11.6, 26.8)
+        ctx.curve_to(13.8, 26.8, 15.2, 26.0, 16.0, 24.4)
+        ctx.curve_to(16.8, 26.0, 18.2, 26.8, 20.4, 26.8)
 
     # Outer stroke
     _path()
     ctx.set_source_rgba(*_rgba(theme, "stroke"))
-    ctx.set_line_width(4.2)
+    ctx.set_line_width(4.1)
     ctx.stroke()
     # Inner fill
     _path()
     ctx.set_source_rgba(*_rgba(theme, "fill"))
-    ctx.set_line_width(1.9)
+    ctx.set_line_width(1.85)
     ctx.stroke()
-    # Center crossbar tick
-    ctx.move_to(13.4, 16.0)
-    ctx.line_to(18.6, 16.0)
+    # Smooth accent center pill
+    ctx.move_to(13.6, 16.0)
+    ctx.line_to(18.4, 16.0)
     ctx.set_source_rgba(*_rgba(theme, "accent"))
-    ctx.set_line_width(1.5)
+    ctx.set_line_width(1.6)
     ctx.stroke()
     ctx.restore()
 
@@ -483,45 +554,48 @@ def draw_vertical_text(ctx: cairo.Context, theme: dict[str, object]) -> None:
 def draw_grab(ctx: cairo.Context, theme: dict[str, object], closed: bool = False) -> None:
     ctx.save()
     if not closed:
-        # Open hand
-        ctx.move_to(9.0, 14.5)
-        ctx.line_to(9.0, 8.2)
-        ctx.curve_to(9.0, 6.7, 11.4, 6.7, 11.4, 8.2)
+        # Smooth modern open hand with softly rounded fingertips & valleys
+        ctx.move_to(8.8, 14.8)
+        ctx.line_to(8.8, 8.6)
+        ctx.curve_to(8.8, 6.8, 11.4, 6.8, 11.4, 8.6)
         ctx.line_to(11.4, 12.2)
-        ctx.line_to(11.8, 6.2)
-        ctx.curve_to(11.8, 4.7, 14.4, 4.7, 14.4, 6.2)
-        ctx.line_to(14.4, 11.8)
-        ctx.line_to(15.2, 6.4)
-        ctx.curve_to(15.2, 4.9, 17.8, 4.9, 17.8, 6.4)
-        ctx.line_to(17.8, 12.4)
-        ctx.line_to(18.6, 8.8)
-        ctx.curve_to(18.6, 7.3, 21.2, 7.3, 21.2, 8.8)
-        ctx.line_to(21.2, 18.6)
-        ctx.curve_to(21.2, 23.2, 18.4, 26.2, 14.5, 26.2)
-        ctx.curve_to(10.6, 26.2, 8.2, 24.1, 6.4, 20.6)
-        ctx.line_to(4.6, 16.8)
-        ctx.curve_to(3.8, 15.2, 5.4, 13.7, 6.9, 14.5)
-        ctx.line_to(9.0, 16.2)
+        ctx.curve_to(11.4, 12.6, 11.9, 12.6, 11.9, 12.0)
+        ctx.line_to(11.9, 6.4)
+        ctx.curve_to(11.9, 4.6, 14.6, 4.6, 14.6, 6.4)
+        ctx.line_to(14.6, 11.8)
+        ctx.curve_to(14.6, 12.4, 15.2, 12.4, 15.2, 11.8)
+        ctx.line_to(15.2, 6.8)
+        ctx.curve_to(15.2, 5.0, 17.9, 5.0, 17.9, 6.8)
+        ctx.line_to(17.9, 12.4)
+        ctx.curve_to(17.9, 13.0, 18.5, 13.0, 18.5, 12.4)
+        ctx.line_to(18.5, 9.2)
+        ctx.curve_to(18.5, 7.5, 21.3, 7.5, 21.3, 9.2)
+        ctx.line_to(21.3, 18.4)
+        ctx.curve_to(21.3, 23.4, 18.4, 26.6, 14.4, 26.6)
+        ctx.curve_to(10.4, 26.6, 8.1, 24.4, 6.2, 20.8)
+        ctx.line_to(4.6, 17.2)
+        ctx.curve_to(3.7, 15.4, 5.4, 13.6, 7.1, 14.5)
+        ctx.curve_to(7.8, 14.9, 8.4, 15.5, 8.8, 15.9)
         ctx.close_path()
     else:
-        # Closed gripping fist
+        # Smooth rounded gripping fist
         ctx.move_to(8.8, 14.0)
-        ctx.curve_to(8.8, 11.0, 11.6, 10.6, 12.2, 12.4)
-        ctx.curve_to(12.6, 10.4, 15.6, 10.2, 16.2, 12.2)
-        ctx.curve_to(16.8, 10.6, 19.6, 10.8, 20.0, 12.8)
-        ctx.curve_to(21.2, 11.8, 23.4, 12.6, 23.4, 14.8)
-        ctx.line_to(23.4, 19.5)
-        ctx.curve_to(23.4, 24.0, 20.2, 26.5, 15.8, 26.5)
-        ctx.curve_to(11.4, 26.5, 8.4, 24.2, 7.2, 20.5)
-        ctx.line_to(6.2, 17.2)
-        ctx.curve_to(5.6, 15.2, 7.2, 13.5, 8.8, 14.0)
+        ctx.curve_to(8.8, 10.9, 11.7, 10.5, 12.3, 12.3)
+        ctx.curve_to(12.7, 10.3, 15.7, 10.1, 16.3, 12.1)
+        ctx.curve_to(16.9, 10.5, 19.7, 10.7, 20.1, 12.7)
+        ctx.curve_to(21.3, 11.7, 23.6, 12.6, 23.6, 14.9)
+        ctx.line_to(23.6, 19.4)
+        ctx.curve_to(23.6, 24.1, 20.3, 26.7, 15.8, 26.7)
+        ctx.curve_to(11.3, 26.7, 8.3, 24.3, 7.1, 20.6)
+        ctx.line_to(6.2, 17.4)
+        ctx.curve_to(5.5, 15.2, 7.2, 13.4, 8.8, 14.0)
         ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.6, gx0=6, gy0=6, gx1=23, gy1=26)
-    # Accent bar on palm
+    _stroke_and_fill(ctx, theme, lw=1.55, gx0=5, gy0=5, gx1=23, gy1=26.5)
+    # Smooth accent pill on palm
     ctx.move_to(11.8, 21.5)
-    ctx.line_to(18.6, 21.5)
+    ctx.line_to(18.4, 21.5)
     ctx.set_source_rgba(*_rgba(theme, "accent", 0.80))
-    ctx.set_line_width(1.6)
+    ctx.set_line_width(1.65)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.stroke()
     ctx.restore()
@@ -530,43 +604,27 @@ def draw_grab(ctx: cairo.Context, theme: dict[str, object], closed: bool = False
 def draw_fleur(ctx: cairo.Context, theme: dict[str, object]) -> None:
     ctx.save()
     ctx.translate(16.0, 16.0)
-    # 4-way move arrows
-    def _arm() -> None:
-        ctx.move_to(0.0, -12.0)
-        ctx.line_to(4.2, -7.2)
-        ctx.line_to(1.8, -7.2)
-        ctx.line_to(1.8, -1.8)
-
-    ctx.new_path()
-    for k in range(4):
-        ang = k * math.pi / 2.0
-        pts = [
-            (0.0, -12.0), (4.2, -7.3), (1.8, -7.3), (1.8, -1.8),
-        ]
-        for idx, (x, y) in enumerate(pts):
-            rx = x * math.cos(ang) - y * math.sin(ang)
-            ry = x * math.sin(ang) + y * math.cos(ang)
-            if k == 0 and idx == 0:
-                ctx.move_to(rx, ry)
-            else:
-                ctx.line_to(rx, ry)
-        # Complete second half of arrowhead for previous arm? Simpler: draw symmetric polygon
-    ctx.new_path()
-    # Clean 16-point 4-way arrow polygon
+    # Modern 4-way move cursor with smooth rounded tips, wings, and inner fillets
     poly = [
-        (0, -12.2), (4.0, -7.5), (1.7, -7.5), (1.7, -1.7),
-        (7.5, -1.7), (7.5, -4.0), (12.2, 0), (7.5, 4.0),
-        (7.5, 1.7), (1.7, 1.7), (1.7, 7.5), (4.0, 7.5),
-        (0, 12.2), (-4.0, 7.5), (-1.7, 7.5), (-1.7, 1.7),
-        (-7.5, 1.7), (-7.5, 4.0), (-12.2, 0), (-7.5, -4.0),
-        (-7.5, -1.7), (-1.7, -1.7), (-1.7, -7.5), (-4.0, -7.5),
+        (0.0, -12.3), (4.4, -7.2), (1.95, -7.2), (1.95, -1.95),
+        (7.2, -1.95), (7.2, -4.4), (12.3, 0.0), (7.2, 4.4),
+        (7.2, 1.95), (1.95, 1.95), (1.95, 7.2), (4.4, 7.2),
+        (0.0, 12.3), (-4.4, 7.2), (-1.95, 7.2), (-1.95, 1.95),
+        (-7.2, 1.95), (-7.2, 4.4), (-12.3, 0.0), (-7.2, -4.4),
+        (-7.2, -1.95), (-1.95, -1.95), (-1.95, -7.2), (-4.4, -7.2),
     ]
-    ctx.move_to(*poly[0])
-    for pt in poly[1:]:
-        ctx.line_to(*pt)
-    ctx.close_path()
+    # Per-vertex fillet radii: smooth tips (1.35), smooth wings (1.15), soft inner joints (1.0)
+    radii = [
+        1.35, 1.15, 0.95, 1.15,
+        0.95, 1.15, 1.35, 1.15,
+        0.95, 1.15, 0.95, 1.15,
+        1.35, 1.15, 0.95, 1.15,
+        0.95, 1.15, 1.35, 1.15,
+        0.95, 1.15, 0.95, 1.15,
+    ]
+    _rounded_polygon(ctx, poly, radii)
     _stroke_and_fill(ctx, theme, lw=1.45, gx0=-12, gy0=-12, gx1=12, gy1=12)
-    ctx.arc(0.0, 0.0, 1.7, 0, math.tau)
+    ctx.arc(0.0, 0.0, 1.85, 0, math.tau)
     ctx.set_source_rgba(*_rgba(theme, "accent"))
     ctx.fill()
     ctx.restore()
@@ -576,22 +634,26 @@ def draw_double_arrow(ctx: cairo.Context, theme: dict[str, object], angle_deg: f
     ctx.save()
     ctx.translate(16.0, 16.0)
     ctx.rotate(math.radians(angle_deg))
+    # Modern double-headed resize arrow with smoothly filleted tips, wings & inner notches
     poly = [
-        (-12.2, 0.0), (-6.8, -4.6), (-6.8, -2.0),
-        (6.8, -2.0), (6.8, -4.6), (12.2, 0.0),
-        (6.8, 4.6), (6.8, 2.0), (-6.8, 2.0),
-        (-6.8, 4.6),
+        (-12.4, 0.0), (-6.6, -4.9), (-6.6, -2.15),
+        (6.6, -2.15), (6.6, -4.9), (12.4, 0.0),
+        (6.6, 4.9), (6.6, 2.15), (-6.6, 2.15),
+        (-6.6, 4.9),
     ]
-    ctx.move_to(*poly[0])
-    for pt in poly[1:]:
-        ctx.line_to(*pt)
-    ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.5, gx0=-12, gy0=-5, gx1=12, gy1=5)
-    # Accent center dash
-    ctx.move_to(-3.5, 0.0)
-    ctx.line_to(3.5, 0.0)
-    ctx.set_source_rgba(*_rgba(theme, "accent", 0.90))
-    ctx.set_line_width(1.3)
+    radii = [
+        1.5, 1.25, 1.05,
+        1.05, 1.25, 1.5,
+        1.25, 1.05, 1.05,
+        1.25,
+    ]
+    _rounded_polygon(ctx, poly, radii)
+    _stroke_and_fill(ctx, theme, lw=1.45, gx0=-12, gy0=-5, gx1=12, gy1=5)
+    # Smooth accent center pill
+    ctx.move_to(-3.4, 0.0)
+    ctx.line_to(3.4, 0.0)
+    ctx.set_source_rgba(*_rgba(theme, "accent", 0.92))
+    ctx.set_line_width(1.4)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.stroke()
     ctx.restore()
@@ -600,28 +662,28 @@ def draw_double_arrow(ctx: cairo.Context, theme: dict[str, object], angle_deg: f
 def draw_crosshair(ctx: cairo.Context, theme: dict[str, object]) -> None:
     ctx.save()
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
-    # 4 crisp precision segments with open center reticle
+    # 4 crisp precision pill segments with open center reticle
     segs = [
-        ((16.0, 4.5), (16.0, 12.2)),
-        ((16.0, 19.8), (16.0, 27.5)),
-        ((4.5, 16.0), (12.2, 16.0)),
-        ((19.8, 16.0), (27.5, 16.0)),
+        ((16.0, 4.6), (16.0, 12.0)),
+        ((16.0, 20.0), (16.0, 27.4)),
+        ((4.6, 16.0), (12.0, 16.0)),
+        ((20.0, 16.0), (27.4, 16.0)),
     ]
     for (x0, y0), (x1, y1) in segs:
         ctx.move_to(x0, y0)
         ctx.line_to(x1, y1)
     ctx.set_source_rgba(*_rgba(theme, "stroke"))
-    ctx.set_line_width(4.0)
+    ctx.set_line_width(3.9)
     ctx.stroke()
     for (x0, y0), (x1, y1) in segs:
         ctx.move_to(x0, y0)
         ctx.line_to(x1, y1)
     ctx.set_source_rgba(*_rgba(theme, "fill"))
-    ctx.set_line_width(1.8)
+    ctx.set_line_width(1.75)
     ctx.stroke()
 
-    # Center dot
-    ctx.arc(16.0, 16.0, 1.5, 0, math.tau)
+    # Center precision dot with crisp subtle ring
+    ctx.arc(16.0, 16.0, 1.65, 0, math.tau)
     ctx.set_source_rgba(*_rgba(theme, "accent"))
     ctx.fill()
     ctx.restore()
@@ -629,16 +691,19 @@ def draw_crosshair(ctx: cairo.Context, theme: dict[str, object]) -> None:
 
 def draw_cell(ctx: cairo.Context, theme: dict[str, object]) -> None:
     ctx.save()
+    # Modern soft-rounded spreadsheet plus with filleted outer ends & concave inner corners
     poly = [
-        (13.5, 5.0), (18.5, 5.0), (18.5, 13.5), (27.0, 13.5),
-        (27.0, 18.5), (18.5, 18.5), (18.5, 27.0), (13.5, 27.0),
-        (13.5, 18.5), (5.0, 18.5), (5.0, 13.5), (13.5, 13.5),
+        (13.3, 5.0), (18.7, 5.0), (18.7, 13.3), (27.0, 13.3),
+        (27.0, 18.7), (18.7, 18.7), (18.7, 27.0), (13.3, 27.0),
+        (13.3, 18.7), (5.0, 18.7), (5.0, 13.3), (13.3, 13.3),
     ]
-    ctx.move_to(*poly[0])
-    for pt in poly[1:]:
-        ctx.line_to(*pt)
-    ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.6, gx0=5, gy0=5, gx1=27, gy1=27)
+    radii = [
+        2.1, 2.1, 1.6, 2.1,
+        2.1, 1.6, 2.1, 2.1,
+        1.6, 2.1, 2.1, 1.6,
+    ]
+    _rounded_polygon(ctx, poly, radii)
+    _stroke_and_fill(ctx, theme, lw=1.55, gx0=5, gy0=5, gx1=27, gy1=27)
     ctx.restore()
 
 
@@ -772,7 +837,7 @@ def draw_context_menu(ctx: cairo.Context, theme: dict[str, object]) -> None:
     draw_left_ptr(ctx, theme, scale=0.84, ox=-0.5, oy=-0.5)
     ctx.save()
     x, y, w, h = 16.4, 16.8, 11.4, 10.6
-    r = 2.2
+    r = 2.8
     ctx.new_sub_path()
     ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
     ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
@@ -826,10 +891,11 @@ def draw_zoom(ctx: cairo.Context, theme: dict[str, object], zoom_in: bool = True
 # Cursor Table: name -> (hotspot_32_x, hotspot_32_y, draw_fn_or_anim)
 # ---------------------------------------------------------------------------
 
+# Hotspots aligned to smooth rounded apex (5.2, 3.3) -> mirrors to (26.8, 3.3)
 STATIC_CURSORS: dict[str, tuple[float, float, Callable[[cairo.Context, dict[str, object]], None]]] = {
-    "left_ptr": (5.0, 3.0, draw_left_ptr),
-    "right_ptr": (27.0, 3.0, draw_right_ptr),
-    "hand2": (12.0, 4.0, draw_hand_pointer),
+    "left_ptr": (5.2, 3.3, draw_left_ptr),
+    "right_ptr": (26.8, 3.3, draw_right_ptr),
+    "hand2": (12.2, 3.8, draw_hand_pointer),
     "xterm": (16.0, 16.0, draw_xterm),
     "vertical-text": (16.0, 16.0, draw_vertical_text),
     "grab": (15.0, 14.0, lambda c, t: draw_grab(c, t, closed=False)),
