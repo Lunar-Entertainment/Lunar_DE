@@ -77,12 +77,15 @@ MOD5_MASK = 1 << 7
 
 XI_ADD_MASTER = 1
 XI_REMOVE_MASTER = 2
+XI_ATTACH_SLAVE = 3
 XI_ATTACH_TO_MASTER = 1
 XI_MASTER_POINTER = 1
 XI_MASTER_KEYBOARD = 2
 XI_SLAVE_POINTER = 3
 XI_SLAVE_KEYBOARD = 4
 XI_ALL_DEVICES = 0
+
+USER_KBD_SEAT_NAME = "lunar-user"
 
 PROP_MODE_REPLACE = 0
 
@@ -259,11 +262,20 @@ class XIRemoveMasterInfo(ctypes.Structure):
     ]
 
 
+class XIAttachSlaveInfo(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("deviceid", ctypes.c_int),
+        ("new_master", ctypes.c_int),
+    ]
+
+
 class XIAnyHierarchyChangeInfo(ctypes.Union):
     _fields_ = [
         ("type", ctypes.c_int),
         ("add", XIAddMasterInfo),
         ("remove", XIRemoveMasterInfo),
+        ("attach", XIAttachSlaveInfo),
     ]
 
 
@@ -1114,46 +1126,184 @@ def ensure_invisible_cursor(xb: X11Bindings, disp_b: bytes, dpy: int, seat: Virt
         xb.x11.XCloseDisplay(cur_dpy)
 
 
+def _notify_wm_user_kbd(xb: X11Bindings, dpy: int, root: int, kbd_id: int) -> None:
+    """Publish _LUNAR_USER_KBD on root and notify lunar-wm so user keyboard focus stays synced."""
+    atom = int(xb.x11.XInternAtom(dpy, b"_LUNAR_USER_KBD", 0))
+    if not atom:
+        return
+    if kbd_id > 3:
+        val = (ctypes.c_ulong * 1)(int(kbd_id))
+        xb.x11.XChangeProperty(dpy, root, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE, val, 1)
+    else:
+        xb.x11.XDeleteProperty(dpy, root, atom)
+
+    class _XUserKbdMsg(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("serial", ctypes.c_ulong),
+            ("send_event", ctypes.c_int),
+            ("display", ctypes.c_void_p),
+            ("window", ctypes.c_ulong),
+            ("message_type", ctypes.c_ulong),
+            ("format", ctypes.c_int),
+            ("l0", ctypes.c_long),
+            ("l1", ctypes.c_long),
+            ("l2", ctypes.c_long),
+            ("l3", ctypes.c_long),
+            ("l4", ctypes.c_long),
+        ]
+
+    cm = _XUserKbdMsg()
+    cm.type = 33  # ClientMessage
+    cm.send_event = 1
+    cm.display = dpy
+    cm.window = root
+    cm.message_type = atom
+    cm.format = 32
+    cm.l0 = int(kbd_id)
+    substructure_mask = (1 << 20) | (1 << 19)
+    xb.x11.XSendEvent(
+        dpy, root, 0, substructure_mask,
+        ctypes.cast(ctypes.byref(cm), ctypes.POINTER(XEvent)),
+    )
+    xb.x11.XSync(dpy, 0)
+
+
+def _create_raw_master_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> VirtualSeat:
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+    r_w, c_w = ctypes.c_ulong(0), ctypes.c_ulong(0)
+    orig_x, orig_y = ctypes.c_int(0), ctypes.c_int(0)
+    wx, wy = ctypes.c_int(0), ctypes.c_int(0)
+    mask = ctypes.c_uint(0)
+    have_pos = xb.x11.XQueryPointer(
+        dpy, root, ctypes.byref(r_w), ctypes.byref(c_w),
+        ctypes.byref(orig_x), ctypes.byref(orig_y),
+        ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask),
+    )
+    info = XIAnyHierarchyChangeInfo()
+    info.add.type = XI_ADD_MASTER
+    info.add.name = seat_name.encode("utf-8")
+    info.add.send_core = 1
+    info.add.enable = 1
+    rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
+    xb.x11.XSync(dpy, 0)
+    if rc != 0:
+        subprocess.run(
+            ["xinput", "create-master", seat_name],
+            env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    seat = find_virtual_seat(xb, dpy, seat_name)
+    if seat is None:
+        raise RuntimeError(f"Failed to create MPX virtual seat '{seat_name}' (XInput2 required)")
+    ensure_invisible_cursor(xb, disp_b, dpy, seat)
+    if have_pos:
+        xb.x11.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, orig_x.value, orig_y.value)
+    xb.x11.XSync(dpy, 0)
+    return seat
+
+
+def _remove_raw_master_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> bool:
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+    seat = find_virtual_seat(xb, dpy, seat_name)
+
+    prop = _seat_prop_name(seat_name)
+    _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
+    vals = _unpack_ulongs(raw, fmt)
+    if vals:
+        _LAST_X11_ERROR.clear()
+        xb.x11.XKillClient(dpy, vals[0])
+        atom = int(xb.x11.XInternAtom(dpy, prop.encode("ascii"), 0))
+        xb.x11.XDeleteProperty(dpy, root, atom)
+        xb.x11.XSync(dpy, 0)
+
+    if seat is None:
+        return False
+
+    info = XIAnyHierarchyChangeInfo()
+    info.remove.type = XI_REMOVE_MASTER
+    info.remove.deviceid = seat.master_ptr
+    info.remove.return_mode = XI_ATTACH_TO_MASTER
+    info.remove.return_pointer = 2
+    info.remove.return_keyboard = 3
+    rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
+    xb.x11.XSync(dpy, 0)
+    if rc != 0:
+        subprocess.run(
+            ["xinput", "remove-master", str(seat.master_ptr)],
+            env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    return True
+
+
+def ensure_user_keyboard_seat(xb: X11Bindings, disp_b: bytes, dpy: int) -> VirtualSeat | None:
+    """Ensure 'lunar-user' is the LAST XIMasterKeyboard in Xorg's device list and owns all
+    real physical slave keyboards.
+
+    Chromium/Electron X11 builds affected by crbug.com/573208179 overwrite
+    TouchFactory::virtual_core_keyboard_device_ with the LAST XIMasterKeyboard in XIQueryDevice
+    and drop key events from Virtual core keyboard (3) whenever another MPX master exists.
+    Keeping 'lunar-user' as the last XIMasterKeyboard with real physical keyboards attached
+    (while keeping physical mice on Virtual core pointer 2) lets Chromium/Electron/Antigravity,
+    GTK3, Qt, terminals, and games all type normally while MPX background scripts run!
+    """
+    root = int(xb.x11.XDefaultRootWindow(dpy))
+    devs = query_xi_devices(xb, dpy)
+    master_kbds = [did for did, _name, use, _att in devs if use == XI_MASTER_KEYBOARD]
+    max_kbd = max(master_kbds) if master_kbds else 3
+    user_seat = find_virtual_seat(xb, dpy, USER_KBD_SEAT_NAME)
+
+    if user_seat is not None and user_seat.master_kbd < max_kbd:
+        # Another script seat was added after lunar-user; recreate lunar-user so it is LAST again
+        _remove_raw_master_seat(xb, disp_b, dpy, USER_KBD_SEAT_NAME)
+        user_seat = None
+
+    if user_seat is None:
+        user_seat = _create_raw_master_seat(xb, disp_b, dpy, USER_KBD_SEAT_NAME)
+        devs = query_xi_devices(xb, dpy)
+
+    # Reattach all real physical slave keyboards currently attached to Virtual core keyboard (3)
+    # onto lunar-user keyboard (never touch XTEST slaves or physical mice!).
+    changes: list[XIAnyHierarchyChangeInfo] = []
+    for did, name, use, att in devs:
+        if use == XI_SLAVE_KEYBOARD and att == 3 and "XTEST" not in name:
+            ch = XIAnyHierarchyChangeInfo()
+            ch.attach.type = XI_ATTACH_SLAVE
+            ch.attach.deviceid = did
+            ch.attach.new_master = user_seat.master_kbd
+            changes.append(ch)
+    if changes:
+        arr = (XIAnyHierarchyChangeInfo * len(changes))(*changes)
+        xb.xi.XIChangeHierarchy(dpy, arr, len(changes))
+        xb.x11.XSync(dpy, 0)
+
+    # Sync lunar-user keyboard focus immediately to the currently active/focused foreground window
+    _, fmt_a, raw_a = _get_prop(xb, dpy, root, "_NET_ACTIVE_WINDOW", XA_WINDOW)
+    act_vals = _unpack_ulongs(raw_a, fmt_a)
+    target_focus = act_vals[0] if act_vals and act_vals[0] else 0
+    if not target_focus:
+        fw = ctypes.c_ulong(0)
+        rev = ctypes.c_int(0)
+        xb.x11.XGetInputFocus(dpy, ctypes.byref(fw), ctypes.byref(rev))
+        target_focus = int(fw.value) if int(fw.value) > 1 else root
+    xb.xi.XISetFocus(dpy, user_seat.master_kbd, target_focus, CURRENT_TIME)
+    _notify_wm_user_kbd(xb, dpy, root, user_seat.master_kbd)
+    return user_seat
+
+
 def ensure_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str) -> VirtualSeat:
     major, minor = ctypes.c_int(2), ctypes.c_int(2)
     xb.xi.XIQueryVersion(dpy, ctypes.byref(major), ctypes.byref(minor))
 
     seat = find_virtual_seat(xb, dpy, seat_name)
     if seat is None:
-        root = int(xb.x11.XDefaultRootWindow(dpy))
-        r_w, c_w = ctypes.c_ulong(0), ctypes.c_ulong(0)
-        orig_x, orig_y = ctypes.c_int(0), ctypes.c_int(0)
-        wx, wy = ctypes.c_int(0), ctypes.c_int(0)
-        mask = ctypes.c_uint(0)
-        have_pos = xb.x11.XQueryPointer(
-            dpy, root, ctypes.byref(r_w), ctypes.byref(c_w),
-            ctypes.byref(orig_x), ctypes.byref(orig_y),
-            ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(mask),
-        )
-        info = XIAnyHierarchyChangeInfo()
-        info.add.type = XI_ADD_MASTER
-        info.add.name = seat_name.encode("utf-8")
-        info.add.send_core = 1
-        info.add.enable = 1
-        rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
-        xb.x11.XSync(dpy, 0)
-        if rc != 0:
-            # Fallback to xinput CLI if available
-            subprocess.run(
-                ["xinput", "create-master", seat_name],
-                env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-        seat = find_virtual_seat(xb, dpy, seat_name)
-        if seat is None:
-            raise RuntimeError(f"Failed to create MPX virtual seat '{seat_name}' (XInput2 required)")
-        # Park the virtual master pointer at (0, 0) so it never sits over the active window
-        xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
-        if have_pos:
-            xb.x11.XWarpPointer(dpy, 0, root, 0, 0, 0, 0, orig_x.value, orig_y.value)
-        xb.x11.XSync(dpy, 0)
+        seat = _create_raw_master_seat(xb, disp_b, dpy, seat_name)
+    else:
+        ensure_invisible_cursor(xb, disp_b, dpy, seat)
 
-    ensure_invisible_cursor(xb, disp_b, dpy, seat)
+    if seat_name != USER_KBD_SEAT_NAME:
+        ensure_user_keyboard_seat(xb, disp_b, dpy)
     return seat
 
 
@@ -1381,37 +1531,20 @@ def remove_virtual_seat(xb: X11Bindings, disp_b: bytes, dpy: int, seat_name: str
         xb.x11.XDeleteProperty(dpy, root, catom)
         xb.x11.XSync(dpy, 0)
 
-    prop = _seat_prop_name(seat_name)
-    _, fmt, raw = _get_prop(xb, dpy, root, prop, XA_CARDINAL)
-    vals = _unpack_ulongs(raw, fmt)
-    if vals:
-        _LAST_X11_ERROR.clear()
-        xb.x11.XKillClient(dpy, vals[0])
-        atom = int(xb.x11.XInternAtom(dpy, prop.encode("ascii"), 0))
-        xb.x11.XDeleteProperty(dpy, root, atom)
-        xb.x11.XSync(dpy, 0)
+    removed = _remove_raw_master_seat(xb, disp_b, dpy, seat_name)
 
-    if seat is None:
-        return False
-
-    xb.xi.XIWarpPointer(dpy, seat.master_ptr, 0, root, 0.0, 0.0, 0, 0, 0.0, 0.0)
-    xb.x11.XSync(dpy, 0)
-
-    info = XIAnyHierarchyChangeInfo()
-    info.remove.type = XI_REMOVE_MASTER
-    info.remove.deviceid = seat.master_ptr
-    info.remove.return_mode = XI_ATTACH_TO_MASTER
-    info.remove.return_pointer = 2
-    info.remove.return_keyboard = 3
-    rc = xb.xi.XIChangeHierarchy(dpy, ctypes.byref(info), 1)
-    xb.x11.XSync(dpy, 0)
-    if rc != 0:
-        subprocess.run(
-            ["xinput", "remove-master", str(seat.master_ptr)],
-            env=dict(os.environ, DISPLAY=disp_b.decode("utf-8", errors="ignore")),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-    return True
+    if seat_name == USER_KBD_SEAT_NAME:
+        _notify_wm_user_kbd(xb, dpy, root, 0)
+    else:
+        # If no other background script seats remain, tear down lunar-user so all physical
+        # keyboards return atomically to Virtual core keyboard (3).
+        remaining_scripts = [
+            s for s in list_all_lunar_seats(xb, dpy) if s.name != USER_KBD_SEAT_NAME
+        ]
+        if not remaining_scripts:
+            _remove_raw_master_seat(xb, disp_b, dpy, USER_KBD_SEAT_NAME)
+            _notify_wm_user_kbd(xb, dpy, root, 0)
+    return removed
 
 
 # ---------------------------------------------------------------------------

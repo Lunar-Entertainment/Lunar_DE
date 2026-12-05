@@ -78,7 +78,7 @@ def _detect_installed_version() -> str:
             return cp.stdout.strip()
     except Exception:
         pass
-    return "1.1.13"
+    return "1.1.14"
 
 
 def load_changelog_data() -> dict[str, Any]:

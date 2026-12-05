@@ -263,6 +263,7 @@ private:
     void setup_xinput2();
     void xi_set_client_pointer(xcb_window_t win, uint16_t deviceid);
     void xi_set_focus(xcb_window_t win, uint16_t deviceid);
+    void set_user_input_focus(xcb_window_t win);
     void xi_allow_events(xcb_timestamp_t time, uint16_t deviceid, uint8_t mode, xcb_window_t grab_win);
     void reassert_bg_input_focus(xcb_window_t win, ClientWindow& cw);
     void scan_existing_windows();
@@ -474,6 +475,8 @@ private:
     xcb_atom_t net_wm_state_focused_atom_ = XCB_ATOM_NONE;
     xcb_atom_t lunar_bg_input_atom_ = XCB_ATOM_NONE;
     xcb_atom_t lunar_bg_focus_gen_atom_ = XCB_ATOM_NONE;
+    xcb_atom_t lunar_user_kbd_atom_ = XCB_ATOM_NONE;
+    uint16_t user_kbd_device_id_ = 0;
     bool panel_popup_open_ = false;
 
     std::vector<xcb_window_t> client_order_;

@@ -414,15 +414,6 @@ void WindowManager::apply_root_cursor() {
     // Updating BOTH core XDefineCursor AND XI2 XIDefineCursor on every master pointer
     // guarantees Xorg never stays stuck on a stale XI2 per-device root cursor left by
     // a display manager / greeter (e.g. GDK3's gdk_window_set_cursor on root).
-    struct XIDeviceInfoCompat {
-        int deviceid;
-        char* name;
-        int use; // XIMasterPointer == 1
-        int attachment;
-        int enabled;
-        int num_classes;
-        void** classes;
-    };
     using XOpenDisplayFn = void* (*)(const char*);
     using XDefaultRootFn = unsigned long (*)(void*);
     using XDefineCursorFn = int (*)(void*, unsigned long, unsigned long);
@@ -432,8 +423,6 @@ void WindowManager::apply_root_cursor() {
     using XcursorSetSizeFn = int (*)(void*, int);
     using XcursorLoadFn = unsigned long (*)(void*, const char*);
     using XFixesChangeByNameFn = void (*)(void*, unsigned long, const char*);
-    using XIQueryDeviceFn = XIDeviceInfoCompat* (*)(void*, int, int*);
-    using XIFreeDeviceInfoFn = void (*)(void*);
     using XIDefineCursorFn = int (*)(void*, int, unsigned long, unsigned long);
 
     static void* x11_h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
@@ -450,8 +439,6 @@ void WindowManager::apply_root_cursor() {
     static auto fn_set_size = xcur_h ? reinterpret_cast<XcursorSetSizeFn>(dlsym(xcur_h, "XcursorSetDefaultSize")) : nullptr;
     static auto fn_load = xcur_h ? reinterpret_cast<XcursorLoadFn>(dlsym(xcur_h, "XcursorLibraryLoadCursor")) : nullptr;
     static auto fn_xfixes_chg = xfix_h ? reinterpret_cast<XFixesChangeByNameFn>(dlsym(xfix_h, "XFixesChangeCursorByName")) : nullptr;
-    static auto fn_xi_query = xi_h ? reinterpret_cast<XIQueryDeviceFn>(dlsym(xi_h, "XIQueryDevice")) : nullptr;
-    static auto fn_xi_free = xi_h ? reinterpret_cast<XIFreeDeviceInfoFn>(dlsym(xi_h, "XIFreeDeviceInfo")) : nullptr;
     static auto fn_xi_define = xi_h ? reinterpret_cast<XIDefineCursorFn>(dlsym(xi_h, "XIDefineCursor")) : nullptr;
 
     if (fn_open && fn_root && fn_define && fn_free_cur && fn_sync &&
@@ -525,23 +512,9 @@ void WindowManager::apply_root_cursor() {
                 if (std::strcmp(grp.canon, "left_ptr") == 0) {
                     fn_define(xlib_cursor_dpy_, root_win, cur);
                     if (fn_xi_define) {
-                        bool set_xi = false;
-                        if (fn_xi_query && fn_xi_free) {
-                            int ndevs = 0;
-                            XIDeviceInfoCompat* devs = fn_xi_query(xlib_cursor_dpy_, 1 /*XIAllMasterDevices*/, &ndevs);
-                            if (devs) {
-                                for (int i = 0; i < ndevs; ++i) {
-                                    if (devs[i].use == 1 /*XIMasterPointer*/) {
-                                        fn_xi_define(xlib_cursor_dpy_, devs[i].deviceid, root_win, cur);
-                                        set_xi = true;
-                                    }
-                                }
-                                fn_xi_free(devs);
-                            }
-                        }
-                        if (!set_xi) {
-                            fn_xi_define(xlib_cursor_dpy_, 2 /*Virtual core pointer*/, root_win, cur);
-                        }
+                        // Update ONLY Virtual core pointer (deviceid=2) so themed cursors never
+                        // overwrite the 1x1 invisible cursor on lunar-win MPX virtual seats.
+                        fn_xi_define(xlib_cursor_dpy_, 2 /*Virtual core pointer*/, root_win, cur);
                     }
                     defined_root = true;
                 }
@@ -1938,6 +1911,18 @@ void WindowManager::setup_ewmh() {
     net_wm_state_focused_atom_ = intern_atom(conn_, "_NET_WM_STATE_FOCUSED");
     lunar_bg_input_atom_ = intern_atom(conn_, "_LUNAR_BG_INPUT");
     lunar_bg_focus_gen_atom_ = intern_atom(conn_, "_LUNAR_BG_FOCUS_GEN");
+    lunar_user_kbd_atom_ = intern_atom(conn_, "_LUNAR_USER_KBD");
+    if (lunar_user_kbd_atom_ != XCB_ATOM_NONE) {
+        auto ck = xcb_get_property(conn_, 0, screen_->root, lunar_user_kbd_atom_,
+                                   XCB_ATOM_CARDINAL, 0, 1);
+        UniqueMalloc<xcb_get_property_reply_t> rep(xcb_get_property_reply(conn_, ck, nullptr));
+        if (rep && rep->format == 32 && xcb_get_property_value_length(rep.get()) >= 4) {
+            const uint32_t v = *reinterpret_cast<const uint32_t*>(xcb_get_property_value(rep.get()));
+            if (v > 3 && v <= 0xFFFFu) {
+                user_kbd_device_id_ = static_cast<uint16_t>(v);
+            }
+        }
+    }
 
     std::array<xcb_atom_t, 28> supported = {
         ewmh_._NET_SUPPORTED,
@@ -2297,6 +2282,14 @@ void WindowManager::xi_set_focus(xcb_window_t win, uint16_t deviceid) {
     const auto& xi = XcbXiApi::get();
     if (xi.set_focus) {
         xi.set_focus(conn_, win, XCB_CURRENT_TIME, deviceid);
+    }
+}
+
+void WindowManager::set_user_input_focus(xcb_window_t win) {
+    if (!conn_) return;
+    xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT, win, XCB_CURRENT_TIME);
+    if (user_kbd_device_id_ > 3) {
+        xi_set_focus(win, user_kbd_device_id_);
     }
 }
 
@@ -3948,8 +3941,7 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
         if (next_focus != XCB_WINDOW_NONE) {
             focus_window(next_focus);
         } else {
-            xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT,
-                                screen_->root, XCB_CURRENT_TIME);
+            set_user_input_focus(screen_->root);
             if (ewmh_initialized_) {
                 xcb_ewmh_set_active_window(&ewmh_, screen_idx_, XCB_WINDOW_NONE);
             }
@@ -5170,6 +5162,17 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
                 }
             }
         }
+    } else if (lunar_user_kbd_atom_ != XCB_ATOM_NONE &&
+               ev->type == lunar_user_kbd_atom_) {
+        const uint32_t v = ev->data.data32[0];
+        user_kbd_device_id_ = (v > 3 && v <= 0xFFFFu) ? static_cast<uint16_t>(v) : 0;
+        if (user_kbd_device_id_ > 3) {
+            const xcb_window_t fwin =
+                (focused_window_ != XCB_WINDOW_NONE && clients_.contains(focused_window_))
+                    ? focused_window_
+                    : screen_->root;
+            xi_set_focus(fwin, user_kbd_device_id_);
+        }
     } else if (lunar_bg_input_atom_ != XCB_ATOM_NONE &&
                ev->type == lunar_bg_input_atom_ && clients_.contains(ev->window)) {
         const xcb_window_t target = ev->window;
@@ -5973,8 +5976,7 @@ void WindowManager::minimize_window(xcb_window_t win) {
         if (next_focus != XCB_WINDOW_NONE) {
             focus_window(next_focus);
         } else {
-            xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT,
-                                screen_->root, XCB_CURRENT_TIME);
+            set_user_input_focus(screen_->root);
             if (ewmh_initialized_) {
                 xcb_ewmh_set_active_window(&ewmh_, screen_idx_, XCB_WINDOW_NONE);
             }
@@ -6146,8 +6148,7 @@ void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bo
                 focus_window(next_focus);
                 raise_client(next_focus);
             } else {
-                xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT,
-                                    screen_->root, XCB_CURRENT_TIME);
+                set_user_input_focus(screen_->root);
                 if (ewmh_initialized_) {
                     xcb_ewmh_set_active_window(&ewmh_, screen_idx_, XCB_WINDOW_NONE);
                 }
@@ -6234,7 +6235,7 @@ void WindowManager::focus_window(xcb_window_t win) {
     if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != win) {
         xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
     }
-    xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT, win, XCB_CURRENT_TIME);
+    set_user_input_focus(win);
 
     // Strictly AFTER core keyboard leaves `prev` (causing Xorg to emit CoreFocusOut + XI_FocusOut
     // on `prev`), immediately rebind `prev`'s ClientPointer and bounce its virtual MPX master
@@ -6363,8 +6364,7 @@ void WindowManager::switch_desktop(uint32_t target) {
         if (prev_focused != XCB_WINDOW_NONE) {
             update_client_click_grab(prev_focused);
         }
-        xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT,
-                            screen_->root, XCB_CURRENT_TIME);
+        set_user_input_focus(screen_->root);
         if (ewmh_initialized_) {
             xcb_ewmh_set_active_window(&ewmh_, screen_idx_, XCB_WINDOW_NONE);
         }

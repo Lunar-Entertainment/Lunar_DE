@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -2807,9 +2808,37 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
     xcb_flush(conn_);
 }
 
+namespace {
+void sync_panel_user_kbd_focus(xcb_connection_t* conn, xcb_window_t root, xcb_window_t target) {
+    if (!conn || root == XCB_WINDOW_NONE || target == XCB_WINDOW_NONE) return;
+    static xcb_atom_t user_kbd_atom = XCB_ATOM_NONE;
+    if (user_kbd_atom == XCB_ATOM_NONE) {
+        auto ck = xcb_intern_atom(conn, 0, 15, "_LUNAR_USER_KBD");
+        UniqueMalloc<xcb_intern_atom_reply_t> rep(xcb_intern_atom_reply(conn, ck, nullptr));
+        if (rep) user_kbd_atom = rep->atom;
+    }
+    if (user_kbd_atom == XCB_ATOM_NONE) return;
+    auto ck = xcb_get_property(conn, 0, root, user_kbd_atom, XCB_ATOM_CARDINAL, 0, 1);
+    UniqueMalloc<xcb_get_property_reply_t> rep(xcb_get_property_reply(conn, ck, nullptr));
+    if (!rep || rep->format != 32 || xcb_get_property_value_length(rep.get()) < 4) return;
+    const uint32_t kbd_id = *reinterpret_cast<const uint32_t*>(xcb_get_property_value(rep.get()));
+    if (kbd_id <= 3 || kbd_id > 0xFFFFu) return;
+
+    using XiSetFocusFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_window_t, xcb_timestamp_t, uint16_t);
+    static void* xi_h = dlopen("libxcb-xinput.so.0", RTLD_LAZY | RTLD_LOCAL);
+    static auto fn_set_focus = xi_h ? reinterpret_cast<XiSetFocusFn>(dlsym(xi_h, "xcb_input_xi_set_focus")) : nullptr;
+    if (fn_set_focus) {
+        fn_set_focus(conn, target, XCB_CURRENT_TIME, static_cast<uint16_t>(kbd_id));
+    }
+}
+} // namespace
+
 bool Panel::acquire_popup_keyboard_grab() {
     if (!conn_ || popup_win_ == XCB_WINDOW_NONE || popup_kind_ == PopupKind::None) {
         return false;
+    }
+    if (screen_) {
+        sync_panel_user_kbd_focus(conn_, screen_->root, popup_win_);
     }
     auto cookie = xcb_grab_keyboard(conn_, 0, popup_win_, XCB_CURRENT_TIME,
                                     XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
@@ -2843,6 +2872,11 @@ void Panel::close_popup() {
             xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
         }
         xcb_ungrab_keyboard(conn_, XCB_CURRENT_TIME);
+        if (screen_) {
+            const xcb_window_t restore =
+                (active_window_ != XCB_WINDOW_NONE) ? active_window_ : screen_->root;
+            sync_panel_user_kbd_focus(conn_, screen_->root, restore);
+        }
         xcb_unmap_window(conn_, popup_win_);
         xcb_flush(conn_);
     }
