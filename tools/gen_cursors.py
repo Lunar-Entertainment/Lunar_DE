@@ -419,37 +419,35 @@ def draw_left_ptr(ctx: cairo.Context, theme: dict[str, object], scale: float = 1
     ctx.translate(ox, oy)
     ctx.scale(scale, scale)
 
-    # Modern Bibata/macOS-inspired sculpted pointer:
-    # Smoothly rounded precision tip, gently curved wings, soft rounded outer corners,
-    # and an organic concave inner sweep flowing into a sleek pill-rounded tail.
-    ctx.move_to(6.2, 3.8)
-    # Soft rounded apex (hotspot at 5.2, 3.2)
-    ctx.curve_to(5.1, 2.9, 4.7, 3.6, 4.7, 5.0)
-    # Smooth left spine curving gently down to rounded bottom-left wing
-    ctx.curve_to(4.7, 10.6, 4.8, 16.5, 4.9, 20.6)
-    ctx.curve_to(4.95, 22.3, 6.2, 22.9, 7.6, 21.8)
-    # Smooth inner left notch flowing into tail
-    ctx.curve_to(8.8, 20.8, 9.6, 19.9, 10.3, 19.6)
-    ctx.curve_to(10.8, 19.4, 11.2, 20.1, 11.7, 21.2)
-    # Sleek tapered rounded tail
-    ctx.line_to(13.2, 24.8)
-    ctx.curve_to(13.8, 26.2, 15.4, 26.7, 16.6, 26.0)
-    ctx.curve_to(17.7, 25.3, 17.9, 23.9, 17.2, 22.5)
-    ctx.line_to(15.5, 19.0)
-    # Smooth inner right notch sweeping cleanly to rounded right wing
-    ctx.curve_to(15.0, 18.0, 15.4, 17.5, 16.6, 17.4)
-    ctx.curve_to(17.8, 17.3, 19.1, 17.2, 20.1, 17.1)
-    ctx.curve_to(21.7, 16.9, 22.1, 15.5, 20.9, 14.3)
-    # Gently bowed modern right edge sweeping back to apex
-    ctx.curve_to(16.9, 10.7, 11.2, 6.8, 6.2, 3.8)
-    ctx.close_path()
-    _stroke_and_fill(ctx, theme, lw=1.6, gx0=4.5, gy0=3.0, gx1=21.0, gy1=26.0)
+    # Sleek, tall modern pointer (1 : 1.83 aspect ratio — zero vertical squish)
+    # with smooth tangent rounded corners on every outer vertex & inner notch,
+    # and a continuous pill-rounded tail.
+    poly = [
+        (5.2, 2.5),    # Precision softly-rounded apex (hotspot)
+        (5.2, 23.2),   # Tall left spine -> smooth bottom-left wing
+        (9.6, 18.8),   # Smooth inner-left notch
+        (13.0, 27.6),  # Tail bottom-left
+        (16.2, 26.2),  # Tail bottom-right
+        (12.9, 17.2),  # Smooth inner-right notch
+        (19.0, 16.9),  # Sleek ~45-deg right wing
+    ]
+    radii = [
+        1.05,  # apex: crisp precision with smooth soft tip
+        1.55,  # bottom-left wing: smooth modern curve
+        1.25,  # inner-left notch: organic concave fillet
+        1.55,  # tail cap left -> merges into smooth rounded pill end
+        1.55,  # tail cap right
+        1.25,  # inner-right notch: organic concave fillet
+        1.55,  # right wing: smooth modern curve
+    ]
+    _rounded_polygon(ctx, poly, radii)
+    _stroke_and_fill(ctx, theme, lw=1.55, gx0=5.0, gy0=2.5, gx1=19.0, gy1=27.5)
 
-    # Subtle curved inner accent gleam following the left spine
-    ctx.move_to(7.5, 8.2)
-    ctx.curve_to(7.5, 11.5, 7.55, 14.3, 7.6, 16.7)
-    ctx.set_source_rgba(*_rgba(theme, "accent", 0.72))
-    ctx.set_line_width(1.2)
+    # Subtle sleek accent spine inside pointer
+    ctx.move_to(7.6, 7.6)
+    ctx.line_to(7.6, 17.4)
+    ctx.set_source_rgba(*_rgba(theme, "accent", 0.76))
+    ctx.set_line_width(1.15)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.stroke()
     ctx.restore()
@@ -891,10 +889,10 @@ def draw_zoom(ctx: cairo.Context, theme: dict[str, object], zoom_in: bool = True
 # Cursor Table: name -> (hotspot_32_x, hotspot_32_y, draw_fn_or_anim)
 # ---------------------------------------------------------------------------
 
-# Hotspots aligned to smooth rounded apex (5.2, 3.3) -> mirrors to (26.8, 3.3)
+# Hotspots aligned to smooth rounded apex (5.2, 2.8) -> mirrors to (26.8, 2.8)
 STATIC_CURSORS: dict[str, tuple[float, float, Callable[[cairo.Context, dict[str, object]], None]]] = {
-    "left_ptr": (5.2, 3.3, draw_left_ptr),
-    "right_ptr": (26.8, 3.3, draw_right_ptr),
+    "left_ptr": (5.2, 2.8, draw_left_ptr),
+    "right_ptr": (26.8, 2.8, draw_right_ptr),
     "hand2": (12.2, 3.8, draw_hand_pointer),
     "xterm": (16.0, 16.0, draw_xterm),
     "vertical-text": (16.0, 16.0, draw_vertical_text),

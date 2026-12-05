@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.1.12 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.1.12: Modular C++20 libxcb X11 desktop environment featuring modernized 6× supersampled smooth-rounded Lunar mouse cursor themes, XI2 + XFixes live cursor hot-swapping, Lunar Greeter, and Luna Shell.">
+<title>Lunar DE v1.1.13 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.1.13: Modular C++20 libxcb X11 desktop environment featuring sleek 6× supersampled smooth-rounded Lunar mouse cursor themes, XI2 + XFixes live cursor hot-swapping, Lunar Greeter, and Luna Shell.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.1.12</span>
+      <span class="version-pill">v1.1.13</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.12 • MODERNIZED SMOOTH-CORNER 6× SUPERSAMPLED CURSOR THEMES</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.1.13 • SLEEK PROPORTIONED SMOOTH-CORNER CURSOR THEMES</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.1.13</strong></td><td><strong>Restored Sleek Pointer Proportions (Zero Vertical Squish)</strong>: refined <code>left_ptr</code>, <code>right_ptr</code>, and all badged pointer variants in <code>tools/gen_cursors.py</code> back to a tall, balanced 1:1.83 silhouette (sleek 45° wing angle &amp; full-length pill-rounded tail) while keeping smooth tangent rounded corners on every outer tip and inner notch across all 8 Lunar cursor themes.</td></tr>
           <tr><td><strong>v1.1.12</strong></td><td><strong>Modernized Smooth-Corner Mouse Cursor Themes (All 8 Lunar Themes)</strong>: redesigned all 23 vector cursors in <code>tools/gen_cursors.py</code> with 6× supersampling, subtle glass sheen, softly rounded pointer apex &amp; wings, organic curved inner notches, smoothly filleted resize/move arrowheads &amp; cell cross (<code>_rounded_polygon</code>), smoother hand/grab Bezier contours, and refreshed theme preview strips.</td></tr>
           <tr><td><strong>v1.1.11</strong></td><td><strong>XInput 2 Root Cursor Fix (Desktop, Panel &amp; GTK3 Apps)</strong>: fixed stale XInput 2 per-device root cursors (previously pinned by GDK3 on login via <code>lunar-greeter</code>) shadowing core <code>XDefineCursor</code> on Xorg; <code>lunar-wm</code> and <code>lunar-cursor</code> now update both core <code>XDefineCursor</code> and XI2 <code>XIDefineCursor</code> across all <code>XIMasterPointer</code> devices, and <code>lunar-greeter</code> no longer pins an XI2 root device cursor across session handoff.</td></tr>
           <tr><td><strong>v1.1.10</strong></td><td><strong>Server-Wide Live Mouse Cursor Hot-Swap (Desktop + All Open Apps)</strong>: replaced <code>libxcb-cursor</code> (which silently fell back to an unnamed 32px default cursor and overwrote the desktop root cursor) with native <code>libXcursor.so.1</code> + <code>libXfixes.so.3</code> in <code>lunar-wm</code> (<code>apply_root_cursor()</code>) and added full X11 server-side cursor hot-swapping via <code>XFixesChangeCursorByName</code> across all 100+ X11, CSS, and legacy cursor names in <code>lunar-cursor</code> — ensuring the desktop, live wallpaper, panel, titlebars, Electron/Chromium, Firefox, Qt, and GTK apps all update their mouse cursor immediately on click.</td></tr>
@@ -1252,7 +1253,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.1.12 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.1.13 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1312,7 +1313,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.1.12 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.1.13 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1414,7 +1415,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.12 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.1.13 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();

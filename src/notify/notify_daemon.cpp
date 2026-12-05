@@ -394,7 +394,7 @@ DBusHandlerResult NotifyDaemon::handle_dbus_message(DBusConnection* conn, DBusMe
         if (reply) {
             const char* name = "lunar-notify";
             const char* vendor = "Lunar DE";
-            const char* ver = "1.1.12";
+            const char* ver = "1.1.13";
             const char* spec = "1.2";
             dbus_message_append_args(reply,
                                      DBUS_TYPE_STRING, &name,
