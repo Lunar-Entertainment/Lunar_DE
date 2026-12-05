@@ -114,6 +114,10 @@ WindowManager::~WindowManager() {
         if (wm_check_win_ != XCB_WINDOW_NONE) {
             xcb_destroy_window(conn_, wm_check_win_);
         }
+        if (xsettings_win_ != XCB_WINDOW_NONE) {
+            xcb_destroy_window(conn_, xsettings_win_);
+            xsettings_win_ = XCB_WINDOW_NONE;
+        }
         if (snap_preview_win_ != XCB_WINDOW_NONE) {
             xcb_destroy_window(conn_, snap_preview_win_);
         }
@@ -280,6 +284,105 @@ void WindowManager::setup_root_visuals() {
     apply_root_cursor();
 }
 
+void WindowManager::publish_xsettings_cursor() {
+    if (!conn_ || !screen_) return;
+    if (xsettings_sel_atom_ == XCB_ATOM_NONE) {
+        const std::string sel_name = "_XSETTINGS_S" + std::to_string(screen_idx_);
+        xsettings_sel_atom_ = intern_atom(conn_, sel_name.c_str());
+        xsettings_prop_atom_ = intern_atom(conn_, "_XSETTINGS_SETTINGS");
+        manager_atom_ = intern_atom(conn_, "MANAGER");
+    }
+    if (xsettings_sel_atom_ == XCB_ATOM_NONE || xsettings_prop_atom_ == XCB_ATOM_NONE) return;
+
+    const bool created_now = (xsettings_win_ == XCB_WINDOW_NONE);
+    if (created_now) {
+        xsettings_win_ = xcb_generate_id(conn_);
+        xcb_create_window(conn_, XCB_COPY_FROM_PARENT, xsettings_win_, screen_->root,
+                          -10, -10, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+                          XCB_COPY_FROM_PARENT, 0, nullptr);
+    }
+
+    const uint32_t serial = ++xsettings_serial_;
+    const std::string theme = settings_.cursor_theme.empty() ? "Lunar-Midnight" : settings_.cursor_theme;
+    const int32_t csize = std::clamp(settings_.cursor_size, 16, 64);
+
+    // Serialize Freedesktop XSETTINGS 0.5 property (LSBFirst)
+    std::vector<uint8_t> buf;
+    buf.reserve(128);
+    auto push_u8 = [&](uint8_t v) { buf.push_back(v); };
+    auto push_u16 = [&](uint16_t v) {
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto push_u32 = [&](uint32_t v) {
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+    };
+    auto pad4 = [&]() {
+        while ((buf.size() & 3u) != 0) buf.push_back(0);
+    };
+
+    // Header: byte-order (0 = LSBFirst), 3 pad bytes, serial, n_settings (2)
+    push_u8(0);
+    push_u8(0);
+    push_u8(0);
+    push_u8(0);
+    push_u32(serial);
+    push_u32(2u);
+
+    // Setting 1: Gtk/CursorThemeName (type 1 = String)
+    {
+        static constexpr const char kName[] = "Gtk/CursorThemeName";
+        const uint16_t nlen = static_cast<uint16_t>(sizeof(kName) - 1);
+        push_u8(1u);
+        push_u8(0u);
+        push_u16(nlen);
+        buf.insert(buf.end(), kName, kName + nlen);
+        pad4();
+        push_u32(serial);
+        const uint32_t vlen = static_cast<uint32_t>(theme.size());
+        push_u32(vlen);
+        buf.insert(buf.end(), theme.begin(), theme.end());
+        pad4();
+    }
+
+    // Setting 2: Gtk/CursorThemeSize (type 0 = Integer)
+    {
+        static constexpr const char kName[] = "Gtk/CursorThemeSize";
+        const uint16_t nlen = static_cast<uint16_t>(sizeof(kName) - 1);
+        push_u8(0u);
+        push_u8(0u);
+        push_u16(nlen);
+        buf.insert(buf.end(), kName, kName + nlen);
+        pad4();
+        push_u32(serial);
+        push_u32(static_cast<uint32_t>(csize));
+    }
+
+    xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, xsettings_win_,
+                        xsettings_prop_atom_, xsettings_prop_atom_, 8,
+                        static_cast<uint32_t>(buf.size()), buf.data());
+
+    if (created_now) {
+        xcb_set_selection_owner(conn_, xsettings_win_, xsettings_sel_atom_, XCB_CURRENT_TIME);
+        if (manager_atom_ != XCB_ATOM_NONE) {
+            xcb_client_message_event_t ev{};
+            ev.response_type = XCB_CLIENT_MESSAGE;
+            ev.format = 32;
+            ev.window = screen_->root;
+            ev.type = manager_atom_;
+            ev.data.data32[0] = XCB_CURRENT_TIME;
+            ev.data.data32[1] = xsettings_sel_atom_;
+            ev.data.data32[2] = xsettings_win_;
+            xcb_send_event(conn_, 0, screen_->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+                           reinterpret_cast<const char*>(&ev));
+        }
+    }
+    xcb_flush(conn_);
+}
+
 void WindowManager::apply_root_cursor() {
     if (!conn_ || !screen_) return;
     if (!settings_.cursor_theme.empty()) {
@@ -287,6 +390,7 @@ void WindowManager::apply_root_cursor() {
     }
     const std::string sz_str = std::to_string(std::clamp(settings_.cursor_size, 16, 64));
     setenv("XCURSOR_SIZE", sz_str.c_str(), 1);
+    publish_xsettings_cursor();
 
     // Prefer themed Xcursor via libxcb-cursor.so.0 (dynamically loaded)
     struct xcb_cursor_context_t;

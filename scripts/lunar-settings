@@ -454,6 +454,8 @@ def save_settings(s: dict[str, Any]) -> None:
         f"panel_live_wallpaper_style={'true' if s['panel_live_wallpaper_style'] else 'false'}",
         f"terminal_theme={s['terminal_theme']}",
         f"terminal_opacity={int(s['terminal_opacity'])}",
+        f"cursor_theme={str(s.get('cursor_theme', 'Lunar-Midnight') or 'Lunar-Midnight').strip()}",
+        f"cursor_size={int(s.get('cursor_size', 24))}",
         f"connect_enabled={'true' if s['connect_enabled'] else 'false'}",
         f"connect_port={int(s['connect_port'])}",
         f"connect_remote_url={str(s.get('connect_remote_url', '') or '').strip().rstrip('/')}",
@@ -805,6 +807,8 @@ class LunarSettingsWindow(Gtk.Window):
         self.accent_buttons: dict[str, Gtk.Button] = {}
         self.cursor_theme_buttons: dict[str, Gtk.Button] = {}
         self.cursor_size_buttons: dict[int, Gtk.Button] = {}
+        self._cursor_apply_lock = threading.Lock()
+        self._cursor_apply_gen = 0
         self.ws_buttons: dict[int, Gtk.Button] = {}
         self.wp_tiles: dict[str, Gtk.Button] = {}
         self.shortcut_buttons: dict[str, Gtk.Button] = {}
@@ -3897,37 +3901,45 @@ class LunarSettingsWindow(Gtk.Window):
         )
 
     def _apply_cursor_live(self, theme: str, size: int) -> None:
+        size = max(16, min(64, int(size)))
         try:
             gset = Gtk.Settings.get_default()
             if gset is not None:
                 gset.set_property("gtk-cursor-theme-name", theme)
-                gset.set_property("gtk-cursor-theme-size", int(size))
+                gset.set_property("gtk-cursor-theme-size", size)
         except Exception:
             pass
         tool = script_tool_path("lunar-cursor")
+        with self._cursor_apply_lock:
+            self._cursor_apply_gen += 1
+            my_gen = self._cursor_apply_gen
+
         def _worker() -> None:
-            try:
-                subprocess.run(
-                    [tool, "set", theme, str(int(size))],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            except Exception:
-                pass
+            with self._cursor_apply_lock:
+                if my_gen != self._cursor_apply_gen:
+                    return
+                try:
+                    subprocess.run(
+                        [tool, "set", theme, str(size)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                except Exception:
+                    pass
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_cursor_theme_clicked(self, _btn: Gtk.Button, theme_id: str) -> None:
         self.settings["cursor_theme"] = theme_id
         save_settings(self.settings)
-        self._sync_active_styles()
+        self._refresh_active_styles()
         self._apply_cursor_live(theme_id, int(self.settings.get("cursor_size", 24)))
 
     def _on_cursor_size_clicked(self, _btn: Gtk.Button, size_px: int) -> None:
         self.settings["cursor_size"] = int(size_px)
         save_settings(self.settings)
-        self._sync_active_styles()
+        self._refresh_active_styles()
         self._apply_cursor_live(str(self.settings.get("cursor_theme", "Lunar-Midnight")), int(size_px))
 
 

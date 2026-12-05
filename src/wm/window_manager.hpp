@@ -222,6 +222,7 @@ private:
     bool publish_root_pixels(const std::vector<uint32_t>& pixels);
     void apply_wallpaper(bool animate = false);
     void apply_root_cursor();
+    void publish_xsettings_cursor();
     void finalize_root_wallpaper(const ImageBuffer& img);
     void reload_desktop_icons();
     void reload_settings();
@@ -549,6 +550,12 @@ private:
     std::time_t last_panel_spawn_time_ = 0;
     std::time_t last_picom_spawn_time_ = 0;
     int picom_spawn_attempts_ = 0;
+
+    xcb_window_t xsettings_win_ = XCB_WINDOW_NONE;
+    xcb_atom_t xsettings_sel_atom_ = XCB_ATOM_NONE;
+    xcb_atom_t xsettings_prop_atom_ = XCB_ATOM_NONE;
+    xcb_atom_t manager_atom_ = XCB_ATOM_NONE;
+    uint32_t xsettings_serial_ = 0;
 };
 
 } // namespace lunar

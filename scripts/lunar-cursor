@@ -290,6 +290,16 @@ def _notify_wm_reload() -> None:
                 ("l", ctypes.c_long * 5),
             ]
 
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XGetWindowProperty.restype = ctypes.c_int
+        x11.XFree.argtypes = [ctypes.c_void_p]
+
         dpy = x11.XOpenDisplay(disp_str.encode("utf-8"))
         if not dpy:
             return
@@ -306,7 +316,34 @@ def _notify_wm_reload() -> None:
                 ev.l[0] = 6  # kWmReloadSettings
                 # SubstructureRedirectMask | SubstructureNotifyMask = 0x00180000
                 x11.XSendEvent(dpy, root, 0, 0x00180000, ctypes.byref(ev))
-                x11.XFlush(dpy)
+            panel_win_atom = x11.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+            panel_act_atom = x11.XInternAtom(dpy, b"_LUNAR_PANEL_ACTION", 0)
+            if panel_win_atom and panel_act_atom:
+                at = ctypes.c_ulong(0)
+                af = ctypes.c_int(0)
+                ni = ctypes.c_ulong(0)
+                ba = ctypes.c_ulong(0)
+                pdata = ctypes.c_void_p(0)
+                if x11.XGetWindowProperty(
+                    dpy, root, panel_win_atom, 0, 1, 0, 33,  # XA_WINDOW = 33
+                    ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni),
+                    ctypes.byref(ba), ctypes.byref(pdata),
+                ) == 0 and pdata.value:
+                    try:
+                        if ni.value >= 1 and af.value == 32:
+                            pwin = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0]
+                            if pwin:
+                                pev = _XClientMessageEvent()
+                                pev.type = 33
+                                pev.display = dpy
+                                pev.window = pwin
+                                pev.message_type = panel_act_atom
+                                pev.format = 32
+                                pev.l[0] = 12  # kPanelReloadSettings
+                                x11.XSendEvent(dpy, pwin, 0, 0, ctypes.byref(pev))
+                    finally:
+                        x11.XFree(pdata)
+            x11.XFlush(dpy)
         finally:
             x11.XCloseDisplay(dpy)
     except Exception:

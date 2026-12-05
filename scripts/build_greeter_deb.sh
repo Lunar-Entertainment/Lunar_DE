@@ -7,7 +7,7 @@ STAGE_DIR="$(mktemp -d /tmp/lunar-greeter-pkg-XXXXXX)"
 chmod 0755 "${STAGE_DIR}"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
-VERSION="${1:-1.1.8}"
+VERSION="${1:-1.1.9}"
 PKG_NAME="lunar-greeter"
 ARCH="all"
 
