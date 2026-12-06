@@ -264,6 +264,9 @@ private:
     void setup_xinput2();
     void xi_set_client_pointer(xcb_window_t win, uint16_t deviceid);
     void xi_set_focus(xcb_window_t win, uint16_t deviceid);
+    void xi_change_cursor(xcb_window_t win, xcb_cursor_t cursor, uint16_t deviceid);
+    void hide_mpx_cursors_on_window(xcb_window_t win);
+    void hide_mpx_cursors_all();
     void set_user_input_focus(xcb_window_t win);
     void xi_allow_events(xcb_timestamp_t time, uint16_t deviceid, uint8_t mode, xcb_window_t grab_win);
     void reassert_bg_input_focus(xcb_window_t win, ClientWindow& cw);
@@ -485,6 +488,8 @@ private:
     xcb_atom_t lunar_bg_focus_gen_atom_ = XCB_ATOM_NONE;
     xcb_atom_t lunar_user_kbd_atom_ = XCB_ATOM_NONE;
     uint16_t user_kbd_device_id_ = 0;
+    uint16_t user_ptr_device_id_ = 0;
+    std::unordered_map<uint16_t, xcb_cursor_t> mpx_invis_cursors_;
     bool panel_popup_open_ = false;
 
     std::vector<xcb_window_t> client_order_;

@@ -250,6 +250,9 @@ bool WindowManager::init(const char* display_name) {
 
     recompute_workarea();
     scan_existing_windows();
+    if (!mpx_invis_cursors_.empty()) {
+        hide_mpx_cursors_all();
+    }
     xcb_flush(conn_);
 
     {
@@ -1916,12 +1919,17 @@ void WindowManager::setup_ewmh() {
     lunar_user_kbd_atom_ = intern_atom(conn_, "_LUNAR_USER_KBD");
     if (lunar_user_kbd_atom_ != XCB_ATOM_NONE) {
         auto ck = xcb_get_property(conn_, 0, screen_->root, lunar_user_kbd_atom_,
-                                   XCB_ATOM_CARDINAL, 0, 1);
+                                   XCB_ATOM_CARDINAL, 0, 3);
         UniqueMalloc<xcb_get_property_reply_t> rep(xcb_get_property_reply(conn_, ck, nullptr));
         if (rep && rep->format == 32 && xcb_get_property_value_length(rep.get()) >= 4) {
-            const uint32_t v = *reinterpret_cast<const uint32_t*>(xcb_get_property_value(rep.get()));
-            if (v > 3 && v <= 0xFFFFu) {
-                user_kbd_device_id_ = static_cast<uint16_t>(v);
+            const int n = xcb_get_property_value_length(rep.get()) / 4;
+            const uint32_t* vals = reinterpret_cast<const uint32_t*>(xcb_get_property_value(rep.get()));
+            if (vals[0] > 3 && vals[0] <= 0xFFFFu) {
+                user_kbd_device_id_ = static_cast<uint16_t>(vals[0]);
+            }
+            if (n >= 3 && vals[1] > 2 && vals[1] <= 0xFFFFu && vals[2] != 0) {
+                user_ptr_device_id_ = static_cast<uint16_t>(vals[1]);
+                mpx_invis_cursors_[user_ptr_device_id_] = static_cast<xcb_cursor_t>(vals[2]);
             }
         }
     }
@@ -2170,6 +2178,7 @@ struct XcbXiApi {
     using QueryVerReplyFn = void* (*)(xcb_connection_t*, uint32_t, xcb_generic_error_t**);
     using SetClientPtrFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_window_t, uint16_t);
     using SetFocusFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_window_t, xcb_timestamp_t, uint16_t);
+    using ChangeCursorFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_window_t, xcb_cursor_t, uint16_t);
     using AllowEventsFn = xcb_void_cookie_t (*)(xcb_connection_t*, xcb_timestamp_t, uint16_t,
                                                 uint8_t, uint32_t, xcb_window_t);
     using PassiveGrabFn = uint32_t (*)(xcb_connection_t*, xcb_timestamp_t, xcb_window_t,
@@ -2184,6 +2193,7 @@ struct XcbXiApi {
     QueryVerReplyFn query_version_reply = nullptr;
     SetClientPtrFn set_client_pointer = nullptr;
     SetFocusFn set_focus = nullptr;
+    ChangeCursorFn change_cursor = nullptr;
     AllowEventsFn allow_events = nullptr;
     PassiveGrabFn passive_grab = nullptr;
     PassiveUngrabFn passive_ungrab = nullptr;
@@ -2204,6 +2214,8 @@ struct XcbXiApi {
                     dlsym(a.handle, "xcb_input_xi_set_client_pointer"));
                 a.set_focus = reinterpret_cast<SetFocusFn>(
                     dlsym(a.handle, "xcb_input_xi_set_focus"));
+                a.change_cursor = reinterpret_cast<ChangeCursorFn>(
+                    dlsym(a.handle, "xcb_input_xi_change_cursor"));
                 a.allow_events = reinterpret_cast<AllowEventsFn>(
                     dlsym(a.handle, "xcb_input_xi_allow_events"));
                 a.passive_grab = reinterpret_cast<PassiveGrabFn>(
@@ -2285,6 +2297,40 @@ void WindowManager::xi_set_focus(xcb_window_t win, uint16_t deviceid) {
     if (xi.set_focus) {
         xi.set_focus(conn_, win, XCB_CURRENT_TIME, deviceid);
     }
+}
+
+void WindowManager::xi_change_cursor(xcb_window_t win, xcb_cursor_t cursor, uint16_t deviceid) {
+    if (!conn_ || !xinput2_available_ || win == XCB_WINDOW_NONE || cursor == XCB_NONE ||
+        deviceid <= kCorePointerDeviceId) {
+        return;
+    }
+    const auto& xi = XcbXiApi::get();
+    if (xi.change_cursor) {
+        xi.change_cursor(conn_, win, cursor, deviceid);
+    }
+}
+
+void WindowManager::hide_mpx_cursors_on_window(xcb_window_t win) {
+    if (mpx_invis_cursors_.empty() || win == XCB_WINDOW_NONE) return;
+    for (const auto& [ptr_dev, cur] : mpx_invis_cursors_) {
+        xi_change_cursor(win, cur, ptr_dev);
+    }
+}
+
+void WindowManager::hide_mpx_cursors_all() {
+    if (mpx_invis_cursors_.empty() || !conn_ || !screen_) return;
+    hide_mpx_cursors_on_window(screen_->root);
+    for (const auto& [win, cw] : clients_) {
+        hide_mpx_cursors_on_window(cw.frame);
+        hide_mpx_cursors_on_window(win);
+    }
+    for (const auto& [dock_win, _st] : docks_) {
+        hide_mpx_cursors_on_window(dock_win);
+    }
+    for (const auto desk_win : desktop_windows_) {
+        hide_mpx_cursors_on_window(desk_win);
+    }
+    xcb_flush(conn_);
 }
 
 void WindowManager::set_user_input_focus(xcb_window_t win) {
@@ -3706,6 +3752,10 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
     stacking_order_.push_back(win);
 
     grab_client_buttons(win);
+    if (!mpx_invis_cursors_.empty()) {
+        hide_mpx_cursors_on_window(frame);
+        hide_mpx_cursors_on_window(win);
+    }
 
     bool want_fs = false;
     bool want_max = false;
@@ -5275,8 +5325,24 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
     } else if (lunar_user_kbd_atom_ != XCB_ATOM_NONE &&
                ev->type == lunar_user_kbd_atom_) {
         const uint32_t v = ev->data.data32[0];
+        const uint32_t p = ev->data.data32[1];
+        const xcb_cursor_t invis_cur = static_cast<xcb_cursor_t>(ev->data.data32[2]);
         user_kbd_device_id_ = (v > 3 && v <= 0xFFFFu) ? static_cast<uint16_t>(v) : 0;
-        if (user_kbd_device_id_ > 3) {
+        if (user_kbd_device_id_ == 0) {
+            if (user_ptr_device_id_ > kCorePointerDeviceId) {
+                mpx_invis_cursors_.erase(user_ptr_device_id_);
+                user_ptr_device_id_ = 0;
+            }
+        } else {
+            if (p > kCorePointerDeviceId && p <= 0xFFFFu && invis_cur != XCB_NONE) {
+                const uint16_t next_ptr = static_cast<uint16_t>(p);
+                if (user_ptr_device_id_ > kCorePointerDeviceId && user_ptr_device_id_ != next_ptr) {
+                    mpx_invis_cursors_.erase(user_ptr_device_id_);
+                }
+                user_ptr_device_id_ = next_ptr;
+                mpx_invis_cursors_[user_ptr_device_id_] = invis_cur;
+                hide_mpx_cursors_all();
+            }
             const xcb_window_t fwin =
                 (focused_window_ != XCB_WINDOW_NONE && clients_.contains(focused_window_))
                     ? focused_window_
@@ -5291,6 +5357,7 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
         const uint16_t seat_ptr = static_cast<uint16_t>(ev->data.data32[1] & 0xFFFFu);
         const uint16_t seat_kbd = static_cast<uint16_t>(ev->data.data32[2] & 0xFFFFu);
         const xcb_window_t key_wid = static_cast<xcb_window_t>(ev->data.data32[3]);
+        const xcb_cursor_t invis_cur = static_cast<xcb_cursor_t>(ev->data.data32[4]);
         if (enable) {
             cw.bg_input_active = true;
             if (seat_ptr > kCorePointerDeviceId) {
@@ -5301,6 +5368,10 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
             }
             if (key_wid != XCB_WINDOW_NONE) {
                 cw.bg_key_wid = key_wid;
+            }
+            if (cw.bg_seat_ptr > kCorePointerDeviceId && invis_cur != XCB_NONE) {
+                mpx_invis_cursors_[cw.bg_seat_ptr] = invis_cur;
+                hide_mpx_cursors_all();
             }
             if (target != focused_window_ && cw.bg_seat_ptr > kCorePointerDeviceId) {
                 xi_set_client_pointer(target, cw.bg_seat_ptr);
@@ -5314,10 +5385,23 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
             }
             update_wm_state_property(target, cw);
         } else {
+            const uint16_t old_ptr = cw.bg_seat_ptr;
             cw.bg_input_active = false;
             cw.bg_seat_ptr = 0;
             cw.bg_seat_kbd = 0;
             cw.bg_key_wid = XCB_WINDOW_NONE;
+            if (old_ptr > kCorePointerDeviceId) {
+                bool still_used = false;
+                for (const auto& [cid, other] : clients_) {
+                    if (other.bg_input_active && other.bg_seat_ptr == old_ptr) {
+                        still_used = true;
+                        break;
+                    }
+                }
+                if (!still_used) {
+                    mpx_invis_cursors_.erase(old_ptr);
+                }
+            }
             xi_set_client_pointer(target, kCorePointerDeviceId);
             if (lunar_bg_focus_gen_atom_ != XCB_ATOM_NONE) {
                 xcb_delete_property(conn_, target, lunar_bg_focus_gen_atom_);
@@ -6789,6 +6873,10 @@ void WindowManager::focus_window(xcb_window_t win) {
         xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
     }
     set_user_input_focus(win);
+    if (!mpx_invis_cursors_.empty()) {
+        hide_mpx_cursors_on_window(it->second.frame);
+        hide_mpx_cursors_on_window(win);
+    }
 
     // Strictly AFTER core keyboard leaves `prev` (causing Xorg to emit CoreFocusOut + XI_FocusOut
     // on `prev`), immediately rebind `prev`'s ClientPointer and bounce its virtual MPX master
