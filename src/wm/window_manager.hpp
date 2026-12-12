@@ -68,6 +68,19 @@ struct ClientWindow {
     uint16_t bg_seat_kbd = 0;
     xcb_window_t bg_key_wid = XCB_WINDOW_NONE;
     uint32_t bg_focus_gen = 0;
+    xcb_window_t transient_for = XCB_WINDOW_NONE;
+    bool modal = false;
+    bool above = false;
+    bool skip_taskbar = false;
+    bool skip_pager = false;
+    bool demands_attention = false;
+    bool is_floating = false;
+    bool is_splash = false;
+    bool is_dialog = false;
+    bool is_utility = false;
+    bool is_popup = false;
+    bool accepts_input = true;
+    bool supports_take_focus = false;
 };
 
 class WindowManager {
@@ -254,7 +267,10 @@ private:
         return static_cast<uint16_t>(std::clamp(settings_.window_border_width, 1, 4));
     }
     uint16_t effective_border_width(const ClientWindow& cw) const noexcept {
-        if (cw.fullscreen || cw.maximized || !settings_.show_window_borders) return 0;
+        if (cw.fullscreen || cw.maximized || cw.is_splash || cw.is_popup ||
+            !settings_.show_window_borders) {
+            return 0;
+        }
         return border_width();
     }
     void terminate_session();
@@ -268,6 +284,13 @@ private:
     void hide_mpx_cursors_on_window(xcb_window_t win);
     void hide_mpx_cursors_all();
     void set_user_input_focus(xcb_window_t win);
+    xcb_timestamp_t current_server_time() noexcept;
+    void refresh_client_hints(xcb_window_t win, ClientWindow& cw);
+    void update_frame_extents(xcb_window_t win, const ClientWindow& cw, uint16_t border_w);
+    void send_wm_take_focus(xcb_window_t win, xcb_timestamp_t ts);
+    bool client_can_focus(const ClientWindow& cw) const noexcept;
+    xcb_window_t select_fallback_focus(xcb_window_t closing_win,
+                                       xcb_window_t preferred_parent = XCB_WINDOW_NONE) const;
     void xi_allow_events(xcb_timestamp_t time, uint16_t deviceid, uint8_t mode, xcb_window_t grab_win);
     void reassert_bg_input_focus(xcb_window_t win, ClientWindow& cw);
     void scan_existing_windows();
@@ -315,7 +338,7 @@ private:
     Rect strut_workarea_for_monitor(const Rect& mon) const noexcept;
     Rect workarea_for_monitor(const Rect& mon) const noexcept;
     Rect workarea_for_rect(const Rect& r) const noexcept;
-    void clamp_rect_to_workarea(Rect& rect) const;
+    void clamp_rect_to_workarea(Rect& rect, bool allow_small = false) const;
     void apply_frame_shape(ClientWindow& cw, uint16_t border_w);
     void configure_client_rect(xcb_window_t win, const Rect& rect, uint16_t border_w = UINT16_MAX);
     void start_window_animation(xcb_window_t win, const Rect& from, const Rect& to,
@@ -359,7 +382,7 @@ private:
     void poll_dock_edge_reveal();
     void raise_docks();
 
-    void focus_window(xcb_window_t win);
+    void focus_window(xcb_window_t win, bool force = false);
     void switch_desktop(uint32_t target);
     void cycle_focus();
     void start_alt_tab(bool reverse);
@@ -474,6 +497,7 @@ private:
     xcb_atom_t wm_protocols_atom_ = XCB_ATOM_NONE;
     xcb_atom_t wm_delete_window_atom_ = XCB_ATOM_NONE;
     xcb_atom_t wm_take_focus_atom_ = XCB_ATOM_NONE;
+    xcb_timestamp_t last_event_time_ = XCB_CURRENT_TIME;
     xcb_atom_t wm_state_atom_ = XCB_ATOM_NONE;
     xcb_atom_t wm_change_state_atom_ = XCB_ATOM_NONE;
     xcb_atom_t motif_wm_hints_atom_ = XCB_ATOM_NONE;

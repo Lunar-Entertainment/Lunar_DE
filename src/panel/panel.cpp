@@ -738,7 +738,7 @@ void build_x11_app_env(bool force_gnome_desktop,
         storage.emplace_back("WEBKIT_DISABLE_DMABUF_RENDERER=1");
     }
     storage.emplace_back(force_gnome_desktop ? "XDG_CURRENT_DESKTOP=GNOME"
-                                             : "XDG_CURRENT_DESKTOP=Lunar");
+                                             : "XDG_CURRENT_DESKTOP=LunarDE");
 
     envp.reserve(storage.size() + 1);
     for (std::string& s : storage) {

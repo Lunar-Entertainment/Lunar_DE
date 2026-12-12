@@ -1905,13 +1905,21 @@ void WindowManager::setup_ewmh() {
     ewmh_initialized_ = true;
 
     wm_check_win_ = xcb_generate_id(conn_);
+    const uint32_t check_ev_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
     xcb_create_window(conn_, XCB_COPY_FROM_PARENT, wm_check_win_, screen_->root,
                       -1, -1, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY,
-                      XCB_COPY_FROM_PARENT, 0, nullptr);
+                      XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &check_ev_mask);
 
     xcb_ewmh_set_supporting_wm_check(&ewmh_, screen_->root, wm_check_win_);
     xcb_ewmh_set_supporting_wm_check(&ewmh_, wm_check_win_, wm_check_win_);
     xcb_ewmh_set_wm_name(&ewmh_, wm_check_win_, 8, "lunar-wm");
+    xcb_ewmh_set_wm_pid(&ewmh_, wm_check_win_, static_cast<uint32_t>(getpid()));
+    {
+        static constexpr char kWmClass[] = "lunar-wm\0LunarWM";
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, wm_check_win_,
+                            XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8,
+                            sizeof(kWmClass), kWmClass);
+    }
 
     net_wm_state_focused_atom_ = intern_atom(conn_, "_NET_WM_STATE_FOCUSED");
     lunar_bg_input_atom_ = intern_atom(conn_, "_LUNAR_BG_INPUT");
@@ -1934,36 +1942,62 @@ void WindowManager::setup_ewmh() {
         }
     }
 
-    std::array<xcb_atom_t, 28> supported = {
+    const std::array<xcb_atom_t, 47> raw_supported = {
         ewmh_._NET_SUPPORTED,
+        ewmh_._NET_SUPPORTING_WM_CHECK,
         ewmh_._NET_ACTIVE_WINDOW,
         ewmh_._NET_CLIENT_LIST,
         ewmh_._NET_CLIENT_LIST_STACKING,
-        ewmh_._NET_SUPPORTING_WM_CHECK,
-        ewmh_._NET_WM_NAME,
-        ewmh_._NET_WM_DESKTOP,
-        ewmh_._NET_DESKTOP_NAMES,
         ewmh_._NET_WORKAREA,
         ewmh_._NET_NUMBER_OF_DESKTOPS,
         ewmh_._NET_CURRENT_DESKTOP,
+        ewmh_._NET_DESKTOP_NAMES,
+        ewmh_._NET_WM_NAME,
+        ewmh_._NET_WM_PID,
+        ewmh_._NET_WM_DESKTOP,
+        ewmh_._NET_FRAME_EXTENTS,
         ewmh_._NET_WM_WINDOW_TYPE,
         ewmh_._NET_WM_WINDOW_TYPE_DESKTOP,
         ewmh_._NET_WM_WINDOW_TYPE_DOCK,
+        ewmh_._NET_WM_WINDOW_TYPE_TOOLBAR,
+        ewmh_._NET_WM_WINDOW_TYPE_MENU,
+        ewmh_._NET_WM_WINDOW_TYPE_UTILITY,
+        ewmh_._NET_WM_WINDOW_TYPE_SPLASH,
+        ewmh_._NET_WM_WINDOW_TYPE_DIALOG,
+        ewmh_._NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+        ewmh_._NET_WM_WINDOW_TYPE_POPUP_MENU,
+        ewmh_._NET_WM_WINDOW_TYPE_TOOLTIP,
+        ewmh_._NET_WM_WINDOW_TYPE_NOTIFICATION,
+        ewmh_._NET_WM_WINDOW_TYPE_COMBO,
+        ewmh_._NET_WM_WINDOW_TYPE_DND,
         ewmh_._NET_WM_WINDOW_TYPE_NORMAL,
         ewmh_._NET_WM_STRUT_PARTIAL,
         ewmh_._NET_WM_STRUT,
         ewmh_._NET_WM_STATE,
+        ewmh_._NET_WM_STATE_MODAL,
+        ewmh_._NET_WM_STATE_STICKY,
         ewmh_._NET_WM_STATE_MAXIMIZED_VERT,
         ewmh_._NET_WM_STATE_MAXIMIZED_HORZ,
-        ewmh_._NET_WM_STATE_FULLSCREEN,
+        ewmh_._NET_WM_STATE_SKIP_TASKBAR,
+        ewmh_._NET_WM_STATE_SKIP_PAGER,
         ewmh_._NET_WM_STATE_HIDDEN,
+        ewmh_._NET_WM_STATE_FULLSCREEN,
+        ewmh_._NET_WM_STATE_ABOVE,
         ewmh_._NET_WM_STATE_DEMANDS_ATTENTION,
         net_wm_state_focused_atom_,
         lunar_bg_input_atom_,
         lunar_bg_focus_gen_atom_,
         ewmh_._NET_CLOSE_WINDOW,
         ewmh_._NET_WM_MOVERESIZE,
+        ewmh_._NET_MOVERESIZE_WINDOW,
     };
+    std::vector<xcb_atom_t> supported;
+    supported.reserve(raw_supported.size());
+    for (xcb_atom_t a : raw_supported) {
+        if (a != XCB_ATOM_NONE) {
+            supported.push_back(a);
+        }
+    }
 
     xcb_ewmh_set_supported(&ewmh_, screen_idx_,
                            static_cast<uint32_t>(supported.size()), supported.data());
@@ -2335,10 +2369,149 @@ void WindowManager::hide_mpx_cursors_all() {
 
 void WindowManager::set_user_input_focus(xcb_window_t win) {
     if (!conn_) return;
-    xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT, win, XCB_CURRENT_TIME);
+    xcb_set_input_focus(conn_, XCB_INPUT_FOCUS_POINTER_ROOT, win, current_server_time());
     if (user_kbd_device_id_ > 3) {
         xi_set_focus(win, user_kbd_device_id_);
     }
+}
+
+xcb_timestamp_t WindowManager::current_server_time() noexcept {
+    return (last_event_time_ != XCB_CURRENT_TIME) ? last_event_time_ : 1u;
+}
+
+void WindowManager::send_wm_take_focus(xcb_window_t win, xcb_timestamp_t ts) {
+    if (!conn_ || win == XCB_WINDOW_NONE || wm_protocols_atom_ == XCB_ATOM_NONE ||
+        wm_take_focus_atom_ == XCB_ATOM_NONE) {
+        return;
+    }
+    xcb_client_message_event_t msg{};
+    msg.response_type = XCB_CLIENT_MESSAGE;
+    msg.format = 32;
+    msg.window = win;
+    msg.type = wm_protocols_atom_;
+    msg.data.data32[0] = wm_take_focus_atom_;
+    msg.data.data32[1] = (ts != XCB_CURRENT_TIME) ? ts : current_server_time();
+    xcb_send_event(conn_, 0, win, XCB_EVENT_MASK_NO_EVENT,
+                   reinterpret_cast<const char*>(&msg));
+}
+
+void WindowManager::refresh_client_hints(xcb_window_t win, ClientWindow& cw) {
+    if (!conn_ || win == XCB_WINDOW_NONE) return;
+
+    cw.transient_for = XCB_WINDOW_NONE;
+    bool root_transient = false;
+    {
+        xcb_window_t trans = XCB_WINDOW_NONE;
+        auto ck = xcb_icccm_get_wm_transient_for(conn_, win);
+        if (xcb_icccm_get_wm_transient_for_reply(conn_, ck, &trans, nullptr) &&
+            trans != XCB_WINDOW_NONE && trans != win) {
+            if (screen_ && trans == screen_->root) {
+                root_transient = true;
+            } else {
+                cw.transient_for = trans;
+            }
+        }
+    }
+
+    cw.is_splash = false;
+    cw.is_dialog = false;
+    cw.is_utility = false;
+    cw.is_popup = false;
+    if (ewmh_initialized_) {
+        xcb_ewmh_get_atoms_reply_t types{};
+        auto cookie = xcb_ewmh_get_wm_window_type(&ewmh_, win);
+        if (xcb_ewmh_get_wm_window_type_reply(&ewmh_, cookie, &types, nullptr)) {
+            for (uint32_t i = 0; i < types.atoms_len; ++i) {
+                const xcb_atom_t t = types.atoms[i];
+                if (t == ewmh_._NET_WM_WINDOW_TYPE_SPLASH) {
+                    cw.is_splash = true;
+                } else if (t == ewmh_._NET_WM_WINDOW_TYPE_DIALOG) {
+                    cw.is_dialog = true;
+                } else if (t == ewmh_._NET_WM_WINDOW_TYPE_UTILITY) {
+                    cw.is_utility = true;
+                } else if (t == ewmh_._NET_WM_WINDOW_TYPE_POPUP_MENU ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_DROPDOWN_MENU ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_MENU ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_TOOLBAR ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_TOOLTIP ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_NOTIFICATION ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_COMBO ||
+                           t == ewmh_._NET_WM_WINDOW_TYPE_DND) {
+                    cw.is_popup = true;
+                }
+            }
+            xcb_ewmh_get_atoms_reply_wipe(&types);
+        }
+    }
+
+    cw.accepts_input = true;
+    {
+        xcb_icccm_wm_hints_t hints{};
+        auto ck = xcb_icccm_get_wm_hints(conn_, win);
+        if (xcb_icccm_get_wm_hints_reply(conn_, ck, &hints, nullptr)) {
+            if (hints.flags & XCB_ICCCM_WM_HINT_INPUT) {
+                cw.accepts_input = (hints.input != 0);
+            }
+            if ((hints.flags & XCB_ICCCM_WM_HINT_X_URGENCY) && win != focused_window_) {
+                cw.demands_attention = true;
+            }
+        }
+    }
+
+    cw.supports_take_focus =
+        client_supports_protocol(conn_, win, wm_protocols_atom_, wm_take_focus_atom_);
+
+    if (!cw.is_floating) {
+        cw.is_floating = (cw.transient_for != XCB_WINDOW_NONE) || root_transient ||
+                         cw.is_splash || cw.is_dialog || cw.is_utility || cw.is_popup || cw.modal;
+    } else if (cw.transient_for != XCB_WINDOW_NONE || root_transient || cw.is_splash ||
+               cw.is_dialog || cw.is_utility || cw.is_popup || cw.modal) {
+        cw.is_floating = true;
+    }
+}
+
+void WindowManager::update_frame_extents(xcb_window_t win, const ClientWindow& cw, uint16_t border_w) {
+    if (!ewmh_initialized_ || win == XCB_WINDOW_NONE) return;
+    const uint32_t b = static_cast<uint32_t>(border_w);
+    const uint32_t top = static_cast<uint32_t>(titlebar_height_for(cw)) + b;
+    xcb_ewmh_set_frame_extents(&ewmh_, win, b, b, top, b);
+}
+
+bool WindowManager::client_can_focus(const ClientWindow& cw) const noexcept {
+    return cw.accepts_input || cw.supports_take_focus;
+}
+
+xcb_window_t WindowManager::select_fallback_focus(xcb_window_t closing_win,
+                                                  xcb_window_t preferred_parent) const {
+    auto valid_target = [&](xcb_window_t w) -> bool {
+        if (w == XCB_WINDOW_NONE || w == closing_win) return false;
+        auto it = clients_.find(w);
+        if (it == clients_.end()) return false;
+        const ClientWindow& cw = it->second;
+        return client_on_desktop(cw, current_desktop_) && !cw.minimized &&
+               (cw.mapped || !cw.parked_offscreen) && client_can_focus(cw);
+    };
+
+    xcb_window_t cur_parent = preferred_parent;
+    for (int hop = 0; hop < 4 && cur_parent != XCB_WINDOW_NONE; ++hop) {
+        if (valid_target(cur_parent)) {
+            return cur_parent;
+        }
+        auto pit = clients_.find(cur_parent);
+        if (pit == clients_.end()) break;
+        cur_parent = pit->second.transient_for;
+    }
+
+    for (xcb_window_t w : focus_mru_) {
+        if (valid_target(w)) return w;
+    }
+    for (auto rit = stacking_order_.rbegin(); rit != stacking_order_.rend(); ++rit) {
+        if (valid_target(*rit)) return *rit;
+    }
+    for (auto rit = client_order_.rbegin(); rit != client_order_.rend(); ++rit) {
+        if (valid_target(*rit)) return *rit;
+    }
+    return XCB_WINDOW_NONE;
 }
 
 void WindowManager::reassert_bg_input_focus(xcb_window_t win, ClientWindow& cw) {
@@ -2468,6 +2641,35 @@ void WindowManager::raise_client(xcb_window_t win) {
         stacking_order_.erase(sit);
     }
     stacking_order_.push_back(win);
+
+    // Keep mapped transient children and EWMH _NET_WM_STATE_ABOVE windows stacked cleanly on top
+    if (!it->second.fullscreen) {
+        xcb_window_t top_sibling = raise_win;
+        for (xcb_window_t cw_id : client_order_) {
+            if (cw_id == win) continue;
+            auto cit = clients_.find(cw_id);
+            if (cit == clients_.end()) continue;
+            const ClientWindow& child = cit->second;
+            if (!child.mapped || child.minimized || !client_on_desktop(child, current_desktop_)) {
+                continue;
+            }
+            if (child.transient_for == win || child.above) {
+                const xcb_window_t cframe = (child.frame != XCB_WINDOW_NONE) ? child.frame : cw_id;
+                const uint32_t above_vals[] = {top_sibling, XCB_STACK_MODE_ABOVE};
+                xcb_configure_window(conn_, cframe,
+                                     XCB_CONFIG_WINDOW_SIBLING | XCB_CONFIG_WINDOW_STACK_MODE,
+                                     above_vals);
+                top_sibling = cframe;
+                auto csit = std::find(stacking_order_.begin(), stacking_order_.end(), cw_id);
+                if (csit != stacking_order_.end()) {
+                    stacking_order_.erase(csit);
+                }
+                stacking_order_.push_back(cw_id);
+                stacking_dirty_ = true;
+            }
+        }
+    }
+
     update_client_list();
     if (prev != XCB_WINDOW_NONE && prev != win) {
         update_client_click_grab(prev);
@@ -2713,6 +2915,70 @@ int WindowManager::run() {
 void WindowManager::handle_event(xcb_generic_event_t* event) {
     const uint8_t type = event->response_type & ~0x80;
 
+    switch (type) {
+    case XCB_KEY_PRESS:
+        if (const auto ts = reinterpret_cast<const xcb_key_press_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_KEY_RELEASE:
+        if (const auto ts = reinterpret_cast<const xcb_key_release_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_BUTTON_PRESS:
+        if (const auto ts = reinterpret_cast<const xcb_button_press_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_BUTTON_RELEASE:
+        if (const auto ts = reinterpret_cast<const xcb_button_release_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_MOTION_NOTIFY:
+        if (const auto ts = reinterpret_cast<const xcb_motion_notify_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_ENTER_NOTIFY:
+        if (const auto ts = reinterpret_cast<const xcb_enter_notify_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_LEAVE_NOTIFY:
+        if (const auto ts = reinterpret_cast<const xcb_leave_notify_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_PROPERTY_NOTIFY:
+        if (const auto ts = reinterpret_cast<const xcb_property_notify_event_t*>(event)->time;
+            ts != XCB_CURRENT_TIME) {
+            last_event_time_ = ts;
+        }
+        break;
+    case XCB_GE_GENERIC: {
+        const auto* ge = reinterpret_cast<const xcb_ge_generic_event_t*>(event);
+        if (xinput2_available_ && ge->extension == xi_opcode_ &&
+            ge->event_type == kXiEvButtonPress) {
+            const auto ts = reinterpret_cast<const XiDeviceEventXcb*>(ge)->time;
+            if (ts != XCB_CURRENT_TIME) {
+                last_event_time_ = ts;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
     if (randr_available_ && type == randr_first_event_ + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
         on_randr_screen_change();
         return;
@@ -2844,10 +3110,14 @@ bool WindowManager::should_decorate(xcb_window_t win) const {
                 if (t == ewmh_._NET_WM_WINDOW_TYPE_DESKTOP ||
                     t == ewmh_._NET_WM_WINDOW_TYPE_SPLASH ||
                     t == ewmh_._NET_WM_WINDOW_TYPE_UTILITY ||
+                    t == ewmh_._NET_WM_WINDOW_TYPE_TOOLBAR ||
+                    t == ewmh_._NET_WM_WINDOW_TYPE_MENU ||
                     t == ewmh_._NET_WM_WINDOW_TYPE_NOTIFICATION ||
                     t == ewmh_._NET_WM_WINDOW_TYPE_TOOLTIP ||
                     t == ewmh_._NET_WM_WINDOW_TYPE_DROPDOWN_MENU ||
-                    t == ewmh_._NET_WM_WINDOW_TYPE_POPUP_MENU) {
+                    t == ewmh_._NET_WM_WINDOW_TYPE_POPUP_MENU ||
+                    t == ewmh_._NET_WM_WINDOW_TYPE_COMBO ||
+                    t == ewmh_._NET_WM_WINDOW_TYPE_DND) {
                     suppress = true;
                     break;
                 }
@@ -3154,7 +3424,7 @@ void WindowManager::recompute_workarea() {
             configure_client_rect(win, max_rect, 0);
         } else {
             Rect clamped = client.rect;
-            clamp_rect_to_workarea(clamped);
+            clamp_rect_to_workarea(clamped, client.is_floating);
             if (clamped.x != client.rect.x || clamped.y != client.rect.y ||
                 clamped.width != client.rect.width || clamped.height != client.rect.height) {
                 client.rect = clamped;
@@ -3172,14 +3442,16 @@ void WindowManager::recompute_workarea() {
     }
 }
 
-void WindowManager::clamp_rect_to_workarea(Rect& rect) const {
+void WindowManager::clamp_rect_to_workarea(Rect& rect, bool allow_small) const {
     const Rect wa = workarea_for_rect(rect);
     const int bw = static_cast<int>(border_width());
-    const int max_w = std::max<int>(kMinClientWidth, static_cast<int>(wa.width) - 2 * bw);
-    const int max_h = std::max<int>(kMinClientHeight, static_cast<int>(wa.height) - 2 * bw);
+    const int min_w = allow_small ? 1 : static_cast<int>(kMinClientWidth);
+    const int min_h = allow_small ? 1 : static_cast<int>(kMinClientHeight);
+    const int max_w = std::max<int>(min_w, static_cast<int>(wa.width) - 2 * bw);
+    const int max_h = std::max<int>(min_h, static_cast<int>(wa.height) - 2 * bw);
 
-    rect.width = static_cast<uint16_t>(std::clamp<int>(rect.width, kMinClientWidth, max_w));
-    rect.height = static_cast<uint16_t>(std::clamp<int>(rect.height, kMinClientHeight, max_h));
+    rect.width = static_cast<uint16_t>(std::clamp<int>(rect.width, min_w, max_w));
+    rect.height = static_cast<uint16_t>(std::clamp<int>(rect.height, min_h, max_h));
 
     const int min_x = wa.x;
     const int min_y = wa.y;
@@ -3274,6 +3546,7 @@ void WindowManager::configure_client_rect(xcb_window_t win, const Rect& rect, ui
 
         cw.rect = rect;
         apply_frame_shape(cw, border_w);
+        update_frame_extents(win, cw, border_w);
         draw_titlebar(cw);
         send_configure_notify(cw);
     }
@@ -3669,9 +3942,84 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
     UniqueMalloc<xcb_get_geometry_reply_t> geom(
         xcb_get_geometry_reply(conn_, geom_cookie, nullptr));
 
-    const bool decorated = should_decorate(win);
-    const uint16_t title_h = decorated ? kTitlebarHeight : 0;
+    ClientWindow cw;
+    cw.window = win;
+    cw.title = read_window_title(win);
+    cw.minimized = start_minimized;
+    cw.mapped = false;
+    cw.decorated = should_decorate(win);
+    refresh_client_hints(win, cw);
 
+    bool want_fs = false;
+    bool want_max = false;
+    bool want_sticky = false;
+    uint32_t initial_desktop = current_desktop_;
+    if (ewmh_initialized_) {
+        uint32_t existing_desk = 0;
+        auto desk_cookie = xcb_ewmh_get_wm_desktop(&ewmh_, win);
+        if (xcb_ewmh_get_wm_desktop_reply(&ewmh_, desk_cookie, &existing_desk, nullptr) &&
+            (existing_desk == kStickyDesktop || existing_desk < num_desktops_)) {
+            initial_desktop = existing_desk;
+        } else if (cw.transient_for != XCB_WINDOW_NONE) {
+            auto pit = clients_.find(cw.transient_for);
+            if (pit != clients_.end()) {
+                initial_desktop = pit->second.desktop;
+            }
+        }
+
+        xcb_ewmh_get_atoms_reply_t states{};
+        auto st_cookie = xcb_ewmh_get_wm_state(&ewmh_, win);
+        if (xcb_ewmh_get_wm_state_reply(&ewmh_, st_cookie, &states, nullptr)) {
+            for (uint32_t i = 0; i < states.atoms_len; ++i) {
+                const xcb_atom_t s = states.atoms[i];
+                if (s == ewmh_._NET_WM_STATE_FULLSCREEN) {
+                    want_fs = true;
+                } else if (s == ewmh_._NET_WM_STATE_MAXIMIZED_HORZ ||
+                           s == ewmh_._NET_WM_STATE_MAXIMIZED_VERT) {
+                    want_max = true;
+                } else if (s == ewmh_._NET_WM_STATE_MODAL) {
+                    cw.modal = true;
+                } else if (s == ewmh_._NET_WM_STATE_ABOVE) {
+                    cw.above = true;
+                } else if (s == ewmh_._NET_WM_STATE_STICKY) {
+                    want_sticky = true;
+                } else if (s == ewmh_._NET_WM_STATE_SKIP_TASKBAR) {
+                    cw.skip_taskbar = true;
+                } else if (s == ewmh_._NET_WM_STATE_SKIP_PAGER) {
+                    cw.skip_pager = true;
+                } else if (s == ewmh_._NET_WM_STATE_DEMANDS_ATTENTION) {
+                    cw.demands_attention = true;
+                }
+            }
+            xcb_ewmh_get_atoms_reply_wipe(&states);
+        }
+    }
+
+    bool has_us_pos = false;
+    {
+        xcb_size_hints_t sh{};
+        auto sh_cookie = xcb_icccm_get_wm_normal_hints(conn_, win);
+        if (xcb_icccm_get_wm_normal_hints_reply(conn_, sh_cookie, &sh, nullptr)) {
+            has_us_pos = (sh.flags & XCB_ICCCM_SIZE_HINT_US_POSITION) != 0;
+            if ((sh.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) &&
+                (sh.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) &&
+                sh.min_width > 0 && sh.min_height > 0 &&
+                sh.min_width == sh.max_width && sh.min_height == sh.max_height) {
+                cw.is_floating = true;
+            }
+        }
+    }
+
+    if (cw.modal || cw.is_splash || cw.is_dialog || cw.is_utility || cw.is_popup ||
+        cw.transient_for != XCB_WINDOW_NONE) {
+        cw.is_floating = true;
+    }
+    if (want_sticky) {
+        initial_desktop = kStickyDesktop;
+    }
+    cw.desktop = initial_desktop;
+
+    const uint16_t title_h = titlebar_height_for(cw);
     Rect rect{};
     if (geom) {
         rect.x = geom->x;
@@ -3684,16 +4032,43 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
         rect.height = static_cast<uint16_t>(kDefaultClientHeight + title_h);
     }
 
-    if ((rect.x <= 0 && rect.y <= 0) ||
-        rect.x >= static_cast<int>(screen_width_) || rect.y >= static_cast<int>(screen_height_)) {
+    const bool center_floating =
+        (cw.is_splash || cw.is_dialog || cw.transient_for != XCB_WINDOW_NONE) && !cw.is_popup;
+    if (center_floating && (!has_us_pos || (rect.x <= 0 && rect.y <= 0))) {
+        auto pit = (cw.transient_for != XCB_WINDOW_NONE) ? clients_.find(cw.transient_for) : clients_.end();
+        if (pit != clients_.end() && !pit->second.parked_offscreen) {
+            const Rect& pr = pit->second.rect;
+            rect.x = static_cast<int16_t>(
+                pr.x + (static_cast<int>(pr.width) - static_cast<int>(rect.width)) / 2);
+            rect.y = static_cast<int16_t>(
+                pr.y + (static_cast<int>(pr.height) - static_cast<int>(rect.height)) / 2);
+        } else {
+            Rect ref_wa = workarea_;
+            if (focused_window_ != XCB_WINDOW_NONE) {
+                auto fit = clients_.find(focused_window_);
+                if (fit != clients_.end() && client_on_desktop(fit->second, current_desktop_) &&
+                    !fit->second.parked_offscreen) {
+                    ref_wa = workarea_for_rect(fit->second.rect);
+                }
+            }
+            rect.x = static_cast<int16_t>(
+                ref_wa.x + (static_cast<int>(ref_wa.width) - static_cast<int>(rect.width)) / 2);
+            rect.y = static_cast<int16_t>(
+                ref_wa.y + (static_cast<int>(ref_wa.height) - static_cast<int>(rect.height)) / 2);
+        }
+    } else if (!cw.is_floating &&
+               ((rect.x <= 0 && rect.y <= 0) ||
+                rect.x >= static_cast<int>(screen_width_) ||
+                rect.y >= static_cast<int>(screen_height_))) {
         const int16_t step = static_cast<int16_t>((cascade_offset_ % kMaxCascadeSteps) * kCascadeStepPx);
         ++cascade_offset_;
         rect.x = static_cast<int16_t>(workarea_.x + 120 + step);
         rect.y = static_cast<int16_t>(workarea_.y + 36 + step);
     }
-    clamp_rect_to_workarea(rect);
+    clamp_rect_to_workarea(rect, cw.is_floating);
 
-    const uint32_t init_border_px = settings_.show_window_borders ? theme::kBorderUnfocused : 0x161b24u;
+    const uint16_t init_bw = effective_border_width(cw);
+    const uint32_t init_border_px = (init_bw == 0) ? 0x161b24u : theme::kBorderUnfocused;
     const xcb_window_t frame = xcb_generate_id(conn_);
     const uint32_t frame_mask = XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_EVENT_MASK;
     const uint32_t frame_vals[] = {
@@ -3705,7 +4080,7 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
             XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW
     };
     xcb_create_window(conn_, XCB_COPY_FROM_PARENT, frame, screen_->root,
-                      rect.x, rect.y, rect.width, rect.height, border_width(),
+                      rect.x, rect.y, rect.width, rect.height, init_bw,
                       XCB_WINDOW_CLASS_INPUT_OUTPUT, screen_->root_visual,
                       frame_mask, frame_vals);
 
@@ -3725,27 +4100,10 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
 
     xcb_reparent_window(conn_, win, frame, 0, static_cast<int16_t>(title_h));
 
-    uint32_t initial_desktop = current_desktop_;
-    if (ewmh_initialized_) {
-        uint32_t existing_desk = 0;
-        auto desk_cookie = xcb_ewmh_get_wm_desktop(&ewmh_, win);
-        if (xcb_ewmh_get_wm_desktop_reply(&ewmh_, desk_cookie, &existing_desk, nullptr) &&
-            (existing_desk == kStickyDesktop || existing_desk < num_desktops_)) {
-            initial_desktop = existing_desk;
-        }
-    }
-
-    ClientWindow cw;
-    cw.window = win;
     cw.frame = frame;
     cw.title_gc = title_gc;
     cw.rect = rect;
     cw.saved_rect = rect;
-    cw.title = read_window_title(win);
-    cw.desktop = initial_desktop;
-    cw.decorated = decorated;
-    cw.minimized = start_minimized;
-    cw.mapped = false;
     clients_[win] = cw;
     frame_to_client_[frame] = win;
     client_order_.push_back(win);
@@ -3757,8 +4115,6 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
         hide_mpx_cursors_on_window(win);
     }
 
-    bool want_fs = false;
-    bool want_max = false;
     float rule_opacity = 0.0f;
     if (!window_rules_.empty()) {
         std::string hay = detail::lower_ascii(cw.title);
@@ -3778,54 +4134,31 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
         for (const auto& r : window_rules_) {
             if (r.match.empty() || hay.find(r.match) == std::string::npos) continue;
             if (r.sticky) {
-                cw.desktop = kStickyDesktop;
                 clients_[win].desktop = kStickyDesktop;
             } else if (r.desktop >= 0 && static_cast<uint32_t>(r.desktop) < num_desktops_) {
-                cw.desktop = static_cast<uint32_t>(r.desktop);
-                clients_[win].desktop = cw.desktop;
+                clients_[win].desktop = static_cast<uint32_t>(r.desktop);
             }
-            if (r.has_borderless) {
-                cw.rule_borderless_set = true;
-                cw.rule_borderless = r.borderless;
-                cw.decorated = !r.borderless;
+            if (r.has_borderless && !cw.is_splash && !cw.is_popup) {
                 clients_[win].rule_borderless_set = true;
                 clients_[win].rule_borderless = r.borderless;
                 clients_[win].decorated = !r.borderless;
             }
-            if (r.fullscreen) want_fs = true;
-            if (r.maximized) want_max = true;
+            if (!clients_[win].is_floating) {
+                if (r.fullscreen) want_fs = true;
+                if (r.maximized) want_max = true;
+            }
             if (r.opacity >= 0.20f && r.opacity <= 1.0f) {
                 rule_opacity = r.opacity;
-                cw.rule_opacity = r.opacity;
                 clients_[win].rule_opacity = r.opacity;
             }
             break;
         }
     }
     if (ewmh_initialized_) {
-        uint32_t preset_desk = 0;
-        if (cw.desktop == current_desktop_ &&
-            xcb_ewmh_get_wm_desktop_reply(
-                &ewmh_, xcb_ewmh_get_wm_desktop(&ewmh_, win), &preset_desk, nullptr)) {
-            if (preset_desk == kStickyDesktop || preset_desk < num_desktops_) {
-                cw.desktop = preset_desk;
-                clients_[win].desktop = preset_desk;
-            }
-        }
-        xcb_ewmh_set_wm_desktop(&ewmh_, win, cw.desktop);
-        xcb_ewmh_get_atoms_reply_t states{};
-        auto st_cookie = xcb_ewmh_get_wm_state(&ewmh_, win);
-        if (xcb_ewmh_get_wm_state_reply(&ewmh_, st_cookie, &states, nullptr)) {
-            for (uint32_t i = 0; i < states.atoms_len; ++i) {
-                if (states.atoms[i] == ewmh_._NET_WM_STATE_FULLSCREEN) {
-                    want_fs = true;
-                } else if (states.atoms[i] == ewmh_._NET_WM_STATE_MAXIMIZED_HORZ ||
-                           states.atoms[i] == ewmh_._NET_WM_STATE_MAXIMIZED_VERT) {
-                    want_max = true;
-                }
-            }
-            xcb_ewmh_get_atoms_reply_wipe(&states);
-        }
+        xcb_ewmh_set_wm_desktop(&ewmh_, win, clients_[win].desktop);
+    }
+    if (clients_[win].is_splash || clients_[win].is_popup) {
+        want_max = false;
     }
 
     if (rule_opacity >= 0.20f && rule_opacity <= 1.0f && net_wm_opacity_atom_ != XCB_ATOM_NONE) {
@@ -3860,7 +4193,9 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
     update_client_list();
     stacking_dirty_ = true;
     if (!start_minimized && client_on_desktop(clients_[win], current_desktop_)) {
-        focus_window(win);
+        if (client_can_focus(clients_[win])) {
+            focus_window(win);
+        }
         raise_client(win);
     }
     raise_docks();
@@ -3894,6 +4229,7 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
     const xcb_window_t frame = it->second.frame;
     const xcb_gcontext_t title_gc = it->second.title_gc;
     const Rect rect = it->second.rect;
+    const xcb_window_t transient_parent = it->second.transient_for;
     const bool was_fullscreen = it->second.fullscreen;
     const bool was_click_grabbed = it->second.click_grabbed;
     const bool was_bg_input = it->second.bg_input_active;
@@ -3906,6 +4242,12 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
     }
     stacking_dirty_ = true;
     clients_.erase(it);
+    for (auto& [cid, other] : clients_) {
+        (void)cid;
+        if (other.transient_for == win) {
+            other.transient_for = transient_parent;
+        }
+    }
     if (frame != XCB_WINDOW_NONE) {
         frame_to_client_.erase(frame);
         if (!destroyed) {
@@ -3977,29 +4319,12 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
         }
     }
 
-    if (focused_window_ == win) {
+    if (focused_window_ == win || focused_window_ == XCB_WINDOW_NONE) {
         focused_window_ = XCB_WINDOW_NONE;
-        xcb_window_t next_focus = XCB_WINDOW_NONE;
-        for (xcb_window_t w : focus_mru_) {
-            auto cit = clients_.find(w);
-            if (cit != clients_.end() && client_on_desktop(cit->second, current_desktop_) &&
-                !cit->second.minimized) {
-                next_focus = w;
-                break;
-            }
-        }
-        if (next_focus == XCB_WINDOW_NONE) {
-            for (auto rit = client_order_.rbegin(); rit != client_order_.rend(); ++rit) {
-                auto cit = clients_.find(*rit);
-                if (cit != clients_.end() && client_on_desktop(cit->second, current_desktop_) &&
-                    !cit->second.minimized) {
-                    next_focus = *rit;
-                    break;
-                }
-            }
-        }
+        const xcb_window_t next_focus = select_fallback_focus(win, transient_parent);
         if (next_focus != XCB_WINDOW_NONE) {
-            focus_window(next_focus);
+            focus_window(next_focus, true);
+            raise_client(next_focus);
         } else {
             set_user_input_focus(screen_->root);
             if (ewmh_initialized_) {
@@ -4010,6 +4335,7 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
     if (was_fullscreen || stacking_dirty_) {
         raise_docks();
     }
+    xcb_flush(conn_);
 }
 
 void WindowManager::on_map_request(const xcb_map_request_event_t* ev) {
@@ -4108,7 +4434,7 @@ void WindowManager::on_configure_request(const xcb_configure_request_event_t* ev
     if (cw.maximized) {
         next = cw.rect;
     } else {
-        clamp_rect_to_workarea(next);
+        clamp_rect_to_workarea(next, cw.is_floating);
     }
     cw.rect = next;
     configure_client_rect(ev->window, next, effective_border_width(cw));
@@ -4133,7 +4459,7 @@ void WindowManager::on_unmap_notify(const xcb_unmap_notify_event_t* ev) {
     auto it = clients_.find(ev->window);
     if (it == clients_.end()) return;
     const bool is_synthetic = (ev->response_type & 0x80) != 0;
-    if (!is_synthetic && ev->event != it->second.frame) return;
+    if (!is_synthetic && ev->event != it->second.frame && ev->event != screen_->root) return;
 
     auto ig_it = ignore_unmap_.find(ev->window);
     if (ig_it != ignore_unmap_.end() && ig_it->second > 0) {
@@ -5261,6 +5587,20 @@ void WindowManager::on_property_notify(const xcb_property_notify_event_t* ev) {
             it->second.title = read_window_title(ev->window);
             draw_titlebar(it->second);
         }
+        return;
+    }
+
+    if (ev->atom == XCB_ATOM_WM_TRANSIENT_FOR || ev->atom == XCB_ATOM_WM_HINTS ||
+        ev->atom == wm_protocols_atom_ || ev->atom == ewmh_._NET_WM_WINDOW_TYPE) {
+        auto it = clients_.find(ev->window);
+        if (it != clients_.end()) {
+            const bool prev_floating = it->second.is_floating;
+            refresh_client_hints(ev->window, it->second);
+            if (it->second.is_floating != prev_floating) {
+                stacking_dirty_ = true;
+            }
+            update_wm_state_property(ev->window, it->second);
+        }
     }
 }
 
@@ -5268,8 +5608,31 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
     if (!ewmh_initialized_) return;
 
     if (ev->type == ewmh_._NET_ACTIVE_WINDOW) {
+        if (ev->data.data32[1] != XCB_CURRENT_TIME) {
+            last_event_time_ = ev->data.data32[1];
+        }
         if (clients_.contains(ev->window)) {
             restore_window(ev->window);
+            focus_window(ev->window, true);
+            xcb_flush(conn_);
+        }
+    } else if ((wm_protocols_atom_ != XCB_ATOM_NONE && ev->type == wm_protocols_atom_ &&
+                wm_take_focus_atom_ != XCB_ATOM_NONE &&
+                static_cast<xcb_atom_t>(ev->data.data32[0]) == wm_take_focus_atom_) ||
+               (wm_take_focus_atom_ != XCB_ATOM_NONE && ev->type == wm_take_focus_atom_)) {
+        if (ev->data.data32[1] != XCB_CURRENT_TIME) {
+            last_event_time_ = ev->data.data32[1];
+        }
+        auto it = clients_.find(ev->window);
+        if (it != clients_.end()) {
+            if (it->second.minimized || !client_on_desktop(it->second, current_desktop_)) {
+                restore_window(ev->window);
+            } else {
+                focus_window(ev->window, true);
+                raise_client(ev->window);
+                raise_docks();
+            }
+            xcb_flush(conn_);
         }
     } else if (ev->type == ewmh_._NET_CLOSE_WINDOW) {
         if (clients_.contains(ev->window)) {
@@ -5423,35 +5786,113 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
         xcb_flush(conn_);
     } else if (ev->type == ewmh_._NET_WM_STATE && clients_.contains(ev->window)) {
         const uint32_t action = ev->data.data32[0];
-        const xcb_atom_t prop1 = ev->data.data32[1];
-        const xcb_atom_t prop2 = ev->data.data32[2];
-        const bool is_fs_prop =
-            prop1 == ewmh_._NET_WM_STATE_FULLSCREEN ||
-            prop2 == ewmh_._NET_WM_STATE_FULLSCREEN;
-        if (is_fs_prop) {
-            const auto& cw = clients_[ev->window];
-            const bool want_fs = (action == 1) || (action == 2 && !cw.fullscreen);
-            set_fullscreen(ev->window, want_fs);
-        }
+        const std::array<xcb_atom_t, 2> props = {ev->data.data32[1], ev->data.data32[2]};
+        auto has_prop = [&](xcb_atom_t a) -> bool {
+            return a != XCB_ATOM_NONE && (props[0] == a || props[1] == a);
+        };
+        auto apply_toggle = [&](bool cur) -> bool {
+            return (action == 1) ? true : ((action == 0) ? false : !cur);
+        };
 
-        const bool is_max_prop =
-            prop1 == ewmh_._NET_WM_STATE_MAXIMIZED_HORZ ||
-            prop1 == ewmh_._NET_WM_STATE_MAXIMIZED_VERT ||
-            prop2 == ewmh_._NET_WM_STATE_MAXIMIZED_HORZ ||
-            prop2 == ewmh_._NET_WM_STATE_MAXIMIZED_VERT;
-        if (is_max_prop) {
-            auto& cw = clients_[ev->window];
-            const bool want_max = (action == 1) || (action == 2 && !cw.maximized);
-            if (want_max != cw.maximized) {
-                toggle_maximize(ev->window);
+        if (has_prop(ewmh_._NET_WM_STATE_FULLSCREEN)) {
+            set_fullscreen(ev->window, apply_toggle(clients_[ev->window].fullscreen));
+        }
+        if (has_prop(ewmh_._NET_WM_STATE_MAXIMIZED_HORZ) ||
+            has_prop(ewmh_._NET_WM_STATE_MAXIMIZED_VERT)) {
+            const bool want_max = apply_toggle(clients_[ev->window].maximized);
+            if (want_max != clients_[ev->window].maximized) {
+                set_maximized(ev->window, want_max);
             }
         }
-
-        if (prop1 == ewmh_._NET_WM_STATE_HIDDEN || prop2 == ewmh_._NET_WM_STATE_HIDDEN) {
-            auto& cw = clients_[ev->window];
-            const bool want_min = (action == 1) || (action == 2 && !cw.minimized);
-            if (want_min) minimize_window(ev->window);
-            else restore_window(ev->window);
+        if (has_prop(ewmh_._NET_WM_STATE_HIDDEN)) {
+            if (apply_toggle(clients_[ev->window].minimized)) {
+                minimize_window(ev->window);
+            } else {
+                restore_window(ev->window);
+            }
+        }
+        if (clients_.contains(ev->window)) {
+            ClientWindow& cw = clients_[ev->window];
+            bool dirty_prop = false;
+            if (has_prop(ewmh_._NET_WM_STATE_MODAL)) {
+                const bool next = apply_toggle(cw.modal);
+                if (next != cw.modal) {
+                    cw.modal = next;
+                    if (next) cw.is_floating = true;
+                    dirty_prop = true;
+                }
+            }
+            if (has_prop(ewmh_._NET_WM_STATE_ABOVE)) {
+                const bool next = apply_toggle(cw.above);
+                if (next != cw.above) {
+                    cw.above = next;
+                    dirty_prop = true;
+                    stacking_dirty_ = true;
+                    if (next && cw.mapped && client_on_desktop(cw, current_desktop_)) {
+                        raise_client(ev->window);
+                    }
+                }
+            }
+            if (has_prop(ewmh_._NET_WM_STATE_SKIP_TASKBAR)) {
+                const bool next = apply_toggle(cw.skip_taskbar);
+                if (next != cw.skip_taskbar) {
+                    cw.skip_taskbar = next;
+                    dirty_prop = true;
+                }
+            }
+            if (has_prop(ewmh_._NET_WM_STATE_SKIP_PAGER)) {
+                const bool next = apply_toggle(cw.skip_pager);
+                if (next != cw.skip_pager) {
+                    cw.skip_pager = next;
+                    dirty_prop = true;
+                }
+            }
+            if (has_prop(ewmh_._NET_WM_STATE_DEMANDS_ATTENTION)) {
+                const bool next = apply_toggle(cw.demands_attention);
+                if (next != cw.demands_attention) {
+                    cw.demands_attention = next;
+                    dirty_prop = true;
+                }
+            }
+            if (has_prop(ewmh_._NET_WM_STATE_STICKY)) {
+                const bool cur_sticky = (cw.desktop == kStickyDesktop);
+                const bool next_sticky = apply_toggle(cur_sticky);
+                if (next_sticky != cur_sticky) {
+                    move_client_to_desktop(ev->window, next_sticky ? kStickyDesktop : current_desktop_, false);
+                }
+            }
+            if (dirty_prop) {
+                update_wm_state_property(ev->window, cw);
+                raise_docks();
+                xcb_flush(conn_);
+            }
+        }
+    } else if (ev->type == ewmh_._NET_MOVERESIZE_WINDOW && clients_.contains(ev->window)) {
+        ClientWindow& cw = clients_[ev->window];
+        if (!cw.fullscreen && !cw.maximized) {
+            const uint32_t flags = ev->data.data32[0];
+            const uint16_t title_h = titlebar_height_for(cw);
+            Rect next = cw.rect;
+            if (flags & (1u << 8)) {
+                next.x = static_cast<int16_t>(ev->data.data32[1]);
+            }
+            if (flags & (1u << 9)) {
+                next.y = static_cast<int16_t>(std::clamp<int>(
+                    static_cast<int32_t>(ev->data.data32[2]) - static_cast<int>(title_h),
+                    -32768, 32767));
+            }
+            if (flags & (1u << 10)) {
+                next.width = static_cast<uint16_t>(std::clamp<uint32_t>(ev->data.data32[3], 1u, 65535u));
+            }
+            if (flags & (1u << 11)) {
+                next.height = static_cast<uint16_t>(std::min<uint32_t>(
+                    65535u, std::max<uint32_t>(1u, ev->data.data32[4]) + title_h));
+            }
+            clamp_rect_to_workarea(next, cw.is_floating);
+            window_anims_.erase(ev->window);
+            configure_client_rect(ev->window, next, effective_border_width(cw));
+            raise_docks();
+            xcb_flush(conn_);
         }
     } else if (ev->type == ewmh_._NET_WM_MOVERESIZE && clients_.contains(ev->window)) {
         const int16_t root_x = static_cast<int16_t>(ev->data.data32[0]);
@@ -5778,6 +6219,7 @@ void WindowManager::set_maximized(xcb_window_t win, bool enable, bool animate) {
     auto it = clients_.find(win);
     if (it == clients_.end()) return;
     ClientWindow& cw = it->second;
+    if (cw.is_splash || cw.is_popup) return;
     window_anims_.erase(win);
     if (cw.fullscreen) {
         set_fullscreen(win, false);
@@ -5963,6 +6405,13 @@ void WindowManager::apply_snap_preview_rect(const Rect& r) {
 }
 
 void WindowManager::update_snap_preview(int16_t root_x, int16_t root_y) {
+    if (drag_window_ != XCB_WINDOW_NONE) {
+        auto dit = clients_.find(drag_window_);
+        if (dit != clients_.end() && dit->second.is_floating) {
+            hide_snap_preview();
+            return;
+        }
+    }
     const Rect mon_wa = workarea_for_monitor(monitor_for_point(monitors_, root_x, root_y));
     SnapZone next_zone = SnapZone::None;
     constexpr int kEdge = 12;
@@ -6046,6 +6495,7 @@ void WindowManager::snap_window(xcb_window_t win, bool left_half) {
     auto it = clients_.find(win);
     if (it == clients_.end()) return;
     ClientWindow& cw = it->second;
+    if (cw.is_floating) return;
     window_anims_.erase(win);
     if (cw.fullscreen) {
         set_fullscreen(win, false);
@@ -6111,6 +6561,7 @@ void WindowManager::snap_window_to_zone(xcb_window_t win, int zone_id) {
     auto it = clients_.find(win);
     if (it == clients_.end()) return;
     ClientWindow& cw = it->second;
+    if (cw.is_floating) return;
 
     if (cw.minimized) {
         restore_window(win);
@@ -6254,7 +6705,7 @@ void WindowManager::show_snap_picker(xcb_window_t win) {
     if (!conn_ || !screen_) return;
     auto it = clients_.find(win);
     if (it == clients_.end() || !it->second.decorated || it->second.fullscreen ||
-        !it->second.mapped || it->second.minimized) {
+        it->second.is_floating || !it->second.mapped || it->second.minimized) {
         return;
     }
     const ClientWindow& cw = it->second;
@@ -6591,27 +7042,10 @@ void WindowManager::minimize_window(xcb_window_t win) {
 
     if (focused_window_ == win) {
         focused_window_ = XCB_WINDOW_NONE;
-        xcb_window_t next_focus = XCB_WINDOW_NONE;
-        for (xcb_window_t w : focus_mru_) {
-            auto cit = clients_.find(w);
-            if (cit != clients_.end() && client_on_desktop(cit->second, current_desktop_) &&
-                !cit->second.minimized) {
-                next_focus = w;
-                break;
-            }
-        }
-        if (next_focus == XCB_WINDOW_NONE) {
-            for (auto rit = client_order_.rbegin(); rit != client_order_.rend(); ++rit) {
-                auto cit = clients_.find(*rit);
-                if (cit != clients_.end() && client_on_desktop(cit->second, current_desktop_) &&
-                    !cit->second.minimized) {
-                    next_focus = *rit;
-                    break;
-                }
-            }
-        }
+        const xcb_window_t next_focus = select_fallback_focus(win, cw.transient_for);
         if (next_focus != XCB_WINDOW_NONE) {
-            focus_window(next_focus);
+            focus_window(next_focus, true);
+            raise_client(next_focus);
         } else {
             set_user_input_focus(screen_->root);
             if (ewmh_initialized_) {
@@ -6625,6 +7059,7 @@ void WindowManager::minimize_window(xcb_window_t win) {
     if (was_fullscreen || stacking_dirty_) {
         raise_docks();
     }
+    xcb_flush(conn_);
 }
 
 void WindowManager::park_client_offscreen(xcb_window_t win, ClientWindow& cw) {
@@ -6772,17 +7207,9 @@ void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bo
             focused_window_ = XCB_WINDOW_NONE;
             update_wm_state_property(win, cw);
             update_client_click_grab(win);
-            xcb_window_t next_focus = XCB_WINDOW_NONE;
-            for (xcb_window_t w : focus_mru_) {
-                auto cit = clients_.find(w);
-                if (cit != clients_.end() && client_on_desktop(cit->second, current_desktop_) &&
-                    !cit->second.minimized) {
-                    next_focus = w;
-                    break;
-                }
-            }
+            const xcb_window_t next_focus = select_fallback_focus(win, cw.transient_for);
             if (next_focus != XCB_WINDOW_NONE) {
-                focus_window(next_focus);
+                focus_window(next_focus, true);
                 raise_client(next_focus);
             } else {
                 set_user_input_focus(screen_->root);
@@ -6805,11 +7232,21 @@ void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bo
 void WindowManager::update_wm_state_property(xcb_window_t win, const ClientWindow& cw) {
     if (!ewmh_initialized_) return;
     std::vector<xcb_atom_t> atoms;
+    if (cw.modal) atoms.push_back(ewmh_._NET_WM_STATE_MODAL);
+    if (cw.desktop == kStickyDesktop) atoms.push_back(ewmh_._NET_WM_STATE_STICKY);
     if (cw.fullscreen) atoms.push_back(ewmh_._NET_WM_STATE_FULLSCREEN);
     if (cw.maximized) {
         atoms.push_back(ewmh_._NET_WM_STATE_MAXIMIZED_VERT);
         atoms.push_back(ewmh_._NET_WM_STATE_MAXIMIZED_HORZ);
     }
+    if (cw.skip_taskbar || cw.is_splash || cw.is_popup) {
+        atoms.push_back(ewmh_._NET_WM_STATE_SKIP_TASKBAR);
+    }
+    if (cw.skip_pager || cw.is_splash || cw.is_popup) {
+        atoms.push_back(ewmh_._NET_WM_STATE_SKIP_PAGER);
+    }
+    if (cw.above) atoms.push_back(ewmh_._NET_WM_STATE_ABOVE);
+    if (cw.demands_attention) atoms.push_back(ewmh_._NET_WM_STATE_DEMANDS_ATTENTION);
     if (cw.minimized && !cw.bg_input_active) {
         atoms.push_back(ewmh_._NET_WM_STATE_HIDDEN);
     }
@@ -6821,13 +7258,31 @@ void WindowManager::update_wm_state_property(xcb_window_t win, const ClientWindo
                           atoms.empty() ? nullptr : atoms.data());
 }
 
-void WindowManager::focus_window(xcb_window_t win) {
+void WindowManager::focus_window(xcb_window_t win, bool force) {
     auto it = clients_.find(win);
     if (it == clients_.end() || !it->second.mapped || it->second.minimized ||
         !client_on_desktop(it->second, current_desktop_)) {
         return;
     }
-    if (win == focused_window_) return;
+
+    // Refresh input model hints lazily in case apps (e.g. Unity Editor) update WM_PROTOCOLS after map
+    {
+        xcb_icccm_wm_hints_t hints{};
+        auto ck = xcb_icccm_get_wm_hints(conn_, win);
+        if (xcb_icccm_get_wm_hints_reply(conn_, ck, &hints, nullptr) &&
+            (hints.flags & XCB_ICCCM_WM_HINT_INPUT)) {
+            it->second.accepts_input = (hints.input != 0);
+        }
+        it->second.supports_take_focus =
+            client_supports_protocol(conn_, win, wm_protocols_atom_, wm_take_focus_atom_);
+    }
+
+    if (!client_can_focus(it->second)) {
+        return;
+    }
+    if (!force && win == focused_window_) return;
+
+    it->second.demands_attention = false;
 
     const xcb_window_t prev = focused_window_;
     bool prev_fs = false;
@@ -6872,7 +7327,14 @@ void WindowManager::focus_window(xcb_window_t win) {
     if (it->second.bg_key_wid != XCB_WINDOW_NONE && it->second.bg_key_wid != win) {
         xi_set_client_pointer(it->second.bg_key_wid, kCorePointerDeviceId);
     }
-    set_user_input_focus(win);
+
+    if (it->second.accepts_input) {
+        set_user_input_focus(win);
+    } else if (user_kbd_device_id_ > 3) {
+        // Globally Active ICCCM window handles core input focus itself via WM_TAKE_FOCUS;
+        // keep lunar-user XI2 keyboard aligned so Chromium/Electron bindings stay consistent.
+        xi_set_focus(win, user_kbd_device_id_);
+    }
     if (!mpx_invis_cursors_.empty()) {
         hide_mpx_cursors_on_window(it->second.frame);
         hide_mpx_cursors_on_window(win);
@@ -6889,16 +7351,8 @@ void WindowManager::focus_window(xcb_window_t win) {
         }
     }
 
-    if (client_supports_protocol(conn_, win, wm_protocols_atom_, wm_take_focus_atom_)) {
-        xcb_client_message_event_t msg{};
-        msg.response_type = XCB_CLIENT_MESSAGE;
-        msg.format = 32;
-        msg.window = win;
-        msg.type = wm_protocols_atom_;
-        msg.data.data32[0] = wm_take_focus_atom_;
-        msg.data.data32[1] = XCB_CURRENT_TIME;
-        xcb_send_event(conn_, 0, win, XCB_EVENT_MASK_NO_EVENT,
-                       reinterpret_cast<const char*>(&msg));
+    if (it->second.supports_take_focus) {
+        send_wm_take_focus(win, current_server_time());
     }
 
     if (ewmh_initialized_) {
@@ -7683,7 +8137,7 @@ void build_x11_app_env(std::vector<std::string>& storage, std::vector<char*>& en
         {"GTK_USE_PORTAL", "0"},
         {"NO_AT_BRIDGE", "1"},
         {"GTK_A11Y", "none"},
-        {"XDG_CURRENT_DESKTOP", "Lunar"},
+        {"XDG_CURRENT_DESKTOP", "LunarDE"},
     }};
 
     auto key_matches = [](const char* entry, const char* key) -> bool {

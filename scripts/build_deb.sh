@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.2.1}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.2.2}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -85,20 +85,12 @@ install -m 0644 "${ROOT_DIR}/config/lunar-settings.desktop" "${STAGE_DIR}/usr/sh
 install -m 0644 "${ROOT_DIR}/config/lunar-terminal.desktop" "${STAGE_DIR}/usr/share/applications/lunar-terminal.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-whats-new.desktop" "${STAGE_DIR}/usr/share/applications/lunar-whats-new.desktop"
 
-cat > "${STAGE_DIR}/usr/share/xsessions/lunar.desktop" <<'EOF'
-[Desktop Entry]
-Name=Lunar DE
-Comment=Minimal, modular C++20 X11 Desktop Environment
-Exec=/usr/bin/lunar-session
-Type=Application
-DesktopNames=Lunar
-Icon=lunar-de
-EOF
-chmod 0644 "${STAGE_DIR}/usr/share/xsessions/lunar.desktop"
+install -m 0644 "${ROOT_DIR}/scripts/lunar.desktop" "${STAGE_DIR}/usr/share/xsessions/lunar.desktop"
 
 install -m 0644 "${ROOT_DIR}/config/picom.conf" "${STAGE_DIR}/usr/share/lunar-de/config/picom.conf"
 install -m 0644 "${ROOT_DIR}/config/lunar-terminal-rc.sh" "${STAGE_DIR}/usr/share/lunar-de/config/lunar-terminal-rc.sh"
 install -m 0644 "${ROOT_DIR}/config/lunar-portals.conf" "${STAGE_DIR}/usr/share/xdg-desktop-portal/lunar-portals.conf"
+install -m 0644 "${ROOT_DIR}/config/lunarde-portals.conf" "${STAGE_DIR}/usr/share/xdg-desktop-portal/lunarde-portals.conf"
 install -m 0644 "${ROOT_DIR}/config/49-lunar-de-autoupdate.rules" "${STAGE_DIR}/usr/share/polkit-1/rules.d/49-lunar-de-autoupdate.rules"
 install -m 0644 "${ROOT_DIR}/config/49-lunar-de-greeter.rules" "${STAGE_DIR}/usr/share/polkit-1/rules.d/49-lunar-de-greeter.rules"
 install -m 0644 "${ROOT_DIR}/config/org.lunar-de.greeter-admin.policy" "${STAGE_DIR}/usr/share/polkit-1/actions/org.lunar-de.greeter-admin.policy"

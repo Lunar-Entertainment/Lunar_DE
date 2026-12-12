@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.2.1 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.2.1: Fixes the rapidly flashing MPX ghost cursor while AFK scripts run alongside Dynamic Wallpaper Color Sync, Interactive Window PiP, Maximize-Hover Snap Layouts, Android Stream Deck &amp; Live HUD, Smart Command Palette, Per-App Audio Mixer, and Auto Game Mode.">
+<title>Lunar DE v1.2.2 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.2.2: D-Bus, gnome-keyring, and xdg-desktop-portal session bootstrap plus full EWMH/ICCCM compliance in lunar-wm (WM_TAKE_FOCUS, transient/splash floating &amp; centering, _NET_FRAME_EXTENTS) for Flatpak/WebKitGTK Modrinth App and Unity Hub/Editor.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.2.1</span>
+      <span class="version-pill">v1.2.2</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.1 • ADAPTIVE COLOR SYNC • WINDOW PiP • SNAP LAYOUTS • ANDROID STREAM DECK • COMMAND PALETTE • APP MIXER &amp; GAME MODE</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.2 • EWMH/ICCCM WM COMPLIANCE • KEYRING &amp; D-BUS PORTAL BOOTSTRAP • UNITY &amp; MODRINTH READY</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.2.2</strong></td><td><strong>Session Startup Bootstrap &amp; Full EWMH / ICCCM WM Compliance (Modrinth App, Flatpak/WebKitGTK &amp; Unity Hub/Editor)</strong>: wrapped <code>lunar-session</code> in <code>dbus-run-session</code>, initialized <code>gnome-keyring-daemon --components=secrets,ssh,pkcs11</code> (<code>GNOME_KEYRING_CONTROL</code>, <code>SSH_AUTH_SOCK</code>) and <code>dbus-update-activation-environment --systemd --all</code> before starting <code>lunar-wm</code> / <code>lunar-panel</code> to prevent <code>org.freedesktop.secrets</code> deadlocks, standardized <code>XDG_CURRENT_DESKTOP=LunarDE</code>, <code>GDK_BACKEND=x11</code>, <code>NO_AT_BRIDGE=1</code>, and <code>lunarde-portals.conf</code> across session, xsession, and launchers. Upgraded <code>lunar-wm</code> with complete <code>_NET_SUPPORTED</code> &amp; <code>_NET_SUPPORTING_WM_CHECK</code> (<code>_NET_WM_WINDOW_TYPE_{NORMAL,DIALOG,SPLASH,UTILITY,POPUP_MENU,...}</code>, <code>_NET_WM_STATE_{MODAL,ABOVE,FULLSCREEN,MAXIMIZED_*,...}</code>, <code>_NET_FRAME_EXTENTS</code>, <code>_NET_MOVERESIZE_WINDOW</code>, <code>_NET_WM_PID</code>), automatic parent/monitor centering and anti-tiling floating rules for <code>WM_TRANSIENT_FOR</code>, <code>SPLASH</code>, and <code>DIALOG</code> windows, full ICCCM <code>WM_HINTS.input</code> + <code>WM_TAKE_FOCUS</code> handling with real X server timestamps, and clean MRU/stacking focus handoff on splash/dialog unmap.</td></tr>
           <tr><td><strong>v1.2.1</strong></td><td><strong>Eliminate Flashing MPX Ghost Cursor During Background AFK Scripts</strong>: fixed client windows overriding root's XI2 invisible cursor on secondary MPX master pointers (<code>lunar-*</code> and <code>lunar-user</code>) — both <code>lunar-win</code> and <code>lunar-wm</code> (via <code>xcb_input_xi_change_cursor</code> on window map, focus, and seat registration) now enforce the 1×1 transparent cursor per window for virtual pointers only (leaving <code>Virtual core pointer</code> untouched) and park occluded or idle virtual pointers at the bottom-right screen corner instead of screen center, while keeping both background MPX AFK input and foreground Chromium/Electron typing working cleanly.</td></tr>
           <tr><td><strong>v1.2.0</strong></td><td><strong>Major 6-Feature Release</strong>: (1) <strong>Dynamic Live-Wallpaper Color Sync</strong> (<code>lunar-theme-sync</code>) sampling static/live wallpapers to shift accent color, panel tint, and matching <code>Lunar-*</code> cursor themes automatically; (2) <strong>Interactive Window PiP &amp; Script Mini-Monitor</strong> (<code>lunar-pip</code>) using XComposite rounded always-on-top live thumbnails with one-click Pause/Resume pills for <code>lunar-scripts</code> macros; (3) <strong>Custom Snap Layouts &amp; Workspace Profiles</strong> — hover any window's Maximize button for visual 50/50, 60/40, Thirds, and Quad snap zones, plus <code>lunar-profiles</code> to save/restore full workspace layouts (Coding, Gaming); (4) <strong>Phone-as-Stream-Deck &amp; Live HUD</strong> in <code>lunar-connect</code> (HTTP + WebSocket <code>/api/hud</code> &amp; <code>/api/deck</code>) and the Android companion app (live CPU/GPU/RAM temps + one-tap AFK script toggles, workspace pills &amp; media/capture deck); (5) <strong>Smart Command Palette</strong> in <code>Super+Space</code> with instant math/unit conversion, window jumping, emoji picker, clipboard/cursor/PiP/profile/script actions, and inline <code>?</code> Gemini Live prompts; (6) <strong>Per-App Audio Mixer &amp; Auto Game Mode</strong> — per-app PulseAudio/PipeWire volume sliders in <code>lunar-panel</code> Quick Settings plus <code>lunar-gamemode</code> auto-pausing live wallpapers, silencing non-critical notifications in <code>lunar-notify</code>, and optionally pausing <code>picom</code> during fullscreen games.</td></tr>
           <tr><td><strong>v1.1.14</strong></td><td><strong>Fix Typing in Antigravity / Chromium / Electron While MPX AFK Scripts Run</strong>: bypassed Chromium/Electron's X11 MPX single-master-keyboard bug (<code>crbug.com/573208179</code>, where Chromium overwrites <code>virtual_core_keyboard_device_</code> with the last <code>XIMasterKeyboard</code> and drops physical keystrokes from <code>Virtual core keyboard</code>) by automatically keeping a dedicated <code>lunar-user</code> seat as the last <code>XIMasterKeyboard</code> with all real physical keyboards attached, syncing its focus in <code>lunar-wm</code> and <code>lunar-panel</code> popups via <code>_LUNAR_USER_KBD</code>, and atomically restoring physical keyboards to <code>Virtual core keyboard</code> on script stop — while keeping the working MPX background AFK engine intact and preserving invisible virtual cursors during theme switches.</td></tr>
@@ -1256,7 +1257,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.2.1 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.2.2 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1316,7 +1317,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.2.1 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.2.2 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1418,7 +1419,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.1 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.2 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();

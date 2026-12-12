@@ -1195,7 +1195,7 @@ void AppRegistry::launch_app(const DesktopApp& app) {
             " --env=SDL_MOUSE_FOCUS_CLICKTHROUGH=1 --env=XMODIFIERS=@im=none"
             " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
             " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
-            " --env=XDG_CURRENT_DESKTOP=Lunar"
+            " --env=XDG_CURRENT_DESKTOP=LunarDE"
             " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
             " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
             " --unset-env=GIO_USE_VFS";

@@ -31,6 +31,7 @@ sudo install -Dm644 "${ROOT_DIR}/config/lunar-settings.desktop" /usr/share/appli
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-terminal.desktop" /usr/share/applications/lunar-terminal.desktop
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-whats-new.desktop" /usr/share/applications/lunar-whats-new.desktop
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-portals.conf" /usr/share/xdg-desktop-portal/lunar-portals.conf
+sudo install -Dm644 "${ROOT_DIR}/config/lunarde-portals.conf" /usr/share/xdg-desktop-portal/lunarde-portals.conf
 sudo install -Dm644 "${ROOT_DIR}/config/49-lunar-de-autoupdate.rules" /usr/share/polkit-1/rules.d/49-lunar-de-autoupdate.rules
 sudo install -Dm644 "${ROOT_DIR}/config/49-lunar-de-greeter.rules" /usr/share/polkit-1/rules.d/49-lunar-de-greeter.rules
 sudo install -Dm644 "${ROOT_DIR}/config/org.lunar-de.greeter-admin.policy" /usr/share/polkit-1/actions/org.lunar-de.greeter-admin.policy

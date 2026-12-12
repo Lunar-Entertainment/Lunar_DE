@@ -533,7 +533,7 @@ def sanitize_app_env(display: str | None = None) -> dict[str, str]:
     env["GTK_USE_PORTAL"] = "0"
     env["NO_AT_BRIDGE"] = "1"
     env["GTK_A11Y"] = "none"
-    env["XDG_CURRENT_DESKTOP"] = "Lunar"
+    env["XDG_CURRENT_DESKTOP"] = "LunarDE"
     return env
 
 
@@ -545,7 +545,7 @@ def inject_flatpak_x11_flags(exec_cmd: str, display: str) -> str:
         " --env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb"
         " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
         " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
-        " --env=XDG_CURRENT_DESKTOP=Lunar"
+        " --env=XDG_CURRENT_DESKTOP=LunarDE"
         " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
         " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
         " --unset-env=GIO_USE_VFS"

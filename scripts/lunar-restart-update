@@ -50,9 +50,9 @@ fi
 # Refresh portal config and clean X11 session environment on live restarts
 unset WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY
 export DESKTOP_SESSION=lunar
-export XDG_SESSION_DESKTOP=lunar
+export XDG_SESSION_DESKTOP=LunarDE
 export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=Lunar
+export XDG_CURRENT_DESKTOP=LunarDE
 export GDK_BACKEND=x11
 export QT_QPA_PLATFORM=xcb
 export SDL_VIDEODRIVER=x11
@@ -81,7 +81,8 @@ fi
 if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
     mkdir -p "${PORTAL_USER_DIR}"
-    cat > "${PORTAL_USER_DIR}/lunar-portals.conf" <<'EOF'
+    for _portal_file in lunarde-portals.conf lunar-portals.conf; do
+        cat > "${PORTAL_USER_DIR}/${_portal_file}" <<'EOF'
 [preferred]
 default=gtk;
 org.freedesktop.impl.portal.Secret=gnome-keyring;
@@ -95,6 +96,8 @@ org.freedesktop.impl.portal.Screenshot=none;
 org.freedesktop.impl.portal.Usb=none;
 org.freedesktop.impl.portal.Wallpaper=none;
 EOF
+    done
+    unset _portal_file
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user unset-environment \
@@ -104,16 +107,8 @@ EOF
     fi
 
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        dbus-update-activation-environment --systemd \
-            DISPLAY XAUTHORITY LANG LC_ALL DESKTOP_SESSION XDG_SESSION_DESKTOP \
-            XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-            SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
-            GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y \
-            ${XCURSOR_THEME:+XCURSOR_THEME} \
-            ${XCURSOR_SIZE:+XCURSOR_SIZE} \
-            ${LUNAR_LIVE_TMP_DIR:+LUNAR_LIVE_TMP_DIR} \
-            ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
-            2>/dev/null || true
+        dbus-update-activation-environment --systemd --all 2>/dev/null || \
+            dbus-update-activation-environment --all 2>/dev/null || true
     fi
     if [[ -n "${CURSOR_TOOL}" && -x "${CURSOR_TOOL}" ]]; then
         "${CURSOR_TOOL}" apply --no-wm-notify 2>/dev/null || true

@@ -124,7 +124,7 @@ inline void prepare_x11_app_env() {
     if (has_nvidia_gpu()) {
         setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
     }
-    setenv("XDG_CURRENT_DESKTOP", "Lunar", 1);
+    setenv("XDG_CURRENT_DESKTOP", "LunarDE", 1);
 }
 
 inline std::vector<MonitorInfo> query_monitors(xcb_connection_t* conn, const xcb_screen_t* screen) {

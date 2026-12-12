@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$0" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -d "${SCRIPT_DIR}/../share/lunar-de" ]]; then
     SHARE_DIR="$(cd "${SCRIPT_DIR}/../share/lunar-de" && pwd)"
@@ -25,9 +29,9 @@ LUNAR_NOTIFY="$(resolve_bin lunar-notify)"
 
 unset WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY
 export DESKTOP_SESSION=lunar
-export XDG_SESSION_DESKTOP=lunar
+export XDG_SESSION_DESKTOP=LunarDE
 export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=Lunar
+export XDG_CURRENT_DESKTOP=LunarDE
 export GDK_BACKEND=x11
 export QT_QPA_PLATFORM=xcb
 export SDL_VIDEODRIVER=x11
@@ -38,6 +42,9 @@ export NO_AT_BRIDGE=1
 export GTK_A11Y=none
 if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
     export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+fi
+if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then
+    export XAUTHORITY="${HOME}/.Xauthority"
 fi
 
 # Apply configured Lunar DE mouse cursor theme & size (default: Lunar-Midnight 24px)
@@ -60,6 +67,57 @@ else
 fi
 PID_FILE="/tmp/lunar-de-pids-${UID_TAG}.txt"
 : > "${PID_FILE}"
+
+# ---------------------------------------------------------------------------
+# Synchronous Keyring, Portal & D-Bus Activation Bootstrap:
+# Ensure org.freedesktop.secrets and DISPLAY/XAUTHORITY are live BEFORE
+# starting panel/WM or launching Flatpak/WebKitGTK/Unity apps.
+# ---------------------------------------------------------------------------
+PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
+mkdir -p "${PORTAL_USER_DIR}"
+for _portal_file in lunarde-portals.conf lunar-portals.conf; do
+    cat > "${PORTAL_USER_DIR}/${_portal_file}" <<'EOF'
+[preferred]
+default=gtk;
+org.freedesktop.impl.portal.Secret=gnome-keyring;
+org.freedesktop.impl.portal.Background=none;
+org.freedesktop.impl.portal.Clipboard=none;
+org.freedesktop.impl.portal.GlobalShortcuts=none;
+org.freedesktop.impl.portal.InputCapture=none;
+org.freedesktop.impl.portal.RemoteDesktop=none;
+org.freedesktop.impl.portal.ScreenCast=none;
+org.freedesktop.impl.portal.Screenshot=none;
+org.freedesktop.impl.portal.Usb=none;
+org.freedesktop.impl.portal.Wallpaper=none;
+EOF
+done
+unset _portal_file
+
+if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    eval "$(gnome-keyring-daemon --start --components=secrets,ssh,pkcs11 2>/dev/null || true)"
+    _KR_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID_TAG}}/keyring"
+    if [[ -z "${GNOME_KEYRING_CONTROL:-}" && -d "${_KR_DIR}" ]]; then
+        GNOME_KEYRING_CONTROL="${_KR_DIR}"
+    fi
+    if [[ -z "${SSH_AUTH_SOCK:-}" && -S "${_KR_DIR}/ssh" ]]; then
+        SSH_AUTH_SOCK="${_KR_DIR}/ssh"
+    fi
+    [[ -n "${GNOME_KEYRING_CONTROL:-}" ]] && export GNOME_KEYRING_CONTROL
+    [[ -n "${SSH_AUTH_SOCK:-}" ]] && export SSH_AUTH_SOCK
+    unset _KR_DIR
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user unset-environment \
+        WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID \
+        GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY \
+        2>/dev/null || true
+fi
+
+if [[ -n "${DISPLAY:-}" ]] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd --all 2>/dev/null || \
+        dbus-update-activation-environment --all 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
 # Fast-path desktop startup: start core UI daemons IMMEDIATELY so LightDM ->
@@ -93,54 +151,11 @@ fi
 echo "$!" >> "${PID_FILE}"
 
 # 3. Parallel non-blocking background initialization:
-#    - Portal config + systemd/dbus activation environment + xdg-desktop-portal restart
+#    - Cursor X11 defaults & xdg-desktop-portal restart
 #    - Multi-monitor xrandr layout check (lunar-wm dynamically reacts to RandR notify)
 #    - Auxiliary daemons (lunar_live, lunar-tray-watcher, lunar-clip, live wallpaper, lunar-connect)
 #    - Post-update "What's New" check
 (
-    PORTAL_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/xdg-desktop-portal"
-    mkdir -p "${PORTAL_USER_DIR}"
-    cat > "${PORTAL_USER_DIR}/lunar-portals.conf" <<'EOF'
-[preferred]
-default=gtk;
-org.freedesktop.impl.portal.Secret=gnome-keyring;
-org.freedesktop.impl.portal.Background=none;
-org.freedesktop.impl.portal.Clipboard=none;
-org.freedesktop.impl.portal.GlobalShortcuts=none;
-org.freedesktop.impl.portal.InputCapture=none;
-org.freedesktop.impl.portal.RemoteDesktop=none;
-org.freedesktop.impl.portal.ScreenCast=none;
-org.freedesktop.impl.portal.Screenshot=none;
-org.freedesktop.impl.portal.Usb=none;
-org.freedesktop.impl.portal.Wallpaper=none;
-EOF
-
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user unset-environment \
-            WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID \
-            GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY \
-            2>/dev/null || true
-        systemctl --user import-environment \
-            DISPLAY XAUTHORITY LANG LC_ALL DESKTOP_SESSION XDG_SESSION_DESKTOP \
-            XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-            SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
-            GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
-            XCURSOR_THEME XCURSOR_SIZE \
-            ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
-            2>/dev/null || true
-    fi
-
-    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        dbus-update-activation-environment --systemd \
-            DISPLAY XAUTHORITY LANG LC_ALL DESKTOP_SESSION XDG_SESSION_DESKTOP \
-            XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND QT_QPA_PLATFORM \
-            SDL_VIDEODRIVER CLUTTER_BACKEND ELECTRON_OZONE_PLATFORM_HINT \
-            GTK_USE_PORTAL NO_AT_BRIDGE GTK_A11Y LUNAR_LIVE_TMP_DIR \
-            XCURSOR_THEME XCURSOR_SIZE \
-            ${WEBKIT_DISABLE_DMABUF_RENDERER:+WEBKIT_DISABLE_DMABUF_RENDERER} \
-            2>/dev/null || true
-    fi
-
     if [[ -x "${LUNAR_CURSOR_TOOL}" ]]; then
         "${LUNAR_CURSOR_TOOL}" apply --no-wm-notify 2>/dev/null || true
     fi
