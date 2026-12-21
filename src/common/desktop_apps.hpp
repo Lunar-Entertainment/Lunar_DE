@@ -50,11 +50,14 @@ struct RgbaIcon {
 class AppRegistry {
 public:
     void load();
+    void ensure_icons_cached(const std::vector<DesktopApp>& apps);
     const std::vector<DesktopApp>& apps() const noexcept { return apps_; }
 
     void draw_app_icon(ImageBuffer& target, const DesktopApp& app, int x, int y, int size,
                        const FontRenderer& font_bold);
     static void launch_app(const DesktopApp& app);
+
+    std::string lookup_indexed_icon(const std::string& raw_name) const;
 
 private:
     struct IndexedIcon {
@@ -63,7 +66,6 @@ private:
     };
 
     void index_icon_directory(const std::string& dir, int theme_priority);
-    std::string lookup_indexed_icon(const std::string& raw_name) const;
     std::string resolve_app_icon_source(const DesktopApp& app) const;
     std::string find_png_icon(const DesktopApp& app) const;
     const RgbaIcon& get_or_load_icon(const DesktopApp& app, int target_size);
@@ -87,6 +89,9 @@ std::unordered_map<std::string, std::pair<int, int>> load_desktop_positions();
 void save_desktop_positions(const std::vector<DesktopItem>& items);
 std::vector<DesktopItem> load_desktop_items(const AppRegistry& registry);
 void open_desktop_item(const DesktopItem& item);
+
+bool is_pin_eligible_executable_file(const std::string& path);
+bool build_direct_executable_app(const std::string& raw_path, const AppRegistry& registry, DesktopApp& out);
 
 std::string taskbar_pins_config_path();
 std::vector<DesktopApp> load_taskbar_pins(const AppRegistry& registry);

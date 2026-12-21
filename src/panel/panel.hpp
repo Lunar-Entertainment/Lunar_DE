@@ -216,6 +216,7 @@ private:
     void send_wm_action(uint32_t action, uint32_t arg1 = 0);
     void send_wm_reload_wallpaper();
     void reload_settings();
+    void reload_pins();
     void create_window_and_gc();
     void create_popup_window();
     void recreate_backbuffer();

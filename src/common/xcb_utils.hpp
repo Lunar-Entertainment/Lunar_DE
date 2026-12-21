@@ -70,6 +70,7 @@ inline constexpr uint32_t kPanelToggleGnomeAppGrid     = 11;
 inline constexpr uint32_t kPanelReloadSettings         = 12;
 inline constexpr uint32_t kPanelToggleBackgroundApps   = 13;
 inline constexpr uint32_t kPanelToggleNotifications    = 14;
+inline constexpr uint32_t kPanelReloadPins             = 15;
 
 inline constexpr uint32_t kWmExit                      = 1;
 inline constexpr uint32_t kWmReloadWallpaper           = 2;

@@ -919,6 +919,7 @@ bool Panel::init(const char* display_name) {
 
     app_registry_.load();
     taskbar_pins_ = load_taskbar_pins(app_registry_);
+    app_registry_.ensure_icons_cached(taskbar_pins_);
     load_run_history();
     update_filtered_apps();
     wallpapers_ = collect_wallpapers();
@@ -2520,6 +2521,9 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
         break;
     case ipc::kPanelReloadSettings:
         reload_settings();
+        break;
+    case ipc::kPanelReloadPins:
+        reload_pins();
         break;
     default:
         break;
@@ -4348,6 +4352,21 @@ void Panel::build_context_menu_items() {
 
     if (ctx_desktop_hint_.valid && ctx_desktop_hint_.has_item) {
         ctx_items_.push_back({"Open", "open_item", false, false});
+        if (ctx_desktop_hint_.kind == "app" && !ctx_desktop_hint_.app_id.empty()) {
+            const bool is_pinned = is_on_desktop(taskbar_pins_, ctx_desktop_hint_.app_id);
+            ctx_items_.push_back({is_pinned ? "Unpin from Taskbar" : "Pin to Taskbar",
+                                  "desktop_toggle_pin_app", false, false});
+        } else if (ctx_desktop_hint_.kind == "desktop" ||
+                   (ctx_desktop_hint_.kind == "file" &&
+                    is_pin_eligible_executable_file(ctx_desktop_hint_.path))) {
+            const std::string norm_p =
+                std::filesystem::path(ctx_desktop_hint_.path).lexically_normal().string();
+            const bool is_pinned =
+                (!norm_p.empty() && is_on_desktop(taskbar_pins_, norm_p)) ||
+                (!ctx_desktop_hint_.app_id.empty() && is_on_desktop(taskbar_pins_, ctx_desktop_hint_.app_id));
+            ctx_items_.push_back({is_pinned ? "Unpin from Taskbar" : "Pin to Taskbar",
+                                  "desktop_toggle_pin_path", false, false});
+        }
         if (ctx_desktop_hint_.kind == "folder" || ctx_desktop_hint_.kind == "file" ||
             ctx_desktop_hint_.kind == "desktop") {
             ctx_items_.push_back({"Rename...", "rename_item", false, false});
@@ -4420,9 +4439,7 @@ void Panel::handle_context_menu_click(int16_t x, int16_t y) {
         close_popup();
         if (tb_target.has_app) {
             toggle_taskbar_pin(app_registry_, tb_target.app);
-            taskbar_pins_ = load_taskbar_pins(app_registry_);
-            bind_tasks_to_pins();
-            panel_dirty_ = true;
+            reload_pins();
         }
     } else if (act == "tb_scripts") {
         close_popup();
@@ -4502,6 +4519,21 @@ void Panel::handle_context_menu_click(int16_t x, int16_t y) {
                 }
                 break;
             }
+        }
+    } else if (act == "desktop_toggle_pin_app") {
+        close_popup();
+        for (const auto& app : app_registry_.apps()) {
+            if (app.id == hint.app_id) {
+                toggle_taskbar_pin(app_registry_, app);
+                reload_pins();
+                break;
+            }
+        }
+    } else if (act == "desktop_toggle_pin_path") {
+        close_popup();
+        if (!hint.path.empty()) {
+            const std::string cmd = action_tool + " toggle-pin-taskbar --path " + shell_single_quote(hint.path);
+            spawn_command(cmd.c_str());
         }
     } else if (act == "unpin_desktop_app") {
         close_popup();
@@ -6624,17 +6656,81 @@ std::string normalize_id_token(const std::string& s) {
     return out;
 }
 
-std::string extract_exec_binary(const std::string& exec_cmd) {
-    std::istringstream iss(exec_cmd);
-    std::string tok;
-    bool flatpak_mode = false;
-    while (iss >> tok) {
-        if (tok.size() >= 2 && ((tok.front() == '"' && tok.back() == '"') ||
-                                (tok.front() == '\'' && tok.back() == '\''))) {
-            tok = tok.substr(1, tok.size() - 2);
+std::vector<std::string> split_quoted_exec_tokens(const std::string& cmd) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_tok = false;
+    bool in_sq = false;
+    bool in_dq = false;
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (in_sq) {
+            if (c == '\'') in_sq = false;
+            else cur.push_back(c);
+            in_tok = true;
+            continue;
         }
+        if (in_dq) {
+            if (c == '"') in_dq = false;
+            else if (c == '\\' && i + 1 < cmd.size()) cur.push_back(cmd[++i]);
+            else cur.push_back(c);
+            in_tok = true;
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (in_tok) {
+                out.push_back(std::move(cur));
+                cur.clear();
+                in_tok = false;
+            }
+            continue;
+        }
+        if (c == '\'') {
+            in_sq = true;
+            in_tok = true;
+        } else if (c == '"') {
+            in_dq = true;
+            in_tok = true;
+        } else if (c == '\\' && i + 1 < cmd.size()) {
+            cur.push_back(cmd[++i]);
+            in_tok = true;
+        } else {
+            cur.push_back(c);
+            in_tok = true;
+        }
+    }
+    if (in_tok) out.push_back(std::move(cur));
+    return out;
+}
+
+std::string strip_exec_suffixes_lower(std::string low) {
+    static constexpr std::array<const char*, 16> kExts = {
+        ".appimage", ".x86_64", ".x86", ".amd64", ".arm64", ".aarch64",
+        ".desktop", ".bin", ".run", ".sh", ".py", ".pl", ".rb", ".lua",
+        ".out", ".elf"
+    };
+    bool changed = true;
+    while (changed && low.size() > 1) {
+        changed = false;
+        for (const char* ext : kExts) {
+            const size_t elen = std::char_traits<char>::length(ext);
+            if (low.size() > elen && low.compare(low.size() - elen, elen, ext) == 0) {
+                low.resize(low.size() - elen);
+                changed = true;
+                break;
+            }
+        }
+    }
+    return low;
+}
+
+std::string extract_exec_binary(const std::string& exec_cmd) {
+    const auto tokens = split_quoted_exec_tokens(exec_cmd);
+    bool flatpak_mode = false;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& tok = tokens[i];
         if (tok == "env" || tok == "/usr/bin/env") continue;
-        if (tok.find('=') != std::string::npos && tok.front() != '/' && !flatpak_mode) continue;
+        if (tok.find('=') != std::string::npos && !tok.empty() && tok.front() != '/' && !flatpak_mode) continue;
         if (tok.empty() || tok.front() == '%' || tok.front() == '-') continue;
 
         const size_t sl = tok.rfind('/');
@@ -6652,7 +6748,7 @@ std::string extract_exec_binary(const std::string& exec_cmd) {
         if (low == "python3" || low == "python" || low == "sh" || low == "bash") {
             continue;
         }
-        return low;
+        return strip_exec_suffixes_lower(low);
     }
     return {};
 }
@@ -6708,6 +6804,14 @@ int Panel::match_task_to_pin_score(const TaskItem& task, const DesktopApp& pin) 
     const std::string bin_n = normalize_id_token(exec_bin);
     if (bin_n.size() >= 3 && (bin_n == cls_n || bin_n == inst_n)) {
         return 70;
+    }
+    if (!pin.id.empty() && pin.id.front() == '/') {
+        if (cls_n.size() >= 4 && bin_n.rfind(cls_n, 0) == 0) {
+            return 64;
+        }
+        if (inst_n.size() >= 4 && bin_n.rfind(inst_n, 0) == 0) {
+            return 62;
+        }
     }
 
     if (inst_l.empty() && cls_l.empty()) {
@@ -8774,6 +8878,8 @@ void Panel::set_bar_layout(BarLayout layout) {
 
 void Panel::reload_settings() {
     load_bar_layout();
+    taskbar_pins_ = load_taskbar_pins(app_registry_);
+    app_registry_.ensure_icons_cached(taskbar_pins_);
     refresh_client_list();
     apply_panel_window_geometry();
     recreate_backbuffer();
@@ -8782,6 +8888,19 @@ void Panel::reload_settings() {
     last_clock_ = format_clock();
     redraw();
     if (popup_kind_ != PopupKind::None) {
+        popup_dirty_ = true;
+        redraw_popup();
+    }
+    xcb_flush(conn_);
+}
+
+void Panel::reload_pins() {
+    taskbar_pins_ = load_taskbar_pins(app_registry_);
+    app_registry_.ensure_icons_cached(taskbar_pins_);
+    bind_tasks_to_pins();
+    panel_dirty_ = true;
+    redraw();
+    if (popup_kind_ == PopupKind::AppMenu || popup_kind_ == PopupKind::GnomeAppGrid) {
         popup_dirty_ = true;
         redraw_popup();
     }

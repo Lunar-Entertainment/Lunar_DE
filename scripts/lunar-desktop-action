@@ -8,8 +8,10 @@ import ctypes
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -485,6 +487,613 @@ def cmd_open_desktop(_args: argparse.Namespace) -> int:
     return 0
 
 
+def fnv1a_64_hex(s: str) -> str:
+    h = 14695981039346656037
+    for b in s.encode("utf-8"):
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def taskbar_pins_path() -> Path:
+    return config_dir() / "taskbar_pins"
+
+
+def pin_icons_cache_dir() -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / "lunar-de" / "pin-icons"
+
+
+def _std_application_dirs() -> list[Path]:
+    return [
+        Path.home() / ".local" / "share" / "applications",
+        Path("/usr/share/applications"),
+        Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+    ]
+
+
+def _default_taskbar_pins_if_missing() -> list[str]:
+    app_dirs = _std_application_dirs()
+    apps: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for d in app_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for entry in sorted(d.iterdir()):
+                if entry.suffix != ".desktop" or entry.name in seen:
+                    continue
+                seen.add(entry.name)
+                name = ""
+                in_main = False
+                no_disp = False
+                hidden = False
+                for raw in entry.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = raw.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith("[") and s.endswith("]"):
+                        if s == "[Desktop Entry]":
+                            in_main = True
+                        elif in_main:
+                            break
+                        continue
+                    if not in_main or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "Name" and not name:
+                        name = v
+                    elif k == "NoDisplay" and v.lower() == "true":
+                        no_disp = True
+                    elif k == "Hidden" and v.lower() == "true":
+                        hidden = True
+                if name and not no_disp and not hidden:
+                    apps.append((entry.name, name))
+        except Exception:
+            pass
+    apps.sort(key=lambda t: t[1].lower())
+    defaults: list[str] = []
+    for q in ("files", "brave", "terminal"):
+        for app_id, app_name in apps:
+            if q in app_name.lower() and app_id not in defaults:
+                defaults.append(app_id)
+                break
+    return defaults
+
+
+def load_taskbar_pins_lines() -> list[str]:
+    p = taskbar_pins_path()
+    if not p.exists():
+        defaults = _default_taskbar_pins_if_missing()
+        save_taskbar_pins_lines(defaults)
+        return defaults
+    lines: list[str] = []
+    try:
+        for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.rstrip("\r\n ")
+            if s:
+                lines.append(s)
+    except Exception:
+        pass
+    return lines
+
+
+def save_taskbar_pins_lines(lines: list[str]) -> None:
+    p = taskbar_pins_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    tmp.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def resolve_pin_id_for_path(raw_path: str) -> tuple[str, Path]:
+    expanded = os.path.expanduser(raw_path)
+    abs_str = os.path.normpath(os.path.abspath(expanded))
+    abs_path = Path(abs_str)
+    if abs_path.suffix.lower() == ".desktop":
+        try:
+            parent_real = os.path.realpath(str(abs_path.parent))
+            std_reals = {os.path.realpath(str(d)) for d in _std_application_dirs() if d.exists()}
+            if parent_real in std_reals:
+                return abs_path.name, abs_path
+        except Exception:
+            pass
+    return abs_str, abs_path
+
+
+def _find_appimage_squashfs_offset(exe_path: Path) -> int | None:
+    try:
+        file_size = exe_path.stat().st_size
+        if file_size < 128:
+            return None
+        with exe_path.open("rb") as f:
+            hdr = f.read(64)
+            elf_end = 0
+            if len(hdr) >= 64 and hdr[:4] == b"\x7fELF" and hdr[5] == 1:
+                if hdr[4] == 2:
+                    e_shoff = struct.unpack_from("<Q", hdr, 40)[0]
+                    e_shentsize, e_shnum = struct.unpack_from("<HH", hdr, 58)
+                    if e_shoff > 0 and e_shnum > 0 and e_shentsize >= 64:
+                        elf_end = e_shoff + e_shentsize * e_shnum
+                elif hdr[4] == 1:
+                    e_shoff = struct.unpack_from("<I", hdr, 32)[0]
+                    e_shentsize, e_shnum = struct.unpack_from("<HH", hdr, 46)
+                    if e_shoff > 0 and e_shnum > 0 and e_shentsize >= 40:
+                        elf_end = e_shoff + e_shentsize * e_shnum
+
+            def _valid_squashfs_at(off: int) -> bool:
+                if off <= 0 or off + 96 > file_size:
+                    return False
+                f.seek(off)
+                sb = f.read(96)
+                if len(sb) < 96 or sb[:4] != b"hsqs":
+                    return False
+                bsize = struct.unpack_from("<I", sb, 12)[0]
+                s_major, s_minor = struct.unpack_from("<HH", sb, 28)
+                bytes_used = struct.unpack_from("<Q", sb, 40)[0]
+                return (
+                    s_major == 4
+                    and s_minor == 0
+                    and 4096 <= bsize <= 1048576
+                    and (bsize & (bsize - 1)) == 0
+                    and bytes_used > 0
+                )
+
+            if elf_end > 0 and _valid_squashfs_at(elf_end):
+                return elf_end
+
+            scan_start = max(0, elf_end - 4096) if elf_end > 0 else 0
+            scan_limit = min(file_size, scan_start + 8 * 1024 * 1024)
+            f.seek(scan_start)
+            buf = f.read(scan_limit - scan_start)
+            pos = 0
+            while True:
+                idx = buf.find(b"hsqs", pos)
+                if idx < 0:
+                    break
+                cand = scan_start + idx
+                if _valid_squashfs_at(cand):
+                    return cand
+                pos = idx + 4
+    except Exception:
+        pass
+    return None
+
+
+def _parse_desktop_metadata(desktop_path: Path) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    in_main = False
+    try:
+        for raw in desktop_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                if s == "[Desktop Entry]":
+                    in_main = True
+                elif in_main:
+                    break
+                continue
+            if not in_main or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k in ("Name", "Icon", "StartupWMClass", "Terminal") and k not in meta and v:
+                meta[k] = v
+    except Exception:
+        pass
+    return meta
+
+
+def _save_icon_png(icon_src: Path, dst_png: Path, size: int = 128) -> bool:
+    try:
+        import gi
+
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(str(icon_src), size, size)
+        if pb is None:
+            return False
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst_png.with_name(f"{dst_png.name}.tmp.{os.getpid()}")
+        pb.savev(str(tmp), "png", [], [])
+        os.replace(tmp, dst_png)
+        return True
+    except Exception:
+        if icon_src.suffix.lower() == ".png":
+            try:
+                dst_png.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst_png.with_name(f"{dst_png.name}.tmp.{os.getpid()}")
+                shutil.copyfile(icon_src, tmp)
+                os.replace(tmp, dst_png)
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def _pick_extracted_icon(root_dir: Path, icon_hint: str) -> Path | None:
+    if icon_hint:
+        for ext in ("", ".png", ".svg", ".xpm", ".ico"):
+            for pat in (f"{icon_hint}{ext}", f"**/{icon_hint}{ext}"):
+                hits = sorted(p for p in root_dir.glob(pat) if p.is_file())
+                if hits:
+                    # Prefer larger PNG or SVG over tiny ones
+                    hits.sort(key=lambda p: (0 if p.suffix.lower() == ".png" else 1, -p.stat().st_size))
+                    return hits[0]
+    diricon = root_dir / ".DirIcon"
+    if diricon.is_file() or diricon.is_symlink():
+        resolved = diricon.resolve()
+        if resolved.is_file():
+            return resolved
+    for ext in ("*.png", "*.svg"):
+        top = sorted(p for p in root_dir.glob(ext) if p.is_file())
+        if top:
+            top.sort(key=lambda p: -p.stat().st_size)
+            return top[0]
+    return None
+
+
+def prepare_direct_executable_metadata(exe_path: Path, pin_id: str) -> None:
+    if not pin_id.startswith("/") or not exe_path.exists():
+        return
+    if exe_path.suffix.lower() == ".desktop":
+        return
+
+    cache_dir = pin_icons_cache_dir()
+    key_hash = fnv1a_64_hex(pin_id)
+    out_png = cache_dir / f"{key_hash}.png"
+    out_meta = cache_dir / f"{key_hash}.meta"
+
+    meta: dict[str, str] = {}
+    icon_saved = False
+
+    sq_offset = _find_appimage_squashfs_offset(exe_path)
+    if exe_path.suffix.lower() == ".appimage" or sq_offset is not None:
+        try:
+            st = exe_path.stat()
+            if st.st_uid == os.geteuid() and not os.access(exe_path, os.X_OK):
+                os.chmod(exe_path, st.st_mode | 0o100)
+        except Exception:
+            pass
+
+    if sq_offset is not None and shutil.which("unsquashfs"):
+        try:
+            with tempfile.TemporaryDirectory(prefix="lunar-appimg-") as tmpdir:
+                tmp_root = Path(tmpdir) / "squash"
+                lp = subprocess.run(
+                    ["unsquashfs", "-o", str(sq_offset), "-l", str(exe_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                rels: list[str] = []
+                for raw_line in (lp.stdout or "").splitlines():
+                    line = raw_line.strip()
+                    if line.startswith("squashfs-root/"):
+                        rel = line[len("squashfs-root/"):]
+                        if rel:
+                            rels.append(rel)
+
+                top_desktops = [r for r in rels if "/" not in r and r.lower().endswith(".desktop")]
+                app_desktops = [
+                    r for r in rels if r.startswith("usr/share/applications/") and r.lower().endswith(".desktop")
+                ]
+                top_icons = [
+                    r
+                    for r in rels
+                    if r == ".DirIcon"
+                    or ("/" not in r and r.lower().endswith((".png", ".svg", ".xpm", ".ico")))
+                ]
+                targets = (top_desktops or app_desktops[:1]) + top_icons[:12]
+
+                if targets:
+                    subprocess.run(
+                        [
+                            "unsquashfs",
+                            "-o",
+                            str(sq_offset),
+                            "-L",
+                            "-no-exit-code",
+                            "-d",
+                            str(tmp_root),
+                            str(exe_path),
+                            *targets,
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        check=False,
+                    )
+
+                desktops = sorted(p for p in tmp_root.glob("*.desktop") if p.is_file())
+                if not desktops:
+                    desktops = sorted(p for p in tmp_root.rglob("*.desktop") if p.is_file())
+                if desktops:
+                    meta = _parse_desktop_metadata(desktops[0])
+
+                icon_hint = meta.get("Icon", "")
+                if icon_hint:
+                    hint_low = os.path.basename(icon_hint).lower()
+                    extra_icons = [
+                        r
+                        for r in rels
+                        if r not in targets
+                        and r.lower().endswith((".png", ".svg", ".xpm", ".ico"))
+                        and os.path.splitext(os.path.basename(r).lower())[0]
+                        == os.path.splitext(hint_low)[0]
+                    ]
+                    if extra_icons:
+                        subprocess.run(
+                            [
+                                "unsquashfs",
+                                "-o",
+                                str(sq_offset),
+                                "-L",
+                                "-no-exit-code",
+                                "-d",
+                                str(tmp_root),
+                                str(exe_path),
+                                *extra_icons[:8],
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=4.0,
+                            check=False,
+                        )
+
+                chosen_icon = _pick_extracted_icon(tmp_root, icon_hint)
+                if chosen_icon is not None:
+                    icon_saved = _save_icon_png(chosen_icon, out_png)
+        except Exception:
+            pass
+
+    if not meta:
+        sib_desktop = exe_path.with_suffix(".desktop")
+        if sib_desktop.is_file():
+            meta = _parse_desktop_metadata(sib_desktop)
+
+    if not icon_saved:
+        parent = exe_path.parent
+        stem = exe_path.stem
+        cands = [
+            parent / f"{stem}.png",
+            parent / "icon.png",
+            parent / "resources" / "icon.png",
+            parent / ".DirIcon",
+            parent / f"{stem}.svg",
+            parent / "icon.svg",
+        ]
+        if meta.get("Icon"):
+            hint = meta["Icon"]
+            cands.insert(0, Path(hint) if hint.startswith("/") else (parent / hint))
+            if not hint.endswith((".png", ".svg")):
+                cands.insert(1, parent / f"{hint}.png")
+                cands.insert(2, parent / f"{hint}.svg")
+        for cand in cands:
+            try:
+                if cand.is_file():
+                    if _save_icon_png(cand, out_png):
+                        icon_saved = True
+                        break
+            except Exception:
+                pass
+
+    if meta.get("Name") or meta.get("StartupWMClass") or meta.get("Terminal"):
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            lines: list[str] = []
+            if meta.get("Name"):
+                lines.append(f"name={meta['Name']}\n")
+            if meta.get("StartupWMClass"):
+                lines.append(f"wm_class={meta['StartupWMClass']}\n")
+            if meta.get("Terminal"):
+                lines.append(f"terminal={meta['Terminal']}\n")
+            tmp_m = out_meta.with_name(f"{out_meta.name}.tmp.{os.getpid()}")
+            tmp_m.write_text("".join(lines), encoding="utf-8")
+            os.replace(tmp_m, out_meta)
+        except Exception:
+            pass
+
+
+def cleanup_direct_pin_cache(pin_id: str) -> None:
+    if not pin_id.startswith("/"):
+        return
+    cache_dir = pin_icons_cache_dir()
+    key_hash = fnv1a_64_hex(pin_id)
+    for ext in (".png", ".meta"):
+        try:
+            (cache_dir / f"{key_hash}{ext}").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def send_panel_reload_pins() -> None:
+    global _X11_ERR_CB
+    disp = os.environ.get("DISPLAY", ":0")
+    try:
+        lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        if _X11_ERR_CB is None:
+            err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
+            lib.XSetErrorHandler.argtypes = [err_cb_type]
+            lib.XSetErrorHandler.restype = ctypes.c_void_p
+            lib.XSetErrorHandler(_X11_ERR_CB)
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        lib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+
+        dpy = lib.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return
+        try:
+            root = lib.XDefaultRootWindow(dpy)
+            panel_win_atom = lib.XInternAtom(dpy, b"_LUNAR_PANEL_WINDOW", 0)
+            panel_act_atom = lib.XInternAtom(dpy, b"_LUNAR_PANEL_ACTION", 0)
+            if not panel_win_atom or not panel_act_atom:
+                return
+            at = ctypes.c_ulong(0)
+            af = ctypes.c_int(0)
+            ni = ctypes.c_ulong(0)
+            ba = ctypes.c_ulong(0)
+            pdata = ctypes.c_void_p(0)
+            if (
+                lib.XGetWindowProperty(
+                    dpy,
+                    root,
+                    panel_win_atom,
+                    0,
+                    1,
+                    0,
+                    33,
+                    ctypes.byref(at),
+                    ctypes.byref(af),
+                    ctypes.byref(ni),
+                    ctypes.byref(ba),
+                    ctypes.byref(pdata),
+                )
+                == 0
+                and pdata.value
+            ):
+                try:
+                    if ni.value >= 1 and af.value == 32:
+                        pwin = ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0]
+                        if pwin:
+                            ev = _XEvent()
+                            ev.xclient.type = 33
+                            ev.xclient.display = dpy
+                            ev.xclient.window = pwin
+                            ev.xclient.message_type = panel_act_atom
+                            ev.xclient.format = 32
+                            ev.xclient.data.l[0] = 15  # ipc::kPanelReloadPins
+                            lib.XSendEvent(dpy, pwin, 0, 0, ctypes.byref(ev))
+                            lib.XFlush(dpy)
+                finally:
+                    lib.XFree(pdata)
+        finally:
+            lib.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def _collect_paths(args: argparse.Namespace) -> list[str]:
+    out: list[str] = []
+    for p in getattr(args, "path", None) or []:
+        if p:
+            out.append(p)
+    for p in getattr(args, "paths", None) or []:
+        if p:
+            out.append(p)
+    return out
+
+
+def cmd_pin_taskbar(args: argparse.Namespace) -> int:
+    raw_paths = _collect_paths(args)
+    if not raw_paths:
+        return 1
+    pins = load_taskbar_pins_lines()
+    norm_existing = {os.path.normpath(x) if x.startswith("/") else x for x in pins}
+    changed = False
+    for raw in raw_paths:
+        pin_id, exe_path = resolve_pin_id_for_path(raw)
+        if not os.path.isfile(str(exe_path)):
+            sys.stderr.write(f"lunar-desktop-action: file not found: {exe_path}\n")
+            continue
+        prepare_direct_executable_metadata(exe_path, pin_id)
+        if pin_id not in pins and pin_id not in norm_existing:
+            pins.append(pin_id)
+            norm_existing.add(pin_id)
+            changed = True
+    if changed:
+        save_taskbar_pins_lines(pins)
+    send_panel_reload_pins()
+    return 0
+
+
+def cmd_unpin_taskbar(args: argparse.Namespace) -> int:
+    raw_paths = _collect_paths(args)
+    if not raw_paths:
+        return 1
+    pins = load_taskbar_pins_lines()
+    targets: set[str] = set()
+    for raw in raw_paths:
+        pin_id, _ = resolve_pin_id_for_path(raw)
+        targets.add(pin_id)
+        cleanup_direct_pin_cache(pin_id)
+    new_pins = [x for x in pins if (os.path.normpath(x) if x.startswith("/") else x) not in targets]
+    if len(new_pins) != len(pins):
+        save_taskbar_pins_lines(new_pins)
+    send_panel_reload_pins()
+    return 0
+
+
+def cmd_toggle_pin_taskbar(args: argparse.Namespace) -> int:
+    raw_paths = _collect_paths(args)
+    if not raw_paths:
+        return 1
+    pins = load_taskbar_pins_lines()
+    norm_existing = {os.path.normpath(x) if x.startswith("/") else x for x in pins}
+    resolved = [resolve_pin_id_for_path(raw) for raw in raw_paths]
+    all_pinned = all(pin_id in norm_existing for pin_id, _ in resolved)
+    if all_pinned:
+        return cmd_unpin_taskbar(args)
+    return cmd_pin_taskbar(args)
+
+
+def cmd_is_pinned_taskbar(args: argparse.Namespace) -> int:
+    raw_paths = _collect_paths(args)
+    if not raw_paths:
+        return 1
+    pins = load_taskbar_pins_lines()
+    norm_existing = {os.path.normpath(x) if x.startswith("/") else x for x in pins}
+    for raw in raw_paths:
+        pin_id, _ = resolve_pin_id_for_path(raw)
+        if pin_id not in norm_existing:
+            return 1
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="lunar-desktop-action")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -509,6 +1118,11 @@ def main() -> int:
 
     sub.add_parser("open-desktop")
 
+    for pname in ("pin-taskbar", "unpin-taskbar", "toggle-pin-taskbar", "is-pinned-taskbar"):
+        pp = sub.add_parser(pname)
+        pp.add_argument("--path", action="append", default=[])
+        pp.add_argument("paths", nargs="*")
+
     args = parser.parse_args()
     if args.cmd == "new-folder":
         return cmd_new_folder(args)
@@ -520,6 +1134,14 @@ def main() -> int:
         return cmd_delete(args)
     if args.cmd == "open-desktop":
         return cmd_open_desktop(args)
+    if args.cmd == "pin-taskbar":
+        return cmd_pin_taskbar(args)
+    if args.cmd == "unpin-taskbar":
+        return cmd_unpin_taskbar(args)
+    if args.cmd == "toggle-pin-taskbar":
+        return cmd_toggle_pin_taskbar(args)
+    if args.cmd == "is-pinned-taskbar":
+        return cmd_is_pinned_taskbar(args)
     return 1
 
 

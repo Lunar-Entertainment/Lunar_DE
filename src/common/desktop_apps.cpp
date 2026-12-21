@@ -154,6 +154,28 @@ std::string resolve_executable_path(const std::string& bin) {
     return {};
 }
 
+std::string pin_icon_cache_dir_path() {
+    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
+    if (xdg_cache && *xdg_cache) {
+        return std::string(xdg_cache) + "/lunar-de/pin-icons";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return std::string(home) + "/.cache/lunar-de/pin-icons";
+    }
+    return "/tmp/lunar-de-pin-icons";
+}
+
+std::string shell_quote_exec_path(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
 std::string icon_cache_dir_path() {
     const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
     if (xdg_cache && *xdg_cache) {
@@ -343,7 +365,9 @@ bool is_generic_icon_stem(const std::string& raw_stem) {
 bool needs_icon_raster_cache(const std::string& src) {
     if (src.empty()) return false;
     if (src.rfind("asar://", 0) == 0) return true;
-    const std::string ext = to_lower(fs::path(src).extension().string());
+    const fs::path p(src);
+    if (p.filename() == ".DirIcon") return true;
+    const std::string ext = to_lower(p.extension().string());
     return ext == ".svg" || ext == ".xpm" || ext == ".ico" ||
            ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
 }
@@ -455,6 +479,21 @@ std::string next_exec_token(const std::string& cmd, size_t& pos) {
 }
 
 std::string extract_first_command_token(const std::string& cmd) {
+    const auto argv = parse_simple_argv(cmd);
+    if (!argv.empty()) {
+        for (size_t i = 0; i < argv.size(); ++i) {
+            const std::string& tok = argv[i];
+            if (tok.empty()) continue;
+            if (tok == "env" || tok == "/usr/bin/env") continue;
+            if (tok == "-i" || tok == "-u") {
+                if (tok == "-u" && i + 1 < argv.size()) ++i;
+                continue;
+            }
+            if (tok.find('=') != std::string::npos && tok.front() != '/') continue;
+            return tok;
+        }
+        return {};
+    }
     size_t pos = 0;
     std::string tok = next_exec_token(cmd, pos);
     if (tok == "env" || tok == "/usr/bin/env") {
@@ -466,6 +505,123 @@ std::string extract_first_command_token(const std::string& cmd) {
         return {};
     }
     return tok;
+}
+
+std::string clean_executable_display_name(const std::string& filename, std::string& out_wm_hint) {
+    std::string base = filename;
+    static constexpr std::array<const char*, 16> kExecExts = {
+        ".appimage", ".x86_64", ".x86", ".amd64", ".arm64", ".aarch64",
+        ".desktop", ".bin", ".run", ".sh", ".py", ".pl", ".rb", ".lua",
+        ".out", ".elf"
+    };
+    bool stripped = true;
+    while (stripped && base.size() > 1) {
+        stripped = false;
+        const std::string low = to_lower(base);
+        for (const char* ext : kExecExts) {
+            const size_t elen = std::char_traits<char>::length(ext);
+            if (low.size() > elen && low.compare(low.size() - elen, elen, ext) == 0) {
+                base.resize(base.size() - elen);
+                stripped = true;
+                break;
+            }
+        }
+    }
+    if (base.empty()) base = filename;
+
+    std::string low_base = to_lower(base);
+    size_t wm_end = low_base.size();
+    for (size_t i = 1; i + 1 < low_base.size(); ++i) {
+        if (low_base[i] == '-' || low_base[i] == '_') {
+            const char next = low_base[i + 1];
+            if (std::isdigit(static_cast<unsigned char>(next)) ||
+                (next == 'v' && i + 2 < low_base.size() &&
+                 std::isdigit(static_cast<unsigned char>(low_base[i + 2])))) {
+                wm_end = i;
+                break;
+            }
+            const std::string tail = low_base.substr(i + 1);
+            if (tail.rfind("linux", 0) == 0 || tail.rfind("x86", 0) == 0 ||
+                tail.rfind("amd64", 0) == 0 || tail.rfind("arm64", 0) == 0 ||
+                tail.rfind("aarch64", 0) == 0) {
+                wm_end = i;
+                break;
+            }
+        }
+    }
+    out_wm_hint = low_base.substr(0, wm_end);
+
+    if (base.find(' ') == std::string::npos && base.find('_') != std::string::npos) {
+        std::replace(base.begin(), base.end(), '_', ' ');
+    }
+    return trim(base.empty() ? filename : base);
+}
+
+void spawn_icon_raster_batch(const std::string& cache_dir, const std::string& batch) {
+    if (batch.empty()) return;
+    std::error_code ec;
+    fs::create_directories(cache_dir, ec);
+    std::string helper_script;
+    const std::string self_exe = resolve_self_exe_path("");
+    if (!self_exe.empty()) {
+        const fs::path base_dir = fs::path(self_exe).parent_path().parent_path();
+        const std::array<fs::path, 2> exe_cands = {{
+            base_dir / "share" / "lunar-de" / "scripts" / "render_icons.py",
+            base_dir / "scripts" / "render_icons.py",
+        }};
+        for (const fs::path& cand : exe_cands) {
+            if (fs::exists(cand, ec)) {
+                helper_script = cand.lexically_normal().string();
+                break;
+            }
+        }
+    }
+    if (helper_script.empty()) {
+        const std::array<const char*, 3> fallbacks = {
+            "/usr/share/lunar-de/scripts/render_icons.py",
+            "/usr/local/share/lunar-de/scripts/render_icons.py",
+            "/home/lunar/Lunar_DE/scripts/render_icons.py",
+        };
+        for (const char* cand : fallbacks) {
+            if (fs::exists(cand, ec)) {
+                helper_script = cand;
+                break;
+            }
+        }
+    }
+    if (helper_script.empty()) return;
+
+    const std::string batch_file = "/tmp/lunar-icon-batch-" + std::to_string(getpid()) + ".tsv";
+    std::ofstream bout(batch_file, std::ios::trunc);
+    if (!bout.is_open()) return;
+    bout.write(batch.data(), static_cast<std::streamsize>(batch.size()));
+    bout.close();
+
+    const pid_t rpid = fork();
+    if (rpid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
+        setsid();
+        const int in_fd = open(batch_file.c_str(), O_RDONLY);
+        if (in_fd >= 0) {
+            dup2(in_fd, STDIN_FILENO);
+            if (in_fd > STDIN_FILENO) close(in_fd);
+        }
+        const int null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDOUT_FILENO);
+            dup2(null_fd, STDERR_FILENO);
+            if (null_fd > STDERR_FILENO) close(null_fd);
+        }
+        close_inherited_fds_fast();
+        const std::string lock_file = "/tmp/lunar-icon-raster-" + std::to_string(getuid()) + ".lock";
+        const std::string sh_cmd =
+            "flock " + shell_quote_exec_path(lock_file) + " python3 " +
+            shell_quote_exec_path(helper_script) + "; rm -f " +
+            shell_quote_exec_path(batch_file);
+        const char* argv[] = {"/bin/sh", "-c", sh_cmd.c_str(), nullptr};
+        execvp(argv[0], const_cast<char* const*>(argv));
+        _exit(127);
+    }
 }
 
 bool parse_desktop_file(const fs::path& path, DesktopApp& out) {
@@ -904,77 +1060,54 @@ void AppRegistry::load() {
     }
 
     if (!batch.empty()) {
-        std::error_code ec;
-        fs::create_directories(cache_dir, ec);
-        std::string helper_script;
-        const std::string self_exe = resolve_self_exe_path("");
-        if (!self_exe.empty()) {
-            const fs::path base_dir = fs::path(self_exe).parent_path().parent_path();
-            const std::array<fs::path, 2> exe_cands = {{
-                base_dir / "share" / "lunar-de" / "scripts" / "render_icons.py",
-                base_dir / "scripts" / "render_icons.py",
-            }};
-            for (const fs::path& cand : exe_cands) {
-                if (fs::exists(cand, ec)) {
-                    helper_script = cand.lexically_normal().string();
-                    break;
+        spawn_icon_raster_batch(cache_dir, batch);
+    }
+}
+
+void AppRegistry::ensure_icons_cached(const std::vector<DesktopApp>& apps) {
+    if (apps.empty()) return;
+    const std::string cache_dir = icon_cache_dir_path();
+    std::string batch;
+    std::unordered_set<std::string> queued_dsts;
+    std::error_code ec;
+
+    for (const auto& app : apps) {
+        if (app.id.empty()) continue;
+        const std::string src = resolve_app_icon_source(app);
+        const auto prev = resolved_app_icons_.find(app.id);
+        const bool src_changed = (prev == resolved_app_icons_.end())
+                                     ? !src.empty()
+                                     : (prev->second != src);
+
+        if (src_changed || app.id.front() == '/') {
+            const std::string prefix = app.id + "#";
+            for (auto it = icon_cache_.begin(); it != icon_cache_.end();) {
+                if (it->first.rfind(prefix, 0) == 0) {
+                    it = icon_cache_.erase(it);
+                } else {
+                    ++it;
                 }
             }
         }
-        if (helper_script.empty()) {
-            const std::array<const char*, 3> fallbacks = {
-                "/usr/share/lunar-de/scripts/render_icons.py",
-                "/usr/local/share/lunar-de/scripts/render_icons.py",
-                "/home/lunar/Lunar_DE/scripts/render_icons.py",
-            };
-            for (const char* cand : fallbacks) {
-                if (fs::exists(cand, ec)) {
-                    helper_script = cand;
-                    break;
-                }
+
+        if (src.empty()) {
+            if (prev != resolved_app_icons_.end()) {
+                resolved_app_icons_.erase(prev);
+            }
+            continue;
+        }
+
+        resolved_app_icons_[app.id] = src;
+        if (needs_icon_raster_cache(src)) {
+            const std::string dst = make_icon_cache_path(cache_dir, app.id, src);
+            if (!fs::exists(dst, ec) && queued_dsts.insert(dst).second) {
+                batch += src + "\t" + dst + "\t128\n";
             }
         }
-        if (!helper_script.empty()) {
-            const std::string batch_file = "/tmp/lunar-icon-batch-" + std::to_string(getpid()) + ".tsv";
-            std::ofstream bout(batch_file, std::ios::trunc);
-            if (bout.is_open()) {
-                bout.write(batch.data(), static_cast<std::streamsize>(batch.size()));
-                bout.close();
-                const pid_t rpid = fork();
-                if (rpid == 0) {
-                    std::signal(SIGPIPE, SIG_DFL);
-                    setsid();
-                    const int in_fd = open(batch_file.c_str(), O_RDONLY);
-                    if (in_fd >= 0) {
-                        dup2(in_fd, STDIN_FILENO);
-                        if (in_fd > STDIN_FILENO) close(in_fd);
-                    }
-                    const int null_fd = open("/dev/null", O_WRONLY);
-                    if (null_fd >= 0) {
-                        dup2(null_fd, STDOUT_FILENO);
-                        dup2(null_fd, STDERR_FILENO);
-                        if (null_fd > STDERR_FILENO) close(null_fd);
-                    }
-                    close_inherited_fds_fast();
-                    auto sh_quote = [](const std::string& s) {
-                        std::string q = "'";
-                        for (char c : s) {
-                            if (c == '\'') q += "'\\''";
-                            else q.push_back(c);
-                        }
-                        q.push_back('\'');
-                        return q;
-                    };
-                    const std::string lock_file = "/tmp/lunar-icon-raster-" + std::to_string(getuid()) + ".lock";
-                    const std::string sh_cmd =
-                        "flock " + sh_quote(lock_file) + " python3 " + sh_quote(helper_script) +
-                        "; rm -f " + sh_quote(batch_file);
-                    const char* argv[] = {"/bin/sh", "-c", sh_cmd.c_str(), nullptr};
-                    execvp(argv[0], const_cast<char* const*>(argv));
-                    _exit(127);
-                }
-            }
-        }
+    }
+
+    if (!batch.empty()) {
+        spawn_icon_raster_batch(cache_dir, batch);
     }
 }
 
@@ -1344,12 +1477,21 @@ std::vector<DesktopApp> load_desktop_icons(const AppRegistry& registry) {
             line.pop_back();
         }
         if (line.empty()) continue;
+        bool matched = false;
         for (const auto& app : registry.apps()) {
             if (app.id == line || app.name == line) {
                 if (!is_on_desktop(result, app.id)) {
                     result.push_back(app);
                 }
+                matched = true;
                 break;
+            }
+        }
+        if (!matched && line.front() == '/') {
+            DesktopApp direct_app;
+            if (build_direct_executable_app(line, registry, direct_app) &&
+                !is_on_desktop(result, direct_app.id)) {
+                result.push_back(std::move(direct_app));
             }
         }
     }
@@ -1607,6 +1749,142 @@ void open_desktop_item(const DesktopItem& item) {
     }
 }
 
+bool is_pin_eligible_executable_file(const std::string& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    const fs::path p(path);
+    if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return false;
+
+    const std::string fname_low = to_lower(p.filename().string());
+    if (fname_low.find(".so.") != std::string::npos) return false;
+
+    const std::string ext = to_lower(p.extension().string());
+    static constexpr std::array<const char*, 45> kNonExecExts = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico",
+        ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".wav", ".flac", ".ogg",
+        ".pdf", ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+        ".conf", ".xml", ".html", ".htm", ".css", ".csv",
+        ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2", ".7z", ".rar",
+        ".iso", ".deb", ".rpm", ".apk", ".ttf"
+    };
+    for (const char* nex : kNonExecExts) {
+        if (ext == nex) return false;
+    }
+    static constexpr std::array<const char*, 10> kMoreNonExec = {
+        ".otf", ".woff", ".woff2", ".so", ".a", ".o", ".c", ".cpp", ".h", ".hpp"
+    };
+    for (const char* nex : kMoreNonExec) {
+        if (ext == nex) return false;
+    }
+    if (ext == ".pyc" || ext == ".log" || ext == ".lock") return false;
+
+    if (ext == ".appimage" || ext == ".desktop" || ext == ".run" ||
+        ext == ".bin" || ext == ".x86_64" || ext == ".x86") {
+        return true;
+    }
+    return ::access(path.c_str(), X_OK) == 0;
+}
+
+bool build_direct_executable_app(const std::string& raw_path, const AppRegistry& registry, DesktopApp& out) {
+    if (raw_path.empty()) return false;
+    const fs::path p = fs::path(raw_path).lexically_normal();
+    const std::string abs_path = p.string();
+    if (abs_path.empty() || abs_path.front() != '/') return false;
+
+    std::error_code ec;
+    const std::string ext = to_lower(p.extension().string());
+    if (ext == ".desktop") {
+        if (fs::exists(p, ec) && parse_desktop_file(p, out)) {
+            out.id = abs_path;
+            return true;
+        }
+        out = DesktopApp{};
+        out.id = abs_path;
+        out.name = p.stem().string().empty() ? p.filename().string() : p.stem().string();
+        out.exec_cmd = shell_quote_exec_path(abs_path);
+        out.working_dir = p.parent_path().string();
+        out.icon_name = "application-x-desktop";
+        out.category = "Other";
+        return true;
+    }
+
+    out = DesktopApp{};
+    out.id = abs_path;
+    std::string wm_hint;
+    out.name = clean_executable_display_name(p.filename().string(), wm_hint);
+    out.wm_class = wm_hint;
+    out.exec_cmd = shell_quote_exec_path(abs_path);
+    out.working_dir = p.parent_path().string();
+    out.category = "Other";
+
+    const std::string pin_cache_dir = pin_icon_cache_dir_path();
+    const std::string key_hash = fnv1a_64_hex(abs_path);
+
+    // Optional cached metadata extracted passively from AppImage/sibling .desktop
+    {
+        std::ifstream min(pin_cache_dir + "/" + key_hash + ".meta");
+        std::string mline;
+        while (std::getline(min, mline)) {
+            const size_t eq = mline.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = trim(mline.substr(0, eq));
+            const std::string v = trim(mline.substr(eq + 1));
+            if (k == "name" && !v.empty()) {
+                out.name = v;
+            } else if (k == "wm_class" && !v.empty()) {
+                out.wm_class = v;
+            } else if (k == "terminal") {
+                const std::string vl = to_lower(v);
+                out.terminal = (vl == "1" || vl == "true");
+            }
+        }
+    }
+
+    // Icon resolution: (1) cached extracted PNG, (2) sibling icons, (3) theme lookup
+    const std::string cached_png = pin_cache_dir + "/" + key_hash + ".png";
+    if (fs::exists(cached_png, ec) && fs::is_regular_file(cached_png, ec)) {
+        out.icon_name = cached_png;
+        return true;
+    }
+
+    const fs::path parent_dir = p.parent_path();
+    const std::string raw_stem = p.stem().string();
+    if (!parent_dir.empty() && fs::exists(parent_dir, ec) && fs::is_directory(parent_dir, ec)) {
+        const std::array<fs::path, 7> sib_cands = {{
+            parent_dir / (raw_stem + ".png"),
+            !wm_hint.empty() ? (parent_dir / (wm_hint + ".png")) : fs::path{},
+            parent_dir / "icon.png",
+            parent_dir / "resources" / "icon.png",
+            parent_dir / ".DirIcon",
+            parent_dir / (raw_stem + ".svg"),
+            parent_dir / "icon.svg",
+        }};
+        for (const fs::path& cand : sib_cands) {
+            if (!cand.empty() && fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
+                out.icon_name = cand.string();
+                return true;
+            }
+        }
+    }
+
+    if (!out.wm_class.empty()) {
+        const std::string hit = registry.lookup_indexed_icon(out.wm_class);
+        if (!hit.empty()) {
+            out.icon_name = hit;
+            return true;
+        }
+    }
+    if (!raw_stem.empty()) {
+        const std::string hit = registry.lookup_indexed_icon(raw_stem);
+        if (!hit.empty()) {
+            out.icon_name = hit;
+            return true;
+        }
+    }
+    out.icon_name = "application-x-executable";
+    return true;
+}
+
 std::string taskbar_pins_config_path() {
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
     const char* home = std::getenv("HOME");
@@ -1648,12 +1926,21 @@ std::vector<DesktopApp> load_taskbar_pins(const AppRegistry& registry) {
             line.pop_back();
         }
         if (line.empty()) continue;
+        bool matched = false;
         for (const auto& app : registry.apps()) {
             if (app.id == line || app.name == line) {
                 if (!is_on_desktop(result, app.id)) {
                     result.push_back(app);
                 }
+                matched = true;
                 break;
+            }
+        }
+        if (!matched && line.front() == '/') {
+            DesktopApp direct_app;
+            if (build_direct_executable_app(line, registry, direct_app) &&
+                !is_on_desktop(result, direct_app.id)) {
+                result.push_back(std::move(direct_app));
             }
         }
     }

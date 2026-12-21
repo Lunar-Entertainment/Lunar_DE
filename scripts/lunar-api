@@ -1,0 +1,1660 @@
+#!/usr/bin/env python3
+"""Lunar DE Local Network Media & Audio HTTP + WebSocket API Server."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from typing import Any, Callable
+
+VERSION = "1.0.0"
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8765
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_HTTP_BODY_BYTES = 65536
+_MAX_WS_FRAME_BYTES = 65536
+
+VALID_MEDIA_ACTIONS = ("play_pause", "play", "pause", "next", "previous")
+_MPRIS_METHOD_MAP = {
+    "play_pause": "PlayPause",
+    "play": "Play",
+    "pause": "Pause",
+    "next": "Next",
+    "previous": "Previous",
+}
+_PLAYERCTL_ACTION_MAP = {
+    "play_pause": "play-pause",
+    "play": "play",
+    "pause": "pause",
+    "next": "next",
+    "previous": "previous",
+}
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "lunar-de"
+
+
+def default_config_path() -> Path:
+    env_cfg = os.environ.get("LUNAR_API_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    return config_dir() / "api.conf"
+
+
+def runtime_dir() -> Path:
+    for cand in (
+        os.environ.get("XDG_RUNTIME_DIR", "").strip(),
+        os.environ.get("LUNAR_LIVE_TMP_DIR", "").strip(),
+        f"/tmp/lunar-de-{os.getuid()}",
+    ):
+        if cand:
+            p = Path(cand)
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+                if os.access(p, os.W_OK):
+                    return p
+            except OSError:
+                continue
+    return Path("/tmp")
+
+
+def pid_file_path(port: int = DEFAULT_PORT) -> Path:
+    return runtime_dir() / f"lunar-api-{os.getuid()}-{port}.pid"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rp = stat_txt.rfind(")")
+        if rp != -1:
+            fields = stat_txt[rp + 1 :].lstrip().split(None, 1)
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _strip_quotes(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+
+def _parse_bool(val: str, default: bool = True) -> bool:
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def parse_config_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return values
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";") or line.startswith("["):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().lower()
+        val = _strip_quotes(v)
+        if key:
+            values[key] = val
+    return values
+
+
+def write_config_file(path: Path, token: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, enabled: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    content = (
+        "# Lunar DE Local Network Media & Audio API configuration\n"
+        "# Sourced both by lunar-api and optional systemd EnvironmentFile\n"
+        f"LUNAR_API_TOKEN={token}\n"
+        f"LUNAR_API_HOST={host}\n"
+        f"LUNAR_API_PORT={int(port)}\n"
+        f"LUNAR_API_ENABLED={'true' if enabled else 'false'}\n"
+    ).encode("utf-8")
+    for _ in range(16):
+        tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+                fh.flush()
+            os.replace(tmp_path, path)
+            return
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    raise OSError(f"Failed to write config file atomically: {path}")
+
+
+class TokenConfig:
+    """Thread-safe configuration and token resolver supporting env var + config file reload."""
+
+    def __init__(
+        self,
+        config_path: Path | None = None,
+        host_override: str | None = None,
+        port_override: int | None = None,
+        token_override: str | None = None,
+        auto_create_token: bool = True,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.config_path = config_path or default_config_path()
+        self._host_override = host_override
+        self._port_override = port_override
+        self._token_override = token_override
+        self._mtime_ns: int = -1
+
+        cfg = parse_config_file(self.config_path)
+        self.enabled = _parse_bool(
+            os.environ.get("LUNAR_API_ENABLED") or cfg.get("lunar_api_enabled") or cfg.get("enabled") or "true",
+            default=True,
+        )
+
+        raw_host = (
+            (host_override or "").strip()
+            or os.environ.get("LUNAR_API_HOST", "").strip()
+            or cfg.get("lunar_api_host", "").strip()
+            or cfg.get("host", "").strip()
+            or cfg.get("bind", "").strip()
+            or DEFAULT_HOST
+        )
+        self.host = raw_host
+
+        raw_port = (
+            str(port_override) if port_override and port_override > 0 else ""
+        ) or os.environ.get("LUNAR_API_PORT", "").strip() or cfg.get("lunar_api_port", "").strip() or cfg.get("port", "").strip()
+        self.port = DEFAULT_PORT
+        if raw_port:
+            try:
+                parsed_port = int(raw_port)
+                if not (1 <= parsed_port <= 65535):
+                    raise ValueError(f"Port out of range: {parsed_port}")
+                self.port = parsed_port
+            except ValueError as exc:
+                raise ValueError(f"Invalid Lunar API port '{raw_port}': {exc}") from exc
+
+        if token_override is not None:
+            tok = token_override.strip()
+            if not tok:
+                raise ValueError("Configured API token must not be empty")
+            self._env_token: str | None = tok
+            self._file_token: str = tok
+        elif "LUNAR_API_TOKEN" in os.environ:
+            tok = os.environ["LUNAR_API_TOKEN"].strip()
+            if not tok:
+                raise ValueError("LUNAR_API_TOKEN environment variable is set but empty; refusing to start unauthenticated")
+            self._env_token = tok
+            self._file_token = tok
+        else:
+            self._env_token = None
+            tok = (cfg.get("lunar_api_token") or cfg.get("token") or "").strip()
+            if not tok and auto_create_token:
+                tok = secrets.token_urlsafe(32)
+                write_config_file(self.config_path, tok, host=self.host, port=self.port, enabled=self.enabled)
+                print(f"[lunar-api] Generated API token in {self.config_path}", file=sys.stderr, flush=True)
+            self._file_token = tok
+            self._update_mtime_locked()
+
+    def _update_mtime_locked(self) -> None:
+        try:
+            self._mtime_ns = self.config_path.stat().st_mtime_ns
+        except OSError:
+            self._mtime_ns = -1
+
+    def get_token(self) -> str:
+        with self._lock:
+            if self._env_token is not None:
+                return self._env_token
+            try:
+                cur_mtime = self.config_path.stat().st_mtime_ns
+            except OSError:
+                cur_mtime = -1
+            if cur_mtime != self._mtime_ns:
+                cfg = parse_config_file(self.config_path)
+                cand = (cfg.get("lunar_api_token") or cfg.get("token") or "").strip()
+                if cand:
+                    self._file_token = cand
+                self._mtime_ns = cur_mtime
+            return self._file_token
+
+    def verify_token(self, presented: str) -> bool:
+        expected = self.get_token()
+        cand = (presented or "").strip()
+        if not expected or not cand:
+            return False
+        return secrets.compare_digest(cand.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _clean_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def _run_cmd(cmd: list[str], timeout: float = 1.2) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_clean_env(),
+            check=False,
+        )
+    except Exception:
+        return None
+
+
+def _normalize_status(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    if low == "playing":
+        return "playing"
+    if low == "paused":
+        return "paused"
+    return "stopped"
+
+
+def _empty_media() -> dict[str, str]:
+    return {
+        "title": "",
+        "artist": "",
+        "album": "",
+        "status": "stopped",
+        "source": "",
+    }
+
+
+def _dbus_to_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple)):
+        parts = [str(item).strip() for item in val if str(item).strip()]
+        return ", ".join(parts)
+    return str(val).strip()
+
+
+class MediaController:
+    """MPRIS2 D-Bus media controller with automatic playerctl fallback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._dbus_mod: Any = None
+        self._bus: Any = None
+        self._dbus_checked = False
+
+    def _ensure_bus_locked(self) -> Any:
+        if not self._dbus_checked:
+            self._dbus_checked = True
+            try:
+                import dbus  # type: ignore
+
+                self._dbus_mod = dbus
+            except Exception:
+                self._dbus_mod = None
+                return None
+        if self._dbus_mod is None:
+            return None
+        if self._bus is None:
+            try:
+                self._bus = self._dbus_mod.SessionBus(private=True)
+            except Exception:
+                self._bus = None
+        return self._bus
+
+    def _reset_bus_locked(self) -> None:
+        if self._bus is not None:
+            try:
+                self._bus.close()
+            except Exception:
+                pass
+        self._bus = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_bus_locked()
+
+    def _list_mpris_players_locked(self) -> list[tuple[str, dict[str, str]]]:
+        bus = self._ensure_bus_locked()
+        if bus is None:
+            return []
+        try:
+            names = [str(n) for n in bus.list_names() if str(n).startswith("org.mpris.MediaPlayer2.")]
+        except Exception:
+            self._reset_bus_locked()
+            return []
+
+        players: list[tuple[str, dict[str, str]]] = []
+        seen_owners: set[str] = set()
+        for bus_name in sorted(names):
+            try:
+                owner = str(bus.get_name_owner(bus_name))
+                if owner in seen_owners:
+                    continue
+                seen_owners.add(owner)
+                obj = bus.get_object(bus_name, "/org/mpris/MediaPlayer2")
+                props = self._dbus_mod.Interface(obj, "org.freedesktop.DBus.Properties")
+                player_props = props.GetAll("org.mpris.MediaPlayer2.Player", timeout=1.0)
+                root_identity = ""
+                try:
+                    root_identity = str(props.Get("org.mpris.MediaPlayer2", "Identity", timeout=0.8) or "").strip()
+                except Exception:
+                    pass
+                fallback_source = bus_name[len("org.mpris.MediaPlayer2.") :].split(".instance", 1)[0]
+                source = root_identity or fallback_source
+                md = player_props.get("Metadata") or {}
+                if not isinstance(md, dict):
+                    md = {}
+                info = {
+                    "title": _dbus_to_str(md.get("xesam:title")),
+                    "artist": _dbus_to_str(md.get("xesam:artist")),
+                    "album": _dbus_to_str(md.get("xesam:album")),
+                    "status": _normalize_status(str(player_props.get("PlaybackStatus") or "")),
+                    "source": source,
+                }
+                players.append((bus_name, info))
+            except Exception:
+                continue
+        return players
+
+    @staticmethod
+    def _pick_best_player(players: list[tuple[str, dict[str, str]]]) -> tuple[str, dict[str, str]] | None:
+        if not players:
+            return None
+
+        def score(item: tuple[str, dict[str, str]]) -> tuple[int, int, str]:
+            bus_name, info = item
+            st = info["status"]
+            st_prio = 0 if st == "playing" else (1 if st == "paused" else 2)
+            has_meta = 0 if (info["title"] or info["artist"]) else 1
+            return (st_prio, has_meta, bus_name)
+
+        return min(players, key=score)
+
+    def _get_state_playerctl(self) -> tuple[str, dict[str, str]] | None:
+        if not shutil.which("playerctl"):
+            return None
+        res = _run_cmd(
+            [
+                "playerctl",
+                "-a",
+                "metadata",
+                "--format",
+                "{{playerInstance}}\x1f{{playerName}}\x1f{{status}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}",
+            ],
+            timeout=1.2,
+        )
+        if res is None or res.returncode != 0 or not res.stdout.strip():
+            return None
+        candidates: list[tuple[str, dict[str, str]]] = []
+        for raw_line in res.stdout.splitlines():
+            parts = raw_line.split("\x1f")
+            if len(parts) < 6:
+                continue
+            inst, pname, st, title, artist, album = [p.strip() for p in parts[:6]]
+            candidates.append(
+                (
+                    inst or pname,
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "album": album,
+                        "status": _normalize_status(st),
+                        "source": pname or inst,
+                    },
+                )
+            )
+        return self._pick_best_player(candidates)
+
+    def get_state(self) -> dict[str, str]:
+        with self._lock:
+            players = self._list_mpris_players_locked()
+            best = self._pick_best_player(players)
+            if best is not None:
+                return dict(best[1])
+        ctl_best = self._get_state_playerctl()
+        if ctl_best is not None:
+            return dict(ctl_best[1])
+        return _empty_media()
+
+    def control(self, action: str) -> dict[str, str]:
+        if action not in VALID_MEDIA_ACTIONS:
+            raise ValueError(f"Unsupported media action: {action}")
+
+        prev_state = self.get_state()
+        dispatched = False
+        dbus_method = _MPRIS_METHOD_MAP[action]
+
+        with self._lock:
+            players = self._list_mpris_players_locked()
+            best = self._pick_best_player(players)
+            if best is not None:
+                bus_name = best[0]
+                bus = self._ensure_bus_locked()
+                if bus is not None:
+                    try:
+                        obj = bus.get_object(bus_name, "/org/mpris/MediaPlayer2")
+                        iface = self._dbus_mod.Interface(obj, "org.mpris.MediaPlayer2.Player")
+                        getattr(iface, dbus_method)(timeout=1.5)
+                        dispatched = True
+                    except Exception:
+                        dispatched = False
+
+        if not dispatched and shutil.which("playerctl"):
+            ctl_arg = _PLAYERCTL_ACTION_MAP[action]
+            ctl_best = self._get_state_playerctl()
+            cmd = ["playerctl"]
+            if ctl_best is not None and ctl_best[0]:
+                cmd.extend(["-p", ctl_best[0]])
+            cmd.append(ctl_arg)
+            res = _run_cmd(cmd, timeout=1.5)
+            dispatched = res is not None and res.returncode == 0
+
+        if not dispatched:
+            return self.get_state()
+
+        # Players like Chromium/Spotify often update PropertiesChanged asynchronously ~20-120ms after D-Bus call returns.
+        expects_change = not (
+            (action == "play" and prev_state["status"] == "playing")
+            or (action == "pause" and prev_state["status"] in ("paused", "stopped"))
+            or prev_state["source"] == ""
+        )
+        if expects_change:
+            deadline = time.monotonic() + 0.30
+            while time.monotonic() < deadline:
+                time.sleep(0.03)
+                cur = self.get_state()
+                if cur != prev_state:
+                    return cur
+        else:
+            time.sleep(0.03)
+        return self.get_state()
+
+
+class AudioController:
+    """PipeWire / PulseAudio sink volume & mute controller via pactl with wpctl fallback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_state: dict[str, Any] = {"volume": 0, "muted": False}
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            if shutil.which("pactl"):
+                v_res = _run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], timeout=1.0)
+                m_res = _run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], timeout=1.0)
+                vol: int | None = None
+                muted: bool | None = None
+                if v_res is not None and v_res.returncode == 0:
+                    pcts = [int(m) for m in re.findall(r"(\d+)%", v_res.stdout)]
+                    if pcts:
+                        vol = max(0, min(100, int(round(sum(pcts) / len(pcts)))))
+                if m_res is not None and m_res.returncode == 0:
+                    muted = "yes" in m_res.stdout.lower()
+                if vol is not None and muted is not None:
+                    self._last_state = {"volume": vol, "muted": muted}
+                    return dict(self._last_state)
+
+            if shutil.which("wpctl"):
+                w_res = _run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=1.0)
+                if w_res is not None and w_res.returncode == 0:
+                    m_vol = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", w_res.stdout)
+                    if m_vol:
+                        vol = max(0, min(100, int(round(float(m_vol.group(1)) * 100.0))))
+                        muted = "[MUTED]" in w_res.stdout.upper()
+                        self._last_state = {"volume": vol, "muted": muted}
+                        return dict(self._last_state)
+
+            return dict(self._last_state)
+
+    def set_audio(self, volume: int | None = None, muted: bool | None = None) -> dict[str, Any]:
+        with self._lock:
+            if shutil.which("pactl"):
+                if muted is not None:
+                    _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0"], timeout=1.0)
+                if volume is not None:
+                    clamped = max(0, min(100, int(volume)))
+                    _run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{clamped}%"], timeout=1.0)
+            elif shutil.which("wpctl"):
+                if muted is not None:
+                    _run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"], timeout=1.0)
+                if volume is not None:
+                    clamped = max(0, min(100, int(volume)))
+                    _run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{clamped / 100.0:.2f}"], timeout=1.0)
+            else:
+                raise RuntimeError("Neither pactl nor wpctl is available to control audio")
+        return self.get_state()
+
+
+class WebSocketClient:
+    """Thread-safe RFC 6455 WebSocket client connection wrapper."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self._send_lock = threading.Lock()
+        self.closed = False
+
+    def send_frame(self, opcode: int, payload: bytes) -> None:
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        n = len(payload)
+        if n < 126:
+            hdr.append(n)
+        elif n < 65536:
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", n))
+        frame = bytes(hdr) + payload
+        with self._send_lock:
+            if self.closed:
+                raise OSError("WebSocket client closed")
+            self.sock.sendall(frame)
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self.send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def close(self, send_close_frame: bool = False) -> None:
+        with self._send_lock:
+            if self.closed:
+                return
+            self.closed = True
+            if send_close_frame:
+                try:
+                    self.sock.sendall(b"\x88\x00")
+                except OSError:
+                    pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+def _ws_read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_message(sock: socket.socket) -> tuple[int, bytes]:
+    """Read a complete WebSocket frame (or fragmented message)."""
+    assembled = bytearray()
+    first_opcode = -1
+    while True:
+        hdr = _ws_read_exact(sock, 2)
+        b1, b2 = hdr[0], hdr[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _ws_read_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _ws_read_exact(sock, 8))[0]
+        if length > _MAX_WS_FRAME_BYTES:
+            raise ValueError("WebSocket frame too large")
+        mask_key = _ws_read_exact(sock, 4) if masked else b""
+        payload = _ws_read_exact(sock, length) if length else b""
+        if masked and payload:
+            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+        # Control frames (ping/pong/close) may appear between fragments per RFC 6455.
+        if opcode >= 0x8:
+            return opcode, payload
+
+        if first_opcode == -1:
+            if opcode == 0x0:
+                raise ValueError("Unexpected continuation frame")
+            first_opcode = opcode
+        elif opcode != 0x0:
+            raise ValueError("Expected continuation frame")
+
+        if len(assembled) + len(payload) > _MAX_WS_FRAME_BYTES:
+            raise ValueError("WebSocket message too large")
+        assembled.extend(payload)
+        if fin:
+            return first_opcode, bytes(assembled)
+
+
+def validate_media_payload(body: dict[str, Any]) -> str:
+    if not isinstance(body, dict):
+        raise ValueError("Request body must be a JSON object")
+    raw_action = body.get("action")
+    if not isinstance(raw_action, str) or not raw_action.strip():
+        raise ValueError(f"Missing 'action' (expected one of: {', '.join(VALID_MEDIA_ACTIONS)})")
+    action = raw_action.strip()
+    if action not in VALID_MEDIA_ACTIONS:
+        raise ValueError(f"Invalid action '{action}' (expected one of: {', '.join(VALID_MEDIA_ACTIONS)})")
+    return action
+
+
+def validate_audio_payload(body: dict[str, Any]) -> tuple[int | None, bool | None]:
+    if not isinstance(body, dict):
+        raise ValueError("Request body must be a JSON object")
+    has_vol = "volume" in body and body["volume"] is not None
+    has_muted = "muted" in body and body["muted"] is not None
+    if not has_vol and not has_muted:
+        raise ValueError("Provide at least one of 'volume' (0-100) or 'muted' (boolean)")
+
+    vol_out: int | None = None
+    if has_vol:
+        raw_vol = body["volume"]
+        if isinstance(raw_vol, bool) or not isinstance(raw_vol, (int, float)):
+            raise ValueError("'volume' must be an integer between 0 and 100")
+        if not math.isfinite(float(raw_vol)) or raw_vol < 0 or raw_vol > 100:
+            raise ValueError("'volume' must be between 0 and 100")
+        vol_out = int(round(float(raw_vol)))
+
+    muted_out: bool | None = None
+    if has_muted:
+        raw_muted = body["muted"]
+        if not isinstance(raw_muted, bool):
+            raise ValueError("'muted' must be a boolean")
+        muted_out = raw_muted
+
+    return vol_out, muted_out
+
+
+class LunarApiEngine:
+    """Thread-safe coordinator for state reads, media/audio commands, and live WS broadcasts."""
+
+    def __init__(
+        self,
+        media: MediaController | None = None,
+        audio: AudioController | None = None,
+        enable_watchers: bool = True,
+    ) -> None:
+        self.media = media or MediaController()
+        self.audio = audio or AudioController()
+        self._enable_watchers = enable_watchers
+
+        self._state_lock = threading.Lock()
+        self._last_state: dict[str, Any] = self._read_raw_state()
+
+        self._clients_lock = threading.Lock()
+        self._ws_clients: set[WebSocketClient] = set()
+
+        self._stop_event = threading.Event()
+        self._refresh_event = threading.Event()
+        self._watchers: list[threading.Thread] = []
+        self._pactl_proc: subprocess.Popen[str] | None = None
+        self._glib_loop: Any = None
+
+    def _read_raw_state(self) -> dict[str, Any]:
+        return {
+            "media": self.media.get_state(),
+            "audio": self.audio.get_state(),
+        }
+
+    def get_state(self) -> dict[str, Any]:
+        state = self._read_raw_state()
+        self._publish_if_changed(state)
+        return state
+
+    def apply_media(self, action: str) -> tuple[dict[str, Any], bool]:
+        validate_media_payload({"action": action})
+        self.media.control(action)
+        state = self._read_raw_state()
+        changed = self._publish_if_changed(state)
+        return state, changed
+
+    def apply_audio(self, volume: int | None = None, muted: bool | None = None) -> tuple[dict[str, Any], bool]:
+        self.audio.set_audio(volume=volume, muted=muted)
+        state = self._read_raw_state()
+        changed = self._publish_if_changed(state)
+        return state, changed
+
+    def _publish_if_changed(self, state: dict[str, Any]) -> bool:
+        with self._state_lock:
+            if state == self._last_state:
+                return False
+            self._last_state = state
+        self.broadcast_state(state)
+        return True
+
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    def register_ws_client(self, client: WebSocketClient) -> None:
+        with self._clients_lock:
+            self._ws_clients.add(client)
+
+    def unregister_ws_client(self, client: WebSocketClient) -> None:
+        with self._clients_lock:
+            self._ws_clients.discard(client)
+        client.close()
+
+    def client_count(self) -> int:
+        with self._clients_lock:
+            return len(self._ws_clients)
+
+    def broadcast_state(self, state: dict[str, Any]) -> None:
+        with self._clients_lock:
+            clients = list(self._ws_clients)
+        if not clients:
+            return
+        dead: list[WebSocketClient] = []
+        for client in clients:
+            try:
+                client.send_json(state)
+            except Exception:
+                dead.append(client)
+        if dead:
+            with self._clients_lock:
+                for client in dead:
+                    self._ws_clients.discard(client)
+            for client in dead:
+                client.close()
+
+    def trigger_refresh(self) -> None:
+        self._refresh_event.set()
+
+    def start(self) -> None:
+        if self._watchers:
+            return
+        t_reconcile = threading.Thread(target=self._reconcile_loop, name="lunar-api-reconcile", daemon=True)
+        t_reconcile.start()
+        self._watchers.append(t_reconcile)
+
+        if self._enable_watchers:
+            t_dbus = threading.Thread(target=self._mpris_signal_loop, name="lunar-api-mpris", daemon=True)
+            t_audio = threading.Thread(target=self._pactl_subscribe_loop, name="lunar-api-audio", daemon=True)
+            t_dbus.start()
+            t_audio.start()
+            self._watchers.extend([t_dbus, t_audio])
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._refresh_event.set()
+        if self._glib_loop is not None:
+            try:
+                self._glib_loop.quit()
+            except Exception:
+                pass
+        proc = self._pactl_proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        with self._clients_lock:
+            clients = list(self._ws_clients)
+            self._ws_clients.clear()
+        for client in clients:
+            client.close(send_close_frame=True)
+        close_fn = getattr(self.media, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def _reconcile_loop(self) -> None:
+        while not self._stop_event.is_set():
+            interval = 1.25 if self.client_count() > 0 else 4.0
+            woke = self._refresh_event.wait(timeout=interval)
+            if self._stop_event.is_set():
+                break
+            if woke:
+                self._refresh_event.clear()
+                # Brief coalesce window for multi-signal bursts (e.g., title + PlaybackStatus emitted back-to-back)
+                time.sleep(0.02)
+                self._refresh_event.clear()
+            try:
+                state = self._read_raw_state()
+                self._publish_if_changed(state)
+            except Exception:
+                pass
+
+    def _mpris_signal_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                import dbus  # type: ignore
+                from dbus.mainloop.glib import DBusGMainLoop  # type: ignore
+                from gi.repository import GLib  # type: ignore
+
+                ml = DBusGMainLoop()
+                bus = dbus.SessionBus(mainloop=ml, private=True)
+
+                def _on_props_changed(*_args: Any, **_kwargs: Any) -> None:
+                    self._refresh_event.set()
+
+                def _on_name_owner(name: Any, _old: Any, _new: Any) -> None:
+                    if str(name).startswith("org.mpris.MediaPlayer2."):
+                        self._refresh_event.set()
+
+                bus.add_signal_receiver(
+                    _on_props_changed,
+                    dbus_interface="org.freedesktop.DBus.Properties",
+                    signal_name="PropertiesChanged",
+                    path="/org/mpris/MediaPlayer2",
+                )
+                bus.add_signal_receiver(
+                    _on_name_owner,
+                    dbus_interface="org.freedesktop.DBus",
+                    signal_name="NameOwnerChanged",
+                )
+                loop = GLib.MainLoop()
+                self._glib_loop = loop
+                loop.run()
+                self._glib_loop = None
+                try:
+                    bus.close()
+                except Exception:
+                    pass
+            except Exception:
+                self._glib_loop = None
+                if self._stop_event.wait(2.0):
+                    break
+
+    def _pactl_subscribe_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not shutil.which("pactl"):
+                if self._stop_event.wait(2.0):
+                    break
+                continue
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=_clean_env(),
+                )
+                self._pactl_proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+                    low = line.lower()
+                    if " on sink " in low or " on server " in low:
+                        self._refresh_event.set()
+            except Exception:
+                pass
+            finally:
+                self._pactl_proc = None
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+            if not self._stop_event.is_set():
+                self._stop_event.wait(1.0)
+
+
+def handle_ws_command(engine: LunarApiEngine, msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Process an incoming WebSocket command frame. Returns payload to send only to sender, or None if broadcast handled it."""
+    mtype = str(msg.get("type", "")).strip().lower()
+    if mtype == "ping":
+        return {"type": "pong"}
+    if mtype in ("state", "get_state"):
+        return engine.get_state()
+
+    if mtype == "media" or (not mtype and ("action" in msg or isinstance(msg.get("media"), dict))):
+        payload = msg.get("data") if isinstance(msg.get("data"), dict) else (msg.get("media") if isinstance(msg.get("media"), dict) else msg)
+        action = validate_media_payload(payload)
+        state, changed = engine.apply_media(action)
+        return None if changed else state
+
+    if mtype == "audio" or (not mtype and ("volume" in msg or "muted" in msg or isinstance(msg.get("audio"), dict))):
+        payload = msg.get("data") if isinstance(msg.get("data"), dict) else (msg.get("audio") if isinstance(msg.get("audio"), dict) else msg)
+        vol, muted = validate_audio_payload(payload)
+        state, changed = engine.apply_audio(volume=vol, muted=muted)
+        return None if changed else state
+
+    raise ValueError(f"Unsupported WebSocket command: {mtype or json.dumps(msg)}")
+
+
+class ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_server(
+    cfg: TokenConfig,
+    engine: LunarApiEngine,
+    bind_host: str | None = None,
+    bind_port: int | None = None,
+) -> ReuseThreadingHTTPServer:
+    host = bind_host if bind_host is not None else cfg.host
+    port = bind_port if bind_port is not None else cfg.port
+
+    class LunarApiHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            self.request.settimeout(15.0)
+            super().setup()
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def _send_json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_cors_headers()
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.send_header("Connection", "close" if self.close_connection else "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError):
+                self.close_connection = True
+
+        def _extract_bearer_header(self) -> str:
+            auth = self.headers.get("Authorization", "").strip()
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ""
+
+        def _check_auth(self, allow_query_token: bool = False) -> bool:
+            tok = self._extract_bearer_header()
+            if not tok and allow_query_token:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                tok = ((qs.get("token") or [""])[0]).strip()
+            return cfg.verify_token(tok)
+
+        def _send_unauthorized(self) -> None:
+            self._send_json(
+                401,
+                {"error": "unauthorized", "message": "Missing or invalid Bearer token"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, str, str] | None]:
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None or raw_cl.strip() == "":
+                return {}, None
+            try:
+                length = int(raw_cl)
+            except ValueError:
+                self.close_connection = True
+                return None, (400, "invalid_content_length", "Invalid Content-Length header")
+            if length < 0:
+                self.close_connection = True
+                return None, (400, "invalid_content_length", "Negative Content-Length header")
+            if length > _MAX_HTTP_BODY_BYTES:
+                self.close_connection = True
+                return None, (413, "payload_too_large", "Request body exceeds 64 KiB limit")
+            if length == 0:
+                return {}, None
+            raw = self.rfile.read(length)
+            if len(raw) < length:
+                self.close_connection = True
+                return None, (400, "incomplete_body", "Incomplete request body")
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                return None, (400, "invalid_json", f"Malformed JSON body: {exc}")
+            if not isinstance(parsed, dict):
+                return None, (400, "invalid_json", "JSON body must be an object")
+            return parsed, None
+
+        def _is_ws_upgrade(self) -> bool:
+            upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+            conn_tokens = {
+                tok.strip().lower()
+                for tok in (self.headers.get("Connection") or "").split(",")
+                if tok.strip()
+            }
+            return upgrade == "websocket" and "upgrade" in conn_tokens
+
+        def _handle_websocket(self) -> None:
+            ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+            if not ws_key:
+                self._send_json(400, {"error": "missing_ws_key", "message": "Missing Sec-WebSocket-Key header"})
+                return
+            accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("ascii")
+            self.wfile.write(handshake)
+            self.wfile.flush()
+            self.close_connection = True
+
+            sock: socket.socket = self.request
+            sock.settimeout(15.0)
+            client = WebSocketClient(sock)
+            engine.register_ws_client(client)
+            try:
+                # Push initial state snapshot immediately upon connect
+                client.send_json(engine.get_state())
+                while not engine.is_stopped():
+                    try:
+                        opcode, payload = _ws_recv_message(sock)
+                    except socket.timeout:
+                        try:
+                            client.send_frame(0x9, b"ping")
+                        except OSError:
+                            break
+                        continue
+                    except (EOFError, OSError, ValueError):
+                        break
+
+                    if opcode == 0x8:  # Close
+                        break
+                    if opcode == 0x9:  # Ping
+                        try:
+                            client.send_frame(0xA, payload)
+                        except OSError:
+                            break
+                        continue
+                    if opcode == 0xA:  # Pong
+                        continue
+                    if opcode != 0x1:  # Text frames only
+                        continue
+
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                        if not isinstance(msg, dict):
+                            raise ValueError("WebSocket message must be a JSON object")
+                        reply = handle_ws_command(engine, msg)
+                        if reply is not None:
+                            client.send_json(reply)
+                    except ValueError as exc:
+                        try:
+                            client.send_json({"error": "invalid_request", "message": str(exc)})
+                        except OSError:
+                            break
+                    except Exception as exc:
+                        try:
+                            client.send_json({"error": "internal_error", "message": str(exc)})
+                        except OSError:
+                            break
+            finally:
+                engine.unregister_ws_client(client)
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self._send_cors_headers()
+            self.send_header("Connection", "close" if self.close_connection else "keep-alive")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+
+            if path == "/ws":
+                if not self._check_auth(allow_query_token=True):
+                    self._send_unauthorized()
+                    return
+                if not self._is_ws_upgrade():
+                    self._send_json(426, {"error": "upgrade_required", "message": "WebSocket upgrade required"})
+                    return
+                self._handle_websocket()
+                return
+
+            if path == "/api/health":
+                self._send_json(200, {"status": "ok"})
+                return
+
+            if path.startswith("/api/"):
+                if not self._check_auth(allow_query_token=False):
+                    self._send_unauthorized()
+                    return
+                if path == "/api/state":
+                    self._send_json(200, engine.get_state())
+                    return
+                self._send_json(404, {"error": "not_found", "message": f"Unknown endpoint: {path}"})
+                return
+
+            self._send_json(404, {"error": "not_found", "message": f"Unknown endpoint: {path}"})
+
+        def do_POST(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+
+            if path.startswith("/api/"):
+                if not self._check_auth(allow_query_token=False):
+                    self._send_unauthorized()
+                    return
+                body, err = self._read_json_body()
+                if err is not None:
+                    code, err_code, msg = err
+                    self._send_json(code, {"error": err_code, "message": msg})
+                    return
+                assert body is not None
+
+                if path == "/api/media":
+                    try:
+                        action = validate_media_payload(body)
+                        state, _changed = engine.apply_media(action)
+                        self._send_json(200, state)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": "invalid_request", "message": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": "media_error", "message": str(exc)})
+                    return
+
+                if path == "/api/audio":
+                    try:
+                        vol, muted = validate_audio_payload(body)
+                        state, _changed = engine.apply_audio(volume=vol, muted=muted)
+                        self._send_json(200, state)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": "invalid_request", "message": str(exc)})
+                    except Exception as exc:
+                        self._send_json(500, {"error": "audio_error", "message": str(exc)})
+                    return
+
+                self._send_json(404, {"error": "not_found", "message": f"Unknown endpoint: {path}"})
+                return
+
+            self._send_json(404, {"error": "not_found", "message": f"Unknown endpoint: {path}"})
+
+    server = ReuseThreadingHTTPServer((host, port), LunarApiHandler)
+    server.timeout = 0.5
+    return server
+
+
+def get_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def build_openapi_schema(port: int = DEFAULT_PORT) -> dict[str, Any]:
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Lunar DE Media & Audio LAN API",
+            "version": VERSION,
+            "description": "Lightweight local-network HTTP + WebSocket API for viewing and controlling desktop MPRIS2 media playback and PipeWire/PulseAudio volume in Lunar DE.",
+        },
+        "servers": [{"url": f"http://{{host}}:{port}", "variables": {"host": {"default": "localhost"}}}],
+        "security": [{"bearerAuth": []}],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {"type": "http", "scheme": "bearer"},
+            },
+            "schemas": {
+                "HealthResponse": {
+                    "type": "object",
+                    "required": ["status"],
+                    "properties": {"status": {"type": "string", "enum": ["ok"]}},
+                },
+                "MediaState": {
+                    "type": "object",
+                    "required": ["title", "artist", "album", "status", "source"],
+                    "properties": {
+                        "title": {"type": "string"},
+                        "artist": {"type": "string"},
+                        "album": {"type": "string"},
+                        "status": {"type": "string", "enum": ["playing", "paused", "stopped"]},
+                        "source": {"type": "string"},
+                    },
+                },
+                "AudioState": {
+                    "type": "object",
+                    "required": ["volume", "muted"],
+                    "properties": {
+                        "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                        "muted": {"type": "boolean"},
+                    },
+                },
+                "DesktopState": {
+                    "type": "object",
+                    "required": ["media", "audio"],
+                    "properties": {
+                        "media": {"$ref": "#/components/schemas/MediaState"},
+                        "audio": {"$ref": "#/components/schemas/AudioState"},
+                    },
+                },
+                "MediaCommand": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["play_pause", "play", "pause", "next", "previous"],
+                        }
+                    },
+                },
+                "AudioCommand": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "properties": {
+                        "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                        "muted": {"type": "boolean"},
+                    },
+                },
+                "ErrorResponse": {
+                    "type": "object",
+                    "required": ["error", "message"],
+                    "properties": {
+                        "error": {"type": "string"},
+                        "message": {"type": "string"},
+                    },
+                },
+            },
+        },
+        "paths": {
+            "/api/health": {
+                "get": {
+                    "summary": "Public health check (no auth required)",
+                    "security": [],
+                    "responses": {
+                        "200": {
+                            "description": "Server healthy",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthResponse"}}},
+                        },
+                    },
+                }
+            },
+            "/api/state": {
+                "get": {
+                    "summary": "Get current media and audio state",
+                    "responses": {
+                        "200": {
+                            "description": "Current desktop media and audio state",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DesktopState"}}},
+                        },
+                        "401": {"description": "Unauthorized"},
+                    },
+                }
+            },
+            "/api/media": {
+                "post": {
+                    "summary": "Control MPRIS2 media playback",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MediaCommand"}}},
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Updated desktop state",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DesktopState"}}},
+                        },
+                        "400": {"description": "Invalid request"},
+                        "401": {"description": "Unauthorized"},
+                    },
+                }
+            },
+            "/api/audio": {
+                "post": {
+                    "summary": "Set audio volume and/or mute state",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AudioCommand"}}},
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Updated desktop state",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DesktopState"}}},
+                        },
+                        "400": {"description": "Invalid request"},
+                        "401": {"description": "Unauthorized"},
+                    },
+                }
+            },
+        },
+    }
+
+
+def _read_proc_env(pid: int) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return env
+    for item in raw.split(b"\x00"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", errors="ignore")] = v.decode("utf-8", errors="ignore")
+    return env
+
+
+def _is_lunar_api_daemon_argv(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    if exe == "lunar-api":
+        rest = argv[1:]
+    elif exe.startswith("python") and len(argv) >= 2 and os.path.basename(argv[1]) == "lunar-api":
+        rest = argv[2:]
+    else:
+        return False
+
+    subcmd = ""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("--config", "--host", "--port"):
+            i += 2
+            continue
+        if tok.startswith(("--config=", "--host=", "--port=")) or tok.startswith("-"):
+            i += 1
+            continue
+        subcmd = tok
+        break
+    return subcmd in ("", "daemon", "autostart")
+
+
+def _find_running_pids(target_port: int | None = None) -> list[int]:
+    my_pid = os.getpid()
+    my_uid = os.getuid()
+    found: set[int] = set()
+    if target_port is not None:
+        pf = pid_file_path(target_port)
+        if pf.is_file():
+            try:
+                pid = int(pf.read_text(encoding="utf-8").strip())
+                if pid > 1 and pid != my_pid and _is_pid_alive(pid):
+                    found.add(pid)
+            except Exception:
+                pass
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid or not _is_pid_alive(pid):
+                continue
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != my_uid:
+                    continue
+                raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+                argv = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+                if not _is_lunar_api_daemon_argv(argv):
+                    continue
+                if target_port is not None:
+                    proc_port: int | None = None
+                    for idx, tok in enumerate(argv):
+                        if tok == "--port" and idx + 1 < len(argv):
+                            try:
+                                proc_port = int(argv[idx + 1])
+                            except ValueError:
+                                pass
+                            break
+                        if tok.startswith("--port="):
+                            try:
+                                proc_port = int(tok.split("=", 1)[1])
+                            except ValueError:
+                                pass
+                            break
+                    if proc_port is None:
+                        penv = _read_proc_env(pid)
+                        raw_ep = (penv.get("LUNAR_API_PORT") or "").strip()
+                        if raw_ep.isdigit():
+                            proc_port = int(raw_ep)
+                    if proc_port is None:
+                        proc_port = DEFAULT_PORT
+                    if proc_port != target_port:
+                        continue
+                found.add(pid)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return sorted(found)
+
+
+def _stop_daemon(port: int) -> None:
+    pids = _find_running_pids(port)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 2.0
+    while pids and time.monotonic() < deadline:
+        if not any(_is_pid_alive(pid) for pid in pids):
+            break
+        time.sleep(0.05)
+    for pid in pids:
+        if _is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    pid_file_path(port).unlink(missing_ok=True)
+
+
+def run_daemon(cfg: TokenConfig) -> int:
+    engine = LunarApiEngine(enable_watchers=True)
+    server = create_server(cfg, engine)
+    pf = pid_file_path(cfg.port)
+    try:
+        pf.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+    stop_once = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        if not stop_once.is_set():
+            stop_once.set()
+            engine.stop()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    engine.start()
+    print(
+        f"[lunar-api] Listening on http://{cfg.host}:{cfg.port} (LAN: http://{get_lan_ip()}:{cfg.port})",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        engine.stop()
+        server.server_close()
+        try:
+            if pf.is_file() and pf.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lunar DE Media & Volume LAN HTTP + WebSocket API server")
+    parser.add_argument("--config", default="", help="Path to config file (default: ~/.config/lunar-de/api.conf)")
+    parser.add_argument("--host", default="", help="Bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=0, help="Bind port (default: 8765)")
+
+    sub = parser.add_subparsers(dest="cmd")
+
+    for sub_name, sub_help in (
+        ("daemon", "Run API server in foreground (default)"),
+        ("autostart", "Run API server in foreground if enabled and not already running"),
+        ("start", "Start API server in background"),
+        ("stop", "Stop background API server"),
+        ("restart", "Restart background API server"),
+    ):
+        sp = sub.add_parser(sub_name, help=sub_help)
+        sp.add_argument("--config", dest="sub_config", default="")
+        sp.add_argument("--host", dest="sub_host", default="")
+        sp.add_argument("--port", dest="sub_port", type=int, default=0)
+
+    p_stat = sub.add_parser("status", help="Show server status")
+    p_stat.add_argument("--config", dest="sub_config", default="")
+    p_stat.add_argument("--port", dest="sub_port", type=int, default=0)
+    p_stat.add_argument("--json", action="store_true")
+
+    p_tok = sub.add_parser("token", help="Show or rotate the configured Bearer token")
+    p_tok.add_argument("--config", dest="sub_config", default="")
+    p_tok.add_argument("--rotate", action="store_true", help="Generate and persist a new random token")
+
+    p_sch = sub.add_parser("schema", help="Print the OpenAPI 3.1 JSON schema")
+    p_sch.add_argument("--port", dest="sub_port", type=int, default=0)
+
+    args = parser.parse_args(argv)
+    raw_cfg = (getattr(args, "sub_config", "") or args.config or "").strip()
+    cfg_path = Path(raw_cfg).expanduser() if raw_cfg else default_config_path()
+    host_override = (getattr(args, "sub_host", "") or args.host or "").strip() or None
+    port_override = getattr(args, "sub_port", 0) or args.port or None
+
+    cmd = args.cmd or "daemon"
+
+    if cmd == "schema":
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=False)
+        print(json.dumps(build_openapi_schema(cfg.port), indent=2))
+        return 0
+
+    if cmd == "token":
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=True)
+        if getattr(args, "rotate", False):
+            if "LUNAR_API_TOKEN" in os.environ:
+                print("Warning: LUNAR_API_TOKEN is set in environment and overrides api.conf", file=sys.stderr)
+            new_tok = secrets.token_urlsafe(32)
+            write_config_file(cfg.config_path, new_tok, host=cfg.host, port=cfg.port, enabled=cfg.enabled)
+            print(new_tok)
+        else:
+            print(cfg.get_token())
+        return 0
+
+    if cmd == "stop":
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=False)
+        _stop_daemon(cfg.port)
+        print("lunar-api stopped")
+        return 0
+
+    if cmd == "status":
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=False)
+        pids = _find_running_pids(cfg.port)
+        out = {
+            "running": bool(pids),
+            "pid": pids[0] if pids else 0,
+            "host": cfg.host,
+            "port": cfg.port,
+            "lan_ip": get_lan_ip(),
+            "config_path": str(cfg.config_path),
+            "token_configured": bool(cfg.get_token()),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out))
+        else:
+            print(f"running={out['running']} pid={out['pid']} url=http://{out['lan_ip']}:{out['port']}")
+        return 0
+
+    if cmd in ("start", "restart"):
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=True)
+        if cmd == "restart":
+            _stop_daemon(cfg.port)
+        pids = _find_running_pids(cfg.port)
+        if pids:
+            print(f"lunar-api already running (pid {pids[0]}, port {cfg.port})")
+            return 0
+        launch_cmd = [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg.config_path), "--host", cfg.host, "--port", str(cfg.port), "daemon"]
+        log_path = runtime_dir() / f"lunar-api-{os.getuid()}.log"
+        with open(log_path, "ab") as lf:
+            proc = subprocess.Popen(
+                launch_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        print(f"lunar-api started (pid {proc.pid}, http://{cfg.host}:{cfg.port})")
+        return 0
+
+    if cmd == "autostart":
+        cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=True)
+        if not cfg.enabled:
+            print("[lunar-api] Disabled via LUNAR_API_ENABLED=false; skipping autostart.", file=sys.stderr)
+            return 0
+        pids = _find_running_pids(cfg.port)
+        if pids:
+            print(f"[lunar-api] Already running (pid {pids[0]}, port {cfg.port}); skipping autostart.", file=sys.stderr)
+            return 0
+        return run_daemon(cfg)
+
+    # daemon (default)
+    cfg = TokenConfig(config_path=cfg_path, host_override=host_override, port_override=port_override, auto_create_token=True)
+    return run_daemon(cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.2.2}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.2.5}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -46,6 +46,8 @@ mkdir -p \
     "${STAGE_DIR}/usr/share/lunar-de/assets/live-wallpapers" \
     "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin" \
     "${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps" \
+    "${STAGE_DIR}/usr/share/nautilus-python/extensions" \
+    "${STAGE_DIR}/usr/lib/systemd/user" \
     "${STAGE_DIR}/etc/systemd/system"
 
 install -m 0755 "${BUILD_DIR}/lunar-wm" "${STAGE_DIR}/usr/bin/lunar-wm"
@@ -65,6 +67,7 @@ install -m 0755 "${ROOT_DIR}/scripts/lunar-live-wallpaper" "${STAGE_DIR}/usr/bin
 install -m 0755 "${ROOT_DIR}/scripts/lunar-desktop-action" "${STAGE_DIR}/usr/bin/lunar-desktop-action"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-terminal" "${STAGE_DIR}/usr/bin/lunar-terminal"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-connect" "${STAGE_DIR}/usr/bin/lunar-connect"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-api" "${STAGE_DIR}/usr/bin/lunar-api"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-sandbox" "${STAGE_DIR}/usr/bin/lunar-sandbox"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-osd-action" "${STAGE_DIR}/usr/bin/lunar-osd-action"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-scripts" "${STAGE_DIR}/usr/bin/lunar-scripts"
@@ -89,6 +92,7 @@ install -m 0644 "${ROOT_DIR}/scripts/lunar.desktop" "${STAGE_DIR}/usr/share/xses
 
 install -m 0644 "${ROOT_DIR}/config/picom.conf" "${STAGE_DIR}/usr/share/lunar-de/config/picom.conf"
 install -m 0644 "${ROOT_DIR}/config/lunar-terminal-rc.sh" "${STAGE_DIR}/usr/share/lunar-de/config/lunar-terminal-rc.sh"
+install -m 0644 "${ROOT_DIR}/config/lunar-api.service" "${STAGE_DIR}/usr/lib/systemd/user/lunar-api.service"
 install -m 0644 "${ROOT_DIR}/config/lunar-portals.conf" "${STAGE_DIR}/usr/share/xdg-desktop-portal/lunar-portals.conf"
 install -m 0644 "${ROOT_DIR}/config/lunarde-portals.conf" "${STAGE_DIR}/usr/share/xdg-desktop-portal/lunarde-portals.conf"
 install -m 0644 "${ROOT_DIR}/config/49-lunar-de-autoupdate.rules" "${STAGE_DIR}/usr/share/polkit-1/rules.d/49-lunar-de-autoupdate.rules"
@@ -96,6 +100,7 @@ install -m 0644 "${ROOT_DIR}/config/49-lunar-de-greeter.rules" "${STAGE_DIR}/usr
 install -m 0644 "${ROOT_DIR}/config/org.lunar-de.greeter-admin.policy" "${STAGE_DIR}/usr/share/polkit-1/actions/org.lunar-de.greeter-admin.policy"
 install -m 0755 "${ROOT_DIR}/scripts/lunar_live.py" "${STAGE_DIR}/usr/share/lunar-de/scripts/lunar_live.py"
 install -m 0755 "${ROOT_DIR}/scripts/render_icons.py" "${STAGE_DIR}/usr/share/lunar-de/scripts/render_icons.py"
+install -m 0644 "${ROOT_DIR}/scripts/nautilus-lunar-taskbar-pin.py" "${STAGE_DIR}/usr/share/nautilus-python/extensions/lunar-taskbar-pin.py"
 if [[ -f "${ROOT_DIR}/docs/index.html" ]]; then
     python3 "${ROOT_DIR}/scripts/lunar-whats-new" --from-html "${ROOT_DIR}/docs/index.html" --dump-json > "${STAGE_DIR}/usr/share/lunar-de/changelog.json"
     chmod 0644 "${STAGE_DIR}/usr/share/lunar-de/changelog.json"
@@ -177,7 +182,7 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
 Depends: libc6, libstdc++6, libdbus-1-3, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= ${WP_VERSION}), lunar-de-wallpapers-2 (>= ${WP_VERSION}), lunar-de-wallpapers-3 (>= ${WP_VERSION})
-Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcursor1, libxfixes3, libxi6
+Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcursor1, libxfixes3, libxi6, python3-nautilus, squashfs-tools
 Description: Minimal modular C++20 X11 Desktop Environment
  Lunar DE is built from scratch in C++20 directly on libxcb and libdbus-1,
  featuring multi-monitor RandR support, Aero Snap, 6 panel & dock layouts

@@ -288,6 +288,20 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
         fi
     fi
 
+    API_TOOL="${BIN_DIR}/lunar-api"
+    if [[ ! -x "${API_TOOL}" ]]; then
+        API_TOOL="$(command -v lunar-api || true)"
+    fi
+    if [[ -n "${API_TOOL}" && -x "${API_TOOL}" ]]; then
+        if command -v systemctl >/dev/null 2>&1 && { systemctl --user is-active --quiet lunar-api.service 2>/dev/null || systemctl --user is-enabled --quiet lunar-api.service 2>/dev/null; }; then
+            systemctl --user restart lunar-api.service 2>/dev/null || true
+        else
+            "${API_TOOL}" stop 2>/dev/null || true
+            setsid "${API_TOOL}" autostart </dev/null >"/tmp/lunar-api-${UID_TAG}.log" 2>&1 &
+            echo "$!" >> "${PID_FILE}"
+        fi
+    fi
+
     TRAY_WATCHER="${BIN_DIR}/lunar-tray-watcher"
     if [[ ! -x "${TRAY_WATCHER}" ]]; then
         TRAY_WATCHER="$(command -v lunar-tray-watcher || true)"
@@ -316,6 +330,14 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
         pkill -u "${UID_TAG}" -KILL -f '[l]unar-clip daemon' 2>/dev/null || true
         setsid "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
         echo "$!" >> "${PID_FILE}"
+    fi
+
+    if [[ -f /usr/share/nautilus-python/extensions/lunar-taskbar-pin.py ]] && command -v nautilus >/dev/null 2>&1; then
+        if pgrep -u "${UID_TAG}" -x nautilus >/dev/null 2>&1; then
+            if ! command -v xdotool >/dev/null 2>&1 || ! xdotool search --onlyvisible --class "org.gnome.Nautilus" >/dev/null 2>&1; then
+                timeout 3 nautilus -q >/dev/null 2>&1 || true
+            fi
+        fi
     fi
 fi
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Lunar DE Local Network Media & Audio API
+After=network.target dbus.socket pipewire-pulse.service pulseaudio.service
+ConditionEnvironment=!LUNAR_XEPHYR
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env lunar-api daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

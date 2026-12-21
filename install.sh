@@ -18,7 +18,7 @@ fi
 for script_name in \
     lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings \
     lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal \
-    lunar-connect lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher \
+    lunar-connect lunar-api lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher \
     lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-cursor
 do
     sudo install -Dm755 "${ROOT_DIR}/scripts/${script_name}" "/usr/local/bin/${script_name}"
@@ -26,6 +26,7 @@ done
 
 sudo install -Dm644 "${ROOT_DIR}/config/picom.conf" /usr/local/share/lunar-de/config/picom.conf
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-terminal-rc.sh" /usr/local/share/lunar-de/config/lunar-terminal-rc.sh
+sudo install -Dm644 "${ROOT_DIR}/config/lunar-api.service" /usr/local/lib/systemd/user/lunar-api.service
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-displays.desktop" /usr/share/applications/lunar-displays.desktop
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-settings.desktop" /usr/share/applications/lunar-settings.desktop
 sudo install -Dm644 "${ROOT_DIR}/config/lunar-terminal.desktop" /usr/share/applications/lunar-terminal.desktop
@@ -37,6 +38,7 @@ sudo install -Dm644 "${ROOT_DIR}/config/49-lunar-de-greeter.rules" /usr/share/po
 sudo install -Dm644 "${ROOT_DIR}/config/org.lunar-de.greeter-admin.policy" /usr/share/polkit-1/actions/org.lunar-de.greeter-admin.policy
 sudo install -Dm755 "${ROOT_DIR}/scripts/lunar_live.py" /usr/local/share/lunar-de/scripts/lunar_live.py
 sudo install -Dm755 "${ROOT_DIR}/scripts/render_icons.py" /usr/local/share/lunar-de/scripts/render_icons.py
+sudo install -Dm644 "${ROOT_DIR}/scripts/nautilus-lunar-taskbar-pin.py" /usr/share/nautilus-python/extensions/lunar-taskbar-pin.py
 if [[ -f "${ROOT_DIR}/docs/index.html" ]]; then
     sudo mkdir -p /usr/local/share/lunar-de
     python3 "${ROOT_DIR}/scripts/lunar-whats-new" --from-html "${ROOT_DIR}/docs/index.html" --dump-json | sudo tee /usr/local/share/lunar-de/changelog.json >/dev/null
