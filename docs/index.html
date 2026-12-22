@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.2.5 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.2.5: Right-click any executable in Files or on Desktop to pin it directly in-place to the lunar-panel taskbar without copying, with live reload and automatic icon/WM_CLASS matching.">
+<title>Lunar DE v1.2.6 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.2.6: Fixed Super fullscreen app overview taskbar overlap/ghosting in lunar-panel and lunar-wm, and fixed in-place WM restart window withdrawal, minimized window re-mapping, and titlebar Y-offset drift.">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.2.5</span>
+      <span class="version-pill">v1.2.6</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.5 • FILES "PIN TO TASKBAR" FOR EXECUTABLES • IN-PLACE PINNING • LIVE PANEL RELOAD</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.6 • CLEAN SUPER APP OVERVIEW STACKING • ZERO-LOSS IN-PLACE WM RESTARTS</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.2.6</strong></td><td><strong>Fix Super App Overview Taskbar Overlap &amp; Seamless In-Place WM Restarts</strong>: (1) Added <code>_LUNAR_POPUP_WINDOW</code> and tri-state <code>_LUNAR_POPUP_OPEN</code> (<code>0</code>=closed, <code>1</code>=popup, <code>2</code>=fullscreen app overview) so <code>lunar-wm</code>'s <code>raise_docks()</code> always keeps <code>lunar-app-overview</code> and panel popups strictly above the taskbar/dock instead of raising the taskbar on top, while <code>lunar-panel</code> temporarily fades to <code>0.0</code> opacity during the fullscreen overview to eliminate translucent ghosting with live/static backdrops; (2) Fixed the v1.2.2 <code>on_unmap_notify</code> regression that treated WM reparent <code>UnmapNotify</code> events on <code>root</code> during in-place restarts as client withdraws (leaving running apps hidden and inaccessible with <code>WM_STATE=Withdrawn</code>); (3) Removed reparented clients from the X11 save-set and added an X11 round-trip sync before <code>xcb_disconnect()</code> in <code>~WindowManager()</code> so Xorg's <code>HandleSaveSet</code> never re-maps minimized windows or shifts window positions by the titlebar height across updates/restarts.</td></tr>
           <tr><td><strong>v1.2.5</strong></td><td><strong>Right-Click &ldquo;Pin to taskbar&rdquo; for Executables in Files &amp; Desktop</strong>: added a native Nautilus 4 / Files Python extension (<code>/usr/share/nautilus-python/extensions/lunar-taskbar-pin.py</code>) and Lunar Desktop context-menu integration so right-clicking any executable file (<code>.AppImage</code>, ELF binary, <code>+x</code> script, or <code>.desktop</code> launcher) lets you click <strong>Pin to taskbar</strong> / <strong>Unpin from taskbar</strong>. Pins reference the exact executable path in-place inside <code>~/.config/lunar-de/taskbar_pins</code> (never copying the binary), launch directly with its parent directory as working directory, passively extract AppImage SquashFS / sibling icons &amp; metadata via <code>lunar-desktop-action</code>, match running windows cleanly with quote-safe <code>WM_CLASS</code> binary parsing in <code>lunar-panel</code>, and update the taskbar instantaneously via live X11 IPC (<code>kPanelReloadPins</code>).</td></tr>
           <tr><td><strong>v1.2.4</strong></td><td><strong>Public Health Endpoint &amp; <code>systemd --user</code> Service Integration for <code>lunar-api</code></strong>: made <code>GET /api/health</code> publicly accessible (no authentication required) while preserving Bearer token auth on <code>GET /api/state</code>, <code>POST /api/media</code>, <code>POST /api/audio</code>, all other <code>/api/*</code> routes, and <code>WS /ws</code>; updated the bundled OpenAPI 3.1 schema; tightened daemon PID matching in <code>lunar-api</code>; refined <code>lunar-api.service</code> to support live token reload from <code>~/.config/lunar-de/api.conf</code>; and updated <code>lunar-session</code> / <code>lunar-restart-update</code> to delegate lifecycle management to <code>systemctl --user</code> when the unit is enabled.</td></tr>
           <tr><td><strong>v1.2.3</strong></td><td><strong>Local Network Media &amp; Audio HTTP + WebSocket API (<code>lunar-api</code>)</strong>: added a lightweight companion daemon binding to <code>0.0.0.0:8765</code> (configurable via <code>LUNAR_API_PORT</code> or <code>~/.config/lunar-de/api.conf</code>) with Bearer token authentication (<code>LUNAR_API_TOKEN</code>), <code>GET /api/health</code>, <code>GET /api/state</code>, <code>POST /api/media</code> (MPRIS2 over D-Bus + <code>playerctl</code> fallback), <code>POST /api/audio</code> (PipeWire/PulseAudio via <code>pactl</code> + <code>wpctl</code> fallback), and real-time <code>WS /ws</code> state push &amp; bidirectional command support, wired into <code>lunar-session</code>, <code>lunar-restart-update</code>, and <code>systemd --user</code> (<code>lunar-api.service</code>).</td></tr>
@@ -1260,7 +1261,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.2.5 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.2.6 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1320,7 +1321,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.2.5 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.2.6 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1422,7 +1423,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.5 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.6 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();
