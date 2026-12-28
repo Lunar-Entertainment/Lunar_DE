@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Lunar DE v1.2.11 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
-<meta name="description" content="Lunar DE v1.2.11: Deep RAM/CPU optimization and bug fixes across lunar-wm, lunar-widgets, native GLSL live wallpapers, and unified MCP v2.1.0 (in-process XRandR, 12x faster context, idle worker trim).">
+<title>Lunar DE v1.2.12 — Modular C++20 X11 Desktop Environment &amp; Lunar Greeter</title>
+<meta name="description" content="Lunar DE v1.2.12: Static-wallpaper & popup RAM reclamation in lunar-wm and lunar-panel (releases 31.6 MB full-screen SHM, wallpaper picker thumbs, and App Grid blur cache via malloc_trim).">
 <style>
   :root {
     --bg: #050811;
@@ -933,7 +933,7 @@
     <a href="#top" class="brand">
       <span class="brand-orb"></span>
       <span>Lunar DE</span>
-      <span class="version-pill">v1.2.11</span>
+      <span class="version-pill">v1.2.12</span>
     </a>
     <nav class="nav-links" aria-label="Primary">
       <a href="#desktop-preview">Live Desktop</a>
@@ -961,7 +961,7 @@
 <main id="top">
   <!-- Hero -->
   <section class="hero container">
-    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.11 • RAM &amp; CPU OPTIMIZATION • NATIVE GLSL WALLPAPERS • WIDGET FORK-LOOP FIX • MCP v2.1.0</div>
+    <div class="hero-badge"><span class="dot"></span>RELEASE v1.2.12 • STATIC WALLPAPER &amp; POPUP RAM RECLAMATION • ZERO-LEAK SHM &amp; HEAP TRIM</div>
     <h1><span class="grad-text">Lunar DE</span><br>A Glassmorphic C++20 X11 Desktop</h1>
     <p class="lead">
       Engineered from scratch with <code>lunar-wm</code>, <code>lunar-panel</code>, and <code>lunar-notify</code> —
@@ -1179,6 +1179,7 @@
       <table>
         <thead><tr><th style="width:110px;">Version</th><th>Highlights</th></tr></thead>
         <tbody>
+          <tr><td><strong>v1.2.12</strong></td><td><strong>Static-Wallpaper &amp; Popup RAM Reclamation in <code>lunar-wm</code> and <code>lunar-panel</code></strong>: releases the full-virtual-screen double-buffered SysV SHM segment (~31.6&nbsp;MB across <code>lunar-wm</code> and <code>Xorg</code>) immediately after one-shot static wallpaper uploads, frees the temporary 16.6&nbsp;MB wallpaper compositing buffer and crossfade buffers before calling <code>malloc_trim(0)</code>, and avoids retaining <code>cached_wp_base_</code> when no desktop icons exist. In <code>lunar-panel</code>, releases the blurred Frosted App Grid backdrop (<code>gnome_bg_cache_</code>), shrinks wallpaper picker thumbnail map buckets on close, and calls <code>malloc_trim(0)</code> after 4K wallpaper strip decoding and large popup close—cutting static-wallpaper idle RAM in <code>lunar-wm</code> + <code>lunar-panel</code> by ~95&nbsp;MB.</td></tr>
           <tr><td><strong>v1.2.11</strong></td><td><strong>System-Wide RAM/CPU Optimization, Daemon Bug Fixes &amp; Unified MCP Server v2.1.0</strong>: fixed a critical 100% CPU self-spawning fork loop in <code>lunar-widgets</code> (when started via <code>autostart</code> and reloaded via <code>lunar-restart-update</code>); upgraded <code>35_northern_glacier_lake</code> to a native single-pass GLSL shader rendered by <code>lunar-gl-wallpaper</code> (~15&nbsp;MB RAM vs ~690&nbsp;MB RSS / ~285&nbsp;MB PSS WebKitGTK); fixed a <code>BadWindow</code> <code>X_SendEvent</code> crash and removed deprecated WebKit2 process-model warnings in <code>lunar-live-wallpaper</code>; cut <code>lunar-wm</code> RSS/PSS by skipping hidden static wallpaper decoding while a live wallpaper covers the root window, releasing 8&nbsp;MB+ overlay staging buffers after SHM upload, destroying unmapped desktop overlays, and calling <code>malloc_trim(0)</code> on worker and main heap reclamation; upgraded the unified <code>lunar-de</code> MCP server to v2.1.0 with in-process <code>libXrandr</code> monitor queries (&lt;1&nbsp;ms vs 215&nbsp;ms), concurrent <code>get_context</code> (~27&nbsp;ms vs 344&nbsp;ms), synthesized labels for unnamed GTK3 <code>ListBoxRow</code> widgets, cleaner non-accessible active-window reporting, and 180s idle worker auto-exit to save 23&nbsp;MB RAM.</td></tr>
           <tr><td><strong>v1.2.10</strong></td><td><strong>Unified Accessibility-First <code>lunar-de</code> MCP Server v2.0 &amp; System-Wide AT-SPI2 Enablement</strong>: enabled AT-SPI2 accessibility across <code>lunar-session</code>, <code>lunar-restart-update</code>, <code>lunar-wm</code>, <code>lunar-panel</code>, <code>desktop_apps.cpp</code>, and <code>lunar_live.py</code> (<code>NO_AT_BRIDGE=0</code>, <code>GTK_A11Y=atspi</code>, <code>QT_ACCESSIBILITY=1</code>, <code>ACCESSIBILITY_ENABLED=1</code>, <code>org.a11y.Status.IsEnabled=true</code>, leaving <code>ScreenReaderEnabled</code> off). Consolidated PC automation and Lunar DE shell control into one fast MCP server (22 tools) featuring a persistent pre-warmed AT-SPI2 worker (<code>a11y_worker.py</code>) with compact <code>[e1]</code>/<code>[e2]</code> refs and direct <code>DoAction</code>/<code>EditableText</code> execution (<code>ui_snapshot</code>, <code>ui_click</code>, <code>ui_set_text</code>, <code>ui_action</code>, <code>ui_wait_for</code>, <code>ui_batch</code>), plus a persistent in-process <code>libX11</code>/<code>libXtst</code> backend (<code>x11_fast.py</code>) for ~1&ndash;3 ms window, workspace, and input control. Screenshots (<code>take_screenshot</code>) remain an opt-in fallback for raw canvases and games.</td></tr>
           <tr><td><strong>v1.2.9</strong></td><td><strong>Desktop Widgets Gallery (8 Built-in) &amp; Custom Widget Studio / SDK</strong>: (1) Added <code>_LUNAR_WIDGET_WINDOW</code> desktop-layer stacking in <code>lunar-wm</code> (bottom→top: live wallpaper &lt; desktop overlay &lt; widgets &lt; normal apps &lt; taskbar/popups), keeping widgets visible across all workspaces, excluded from Alt+Tab/<code>_NET_CLIENT_LIST</code>/<code>_LUNAR_OCCLUDED_MONITORS</code>, and focusable for typing without raising over apps; (2) Added <code>lunar-widgets</code> with 8 frosted-glass widgets (<strong>Clock &amp; Date</strong>, <strong>System Monitor</strong> w/ sparkline, <strong>Media Player</strong>, <strong>Weather</strong>, <strong>Sticky Note</strong>, <strong>Todo Checklist</strong>, <strong>Focus Timer</strong>, <strong>Network &amp; Disk</strong>), 12px snap-grid drag &amp; resize, right-click menu, occlusion/lock timer pause, and zero-RAM exit when no widgets are enabled; (3) Added a full <strong>Custom Widget SDK</strong> (<code>~/.config/lunar-de/widgets/&lt;slug&gt;/</code>) supporting <strong>Command / JSON Metric</strong>, <strong>Quick Action Deck</strong>, and <strong>Python / Cairo</strong> widgets with live-reload, integrated into the new <strong>Desktop Widgets</strong> page in <code>lunar-settings</code> and the desktop right-click menu.</td></tr>
@@ -1266,7 +1267,7 @@ lunar-connect start</pre>
 
 <footer>
   <div class="container">
-    Lunar DE v1.2.11 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
+    Lunar DE v1.2.12 — Modular C++20 X11 Desktop Environment • Hosted on GitHub Pages
   </div>
 </footer>
 
@@ -1326,7 +1327,7 @@ lunar-connect start</pre>
     ],
     termLogs: [
       'lunar ~/Lunar_DE ❯ neofetch',
-      'OS: Lunar DE v1.2.11 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
+      'OS: Lunar DE v1.2.12 • WM: lunar-wm (C++20 libxcb) • Shell: Luna • Greeter: lunar-greeter',
       'Type "help" for commands (neofetch, live blackhole, ws 2, notify, theme cyber, clear)'
     ]
   };
@@ -1428,7 +1429,7 @@ lunar-connect start</pre>
         state.termLogs.push(`lunar ❯ ${cmd}`);
         if (cmd === 'clear') state.termLogs = [];
         else if (cmd === 'help') state.termLogs.push('Commands: neofetch | live <blackhole|aurora|firefly|plasma|warp|jelly> | ws <1-4> | theme <midnight|aurora|cyber|solar|frost> | notify | clear');
-        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.11 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
+        else if (cmd === 'neofetch') state.termLogs.push(`Lunar DE v1.2.12 • Workspace ${state.ws}/∞ • Shell: Luna • Live Scene: ${state.scene}`);
         else if (cmd === 'notify') { fireToast('lunar-terminal', 'Hello from org.freedesktop.Notifications!'); state.termLogs.push('Dispatched D-Bus toast.'); }
         else if (cmd.startsWith('live ')) {
           const s = cmd.slice(5).trim();

@@ -28,10 +28,19 @@
 #include <thread>
 #include <unistd.h>
 #include <xcb/xcb_icccm.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace lunar {
 
 namespace {
+
+inline void trim_panel_heap() noexcept {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 
 // App Menu layout constants
 constexpr uint16_t kAppMenuW = 716;
@@ -1143,10 +1152,13 @@ void Panel::rebuild_background_strip(bool animate, bool refresh_live_wp) {
 
     bg_fade_active_ = false;
     bg_fade_from_.clear();
+    bg_fade_from_.shrink_to_fit();
     bg_fade_to_.clear();
+    bg_fade_to_.shrink_to_fit();
     bg_strip_.width = width_;
     bg_strip_.height = height_;
     bg_strip_.pixels = std::move(next_pixels);
+    trim_panel_heap();
 }
 
 void Panel::send_wm_action(uint32_t action, uint32_t arg1) {
@@ -3379,8 +3391,17 @@ void Panel::close_popup() {
             popup_argb_buf_.clear();
             popup_argb_buf_.shrink_to_fit();
         }
+        if (prev_kind == PopupKind::GnomeAppGrid) {
+            std::vector<uint32_t>().swap(gnome_bg_cache_.pixels);
+            gnome_bg_cache_.width = 0;
+            gnome_bg_cache_.height = 0;
+            gnome_bg_key_.clear();
+        }
         if (prev_kind == PopupKind::WallpaperPicker) {
-            wp_thumbs_.clear();
+            std::unordered_map<std::string, ImageBuffer>().swap(wp_thumbs_);
+        }
+        if (big_popup || prev_kind == PopupKind::WallpaperPicker || prev_kind == PopupKind::GnomeAppGrid) {
+            trim_panel_heap();
         }
         xcb_flush(conn_);
     }

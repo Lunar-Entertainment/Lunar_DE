@@ -646,13 +646,22 @@ bool WindowManager::publish_root_pixels(const std::vector<uint32_t>& pixels) {
 void WindowManager::finalize_root_wallpaper(const ImageBuffer& img) {
     publish_root_pixels(img.pixels);
     const bool cycle_enabled = is_wallpaper_cycle_enabled();
+    if (!wp_fade_.active && !cycle_enabled) {
+        // Release full-virtual-screen SysV SHM segment (up to 33+ MB across WM + Xorg);
+        // subsequent small titlebar/icon blits allocate only ~128 KB.
+        shm_blitter_.release(conn_);
+    }
     if (settings_.wallpaper_fade_ms > 0 && cycle_enabled) {
         prev_wallpaper_pixels_ = img.pixels;
     } else if (!prev_wallpaper_pixels_.empty()) {
         prev_wallpaper_pixels_.clear();
         prev_wallpaper_pixels_.shrink_to_fit();
     }
-    if (!settings_.show_desktop_icons && !settings_.show_desktop_clock && !cycle_enabled) {
+    const bool need_wp_base =
+        (settings_.show_desktop_icons && !desktop_items_.empty()) ||
+        settings_.show_desktop_clock ||
+        cycle_enabled;
+    if (!need_wp_base) {
         cached_wp_base_.pixels.clear();
         cached_wp_base_.pixels.shrink_to_fit();
         cached_wp_base_.width = 0;
@@ -993,7 +1002,10 @@ void WindowManager::finish_apply_wallpaper(bool animate) {
     }
 
     finalize_root_wallpaper(img);
+    img.pixels.clear();
+    img.pixels.shrink_to_fit();
     sync_desktop_overlay();
+    trim_heap_pages();
 }
 
 void WindowManager::apply_wallpaper(bool animate) {
@@ -6331,6 +6343,7 @@ bool WindowManager::step_animations(float dt) {
             wp_fade_.blend_pixels.shrink_to_fit();
             wp_fade_.target_img.pixels.clear();
             wp_fade_.target_img.pixels.shrink_to_fit();
+            trim_heap_pages();
             any_dirty = true;
         } else if (std::chrono::duration_cast<std::chrono::milliseconds>(
                        now - wp_fade_.last_step_time).count() >= step_ms) {
