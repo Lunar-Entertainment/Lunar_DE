@@ -25,7 +25,7 @@ plugin, and live-reloads the running Lunar DE session.
 
 Options:
   --build [VERSION]     Build .deb packages first via scripts/build_deb.sh
-                        (defaults to latest version in dist/ or 1.2.10)
+                        (defaults to latest version in dist/ or 1.2.11)
   --rebuild-wallpapers  When used with --build, also rebuild wallpaper packs
   --push                Commit docs/ (APT repo & website) and push to origin
   --no-system-upgrade   Skip apt-get full-upgrade / autoremove / flatpak / snap
@@ -184,7 +184,7 @@ resolve_packages
 
 if [[ "${DO_BUILD}" -eq 1 || -z "${MAIN_DEB}" ]]; then
     if [[ -z "${BUILD_VERSION}" ]]; then
-        BUILD_VERSION="${MAIN_VER:-1.2.10}"
+        BUILD_VERSION="${MAIN_VER:-1.2.11}"
     fi
     log "Building Debian package(s) version ${BUILD_VERSION}..."
     if [[ "${REBUILD_WALLPAPERS}" -eq 1 ]]; then
@@ -284,9 +284,10 @@ if [[ "${USE_HELPER}" -eq 1 ]]; then
         HELPER_ARGS+=(--no-system-upgrade)
     fi
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-        HELPER_ARGS+=(--dry-run)
+        run_cmd sudo -n "${HELPER_BIN}" --dry-run "${HELPER_ARGS[@]}" "${INSTALL_DEBS[@]}"
+    else
+        sudo -n "${HELPER_BIN}" "${HELPER_ARGS[@]}" "${INSTALL_DEBS[@]}"
     fi
-    sudo -n "${HELPER_BIN}" "${HELPER_ARGS[@]}" "${INSTALL_DEBS[@]}"
 
     if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]] && command -v flatpak >/dev/null 2>&1; then
         log "Updating Flatpak applications/runtimes..."

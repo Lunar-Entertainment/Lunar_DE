@@ -20,10 +20,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <xcb/xcb_icccm.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace lunar {
 
 namespace {
+inline void trim_heap_pages() noexcept {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 constexpr uint16_t kMinClientWidth = 160;
 constexpr uint16_t kMinClientHeight = 90;
 constexpr uint16_t kDefaultClientWidth = 760;
@@ -653,6 +661,7 @@ void WindowManager::finalize_root_wallpaper(const ImageBuffer& img) {
         desktop_sub_scratch_.pixels.clear();
         desktop_sub_scratch_.pixels.shrink_to_fit();
     }
+    trim_heap_pages();
 }
 
 ImageBuffer WindowManager::build_wallpaper_base(const std::string& wp_path,
@@ -768,6 +777,9 @@ void WindowManager::wp_worker_loop() {
                 }
             }
         }
+        base.pixels.clear();
+        base.pixels.shrink_to_fit();
+        trim_heap_pages();
     }
 }
 
@@ -985,6 +997,26 @@ void WindowManager::finish_apply_wallpaper(bool animate) {
 }
 
 void WindowManager::apply_wallpaper(bool animate) {
+    if (!desktop_windows_.empty()) {
+        // Live/desktop window covers the root wallpaper: avoid decoding/allocating
+        // full-virtual-screen buffers and SHM segments while hidden behind it.
+        if (!wp_fade_.active) {
+            cached_wp_base_.pixels.clear();
+            cached_wp_base_.pixels.shrink_to_fit();
+            cached_wp_base_.width = 0;
+            cached_wp_base_.height = 0;
+            cached_wp_key_.clear();
+            prev_wallpaper_pixels_.clear();
+            prev_wallpaper_pixels_.shrink_to_fit();
+            desktop_sub_scratch_.pixels.clear();
+            desktop_sub_scratch_.pixels.shrink_to_fit();
+            shm_blitter_.release(conn_);
+            trim_heap_pages();
+        }
+        sync_desktop_overlay();
+        return;
+    }
+
     const std::string wp_path = resolve_wallpaper_path();
     if (wp_path.empty()) return;
 
@@ -1742,9 +1774,9 @@ void WindowManager::sync_desktop_overlay() {
         ((settings_.show_desktop_icons && !desktop_items_.empty()) ||
          settings_.show_desktop_clock || desktop_rubberband_active_);
     if (!need_overlay) {
-        if (desktop_overlay_mapped_ && desktop_overlay_win_ != XCB_WINDOW_NONE) {
-            xcb_unmap_window(conn_, desktop_overlay_win_);
-            desktop_overlay_mapped_ = false;
+        if (desktop_overlay_win_ != XCB_WINDOW_NONE) {
+            destroy_desktop_overlay();
+            trim_heap_pages();
         }
         return;
     }
@@ -2025,6 +2057,8 @@ void WindowManager::render_desktop_overlay() {
         static_cast<uint16_t>(ow), static_cast<uint16_t>(oh),
         0, 0, 0, 0, static_cast<uint16_t>(ow), static_cast<uint16_t>(oh),
         overlay_pixels_, depth);
+    // Free 8MB+ staging buffer between rare overlay repaints
+    std::vector<uint32_t>().swap(overlay_pixels_);
 }
 
 void WindowManager::terminate_session() {
@@ -4083,6 +4117,7 @@ void WindowManager::manage_desktop(xcb_window_t win) {
         desktop_sub_scratch_.pixels.clear();
         desktop_sub_scratch_.pixels.shrink_to_fit();
         shm_blitter_.release(conn_);
+        trim_heap_pages();
     }
 
     const uint32_t ev_mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
@@ -5915,7 +5950,12 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
             std::cout << "lunar-wm: restart requested via panel action\n";
             request_restart();
         } else if (ev->data.data32[0] == ipc::kWmReloadWallpaper) {
-            apply_wallpaper(true);
+            if (!desktop_windows_.empty()) {
+                sync_desktop_overlay();
+                xcb_flush(conn_);
+            } else {
+                apply_wallpaper(true);
+            }
         } else if (ev->data.data32[0] == ipc::kWmReloadDesktopIcons) {
             reload_desktop_icons();
         } else if (ev->data.data32[0] == ipc::kWmReloadSettings) {

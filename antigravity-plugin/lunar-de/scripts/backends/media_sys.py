@@ -96,10 +96,29 @@ def audio_control(
     act = action.strip().lower()
 
     if act == "status":
-        vol = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], timeout=2.5)["stdout"]
-        mt = run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], timeout=2.5)["stdout"]
-        mvol = run_cmd(["pactl", "get-source-volume", "@DEFAULT_SOURCE@"], timeout=2.5)["stdout"]
-        mmt = run_cmd(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"], timeout=2.5)["stdout"]
+        r = run_cmd(
+            [
+                "/bin/sh",
+                "-c",
+                (
+                    'printf "V:%s\\n" "$(pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null | head -n1)"; '
+                    'printf "M:%s\\n" "$(pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | head -n1)"; '
+                    'printf "SV:%s\\n" "$(pactl get-source-volume @DEFAULT_SOURCE@ 2>/dev/null | head -n1)"; '
+                    'printf "SM:%s\\n" "$(pactl get-source-mute @DEFAULT_SOURCE@ 2>/dev/null | head -n1)"'
+                ),
+            ],
+            timeout=2.5,
+        )
+        vol = mt = mvol = mmt = ""
+        for ln in r["stdout"].splitlines():
+            if ln.startswith("V:"):
+                vol = ln[2:].strip()
+            elif ln.startswith("M:"):
+                mt = ln[2:].strip()
+            elif ln.startswith("SV:"):
+                mvol = ln[3:].strip()
+            elif ln.startswith("SM:"):
+                mmt = ln[3:].strip()
         pct_m = re.search(r"(\d+)%", vol)
         return {
             "ok": True,
@@ -180,17 +199,18 @@ def media_control(action: str = "status", player: str | None = None, seek_second
         base += ["-p", player]
     act = action.strip().lower()
     if act == "status":
-        st = run_cmd(base + ["status"], timeout=2.5)
-        meta = run_cmd(base + ["metadata", "--format", "{{playerName}}||{{artist}}||{{title}}||{{album}}"], timeout=2.5)
-        parts = meta["stdout"].split("||") if meta["ok"] else []
-        return {
-            "ok": st["ok"],
-            "status": st["stdout"] if st["ok"] else "Stopped",
-            "player": parts[0] if len(parts) > 0 else "",
-            "artist": parts[1] if len(parts) > 1 else "",
-            "title": parts[2] if len(parts) > 2 else "",
-            "album": parts[3] if len(parts) > 3 else "",
-        }
+        meta = run_cmd(base + ["metadata", "--format", "{{status}}||{{playerName}}||{{artist}}||{{title}}||{{album}}"], timeout=2.5)
+        if meta["ok"] and meta["stdout"]:
+            parts = meta["stdout"].split("||")
+            return {
+                "ok": True,
+                "status": parts[0] if len(parts) > 0 and parts[0] else "Stopped",
+                "player": parts[1] if len(parts) > 1 else "",
+                "artist": parts[2] if len(parts) > 2 else "",
+                "title": parts[3] if len(parts) > 3 else "",
+                "album": parts[4] if len(parts) > 4 else "",
+            }
+        return {"ok": False, "status": "Stopped", "player": "", "artist": "", "title": "", "album": ""}
     if act == "list_players":
         r = run_cmd(["playerctl", "-l"], timeout=2.5)
         return {"ok": r["ok"], "players": r["stdout"].splitlines() if r["ok"] and r["stdout"] else []}

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Northern Glacier Lake</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #061326;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  let _lunarPaused = false;
+  let _lunarRafId = 0;
+  let _lunarLastDraw = 0;
+  let _lunarScheduleResume = null;
+  if (typeof window.__lunarTargetFps === 'undefined') window.__lunarTargetFps = 30;
+  if (typeof window.__lunarRenderScale === 'undefined') window.__lunarRenderScale = 1.0;
+  Object.defineProperty(window, '__lunarPaused', {
+    get() { return _lunarPaused; },
+    set(v) {
+      const nv = !!v;
+      if (nv === _lunarPaused) return;
+      _lunarPaused = nv;
+      if (_lunarPaused) {
+        if (_lunarRafId) { cancelAnimationFrame(_lunarRafId); _lunarRafId = 0; }
+      } else if (typeof _lunarScheduleResume === 'function') {
+        _lunarScheduleResume();
+      }
+    },
+    configurable: true
+  });
+
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'default', depth: false, stencil: false })
+          || canvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'default', depth: false, stencil: false });
+
+  if (!gl) {
+    const ctx = canvas.getContext('2d', { alpha: false });
+    function r2() {
+      const W = Math.max(1, window.innerWidth || 1920);
+      const H = Math.max(1, window.innerHeight || 1080);
+      canvas.width = W; canvas.height = H;
+      const g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#061326');
+      g.addColorStop(0.58, '#102a46');
+      g.addColorStop(1, '#091b30');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+    window.addEventListener('resize', r2);
+    r2();
+    return;
+  }
+
+  const vsSrc = `
+    attribute vec2 a_pos;
+    varying vec2 v_uv;
+    void main() {
+      v_uv = a_pos * 0.5 + 0.5;
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }
+  `;
+
+  const fsSrc = `
+    precision highp float;
+    varying vec2 v_uv;
+    uniform vec2 u_res;
+    uniform float u_time;
+
+    float hash(vec2 p) {
+      p = fract(p * vec2(127.1, 311.7));
+      p += dot(p, p + 34.5);
+      return fract(p.x * p.y);
+    }
+
+    float noise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    float fbm(vec2 p) {
+      float v = 0.0;
+      float a = 0.5;
+      mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+      for (int i = 0; i < 4; i++) {
+        v += a * noise(p);
+        p = rot * p * 2.04 + vec2(13.7, 29.3);
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    float ridgeHeight(float x, float freq, float amp, float phase) {
+      float s = abs(sin(x * freq + phase)) * 0.55 + abs(sin(x * freq * 1.93 + phase * 1.7)) * 0.30;
+      float n = fbm(vec2(x * freq * 0.9 + phase, phase * 0.7)) * 0.35;
+      return (s + n) * amp;
+    }
+
+    vec3 renderSkyAndMountains(vec2 uv, float t, float aspect) {
+      // Horizon sits at y = 0.42 (GL bottom-up UV, matching original 0.58 top-down)
+      float hy = clamp((uv.y - 0.42) / 0.58, 0.0, 1.0);
+
+      // Arctic twilight sky gradient: deep navy zenith -> icy fjord blue horizon
+      vec3 zenith = vec3(0.024, 0.075, 0.149);
+      vec3 midSky = vec3(0.063, 0.165, 0.275);
+      vec3 horSky = vec3(0.165, 0.325, 0.455);
+      vec3 col = mix(horSky, midSky, smoothstep(0.0, 0.48, hy));
+      col = mix(col, zenith, smoothstep(0.38, 1.0, hy));
+
+      // Subtle glacial mist / faint arctic aurora veil
+      float veilX = uv.x * 2.4 + sin(t * 0.08) * 0.3;
+      float veilWave = sin(veilX * 1.6 + fbm(vec2(veilX, t * 0.05)) * 2.5) * 0.07;
+      float veilBand = exp(-abs(hy - (0.56 + veilWave)) * 6.5) * smoothstep(0.08, 0.35, hy);
+      float veilRays = 0.55 + 0.45 * sin(uv.x * 22.0 + fbm(vec2(uv.x * 4.5, t * 0.12)) * 4.0 + t * 0.25);
+      col += vec3(0.10, 0.36, 0.46) * veilBand * veilRays * 0.26;
+
+      // Soft horizon glow behind central glacier valley
+      float centerGlow = exp(-pow((uv.x - 0.52) * 2.1, 2.0)) * exp(-hy * 4.2);
+      col += vec3(0.22, 0.42, 0.56) * centerGlow * 0.30;
+
+      // Crisp twinkling starfield in upper sky
+      vec2 starGrid = vec2(uv.x * aspect, uv.y) * 58.0;
+      vec2 sid = floor(starGrid);
+      vec2 sf = fract(starGrid) - 0.5;
+      float rnd = hash(sid);
+      if (rnd > 0.905) {
+        vec2 off = vec2(hash(sid + 11.3), hash(sid + 27.9)) - 0.5;
+        float d = length(sf - off * 0.55);
+        float size = mix(0.04, 0.11, hash(sid + 41.2));
+        float star = smoothstep(size, 0.0, d);
+        float twinkle = 0.45 + 0.55 * sin(t * (1.2 + rnd * 2.2) + rnd * 62.8);
+        vec3 starTint = mix(vec3(0.82, 0.92, 1.0), vec3(0.95, 0.98, 1.0), hash(sid + 5.1));
+        col += starTint * star * twinkle * smoothstep(0.05, 0.35, hy) * 0.95;
+      }
+
+      // Far glacier range (pale frosty blue-slate)
+      float mFar = 0.42 + 0.05 + ridgeHeight(uv.x, 3.1, 0.21, 0.8);
+      if (uv.y < mFar) {
+        float hFrac = clamp((uv.y - 0.42) / max(0.001, mFar - 0.42), 0.0, 1.0);
+        vec3 baseFar = mix(vec3(0.08, 0.19, 0.31), vec3(0.18, 0.34, 0.48), hFrac);
+        float snowLine = smoothstep(0.55, 0.94, hFrac + fbm(vec2(uv.x * 16.0, uv.y * 20.0)) * 0.16);
+        vec3 snowCol = vec3(0.58, 0.78, 0.90);
+        col = mix(baseFar, snowCol, snowLine * 0.42);
+      }
+
+      // Mid glacier peaks (darker steel-teal with moonlit snow ridges)
+      float mMid = 0.42 + 0.02 + ridgeHeight(uv.x, 4.3, 0.155, 2.7);
+      if (uv.y < mMid) {
+        float hFrac = clamp((uv.y - 0.42) / max(0.001, mMid - 0.42), 0.0, 1.0);
+        vec3 baseMid = mix(vec3(0.045, 0.125, 0.215), vec3(0.105, 0.235, 0.365), hFrac);
+        float rim = smoothstep(0.72, 0.99, hFrac + fbm(vec2(uv.x * 22.0, uv.y * 28.0)) * 0.12);
+        col = mix(baseMid, vec3(0.42, 0.66, 0.80), rim * 0.32);
+      }
+
+      // Near dark rocky glacial shoreline foothills
+      float mNear = 0.42 + ridgeHeight(uv.x, 5.8, 0.068, 4.9);
+      if (uv.y < mNear) {
+        float hFrac = clamp((uv.y - 0.42) / max(0.001, mNear - 0.42), 0.0, 1.0);
+        col = mix(vec3(0.028, 0.078, 0.140), vec3(0.055, 0.140, 0.230), hFrac);
+      }
+
+      return col;
+    }
+
+    void main() {
+      vec2 uv = v_uv;
+      float aspect = u_res.x / max(1.0, u_res.y);
+      float t = u_time;
+
+      vec3 col;
+      if (uv.y >= 0.42) {
+        col = renderSkyAndMountains(uv, t, aspect);
+      } else {
+        // Mirror lake reflection below horizon y = 0.42
+        float depth = clamp((0.42 - uv.y) / 0.42, 0.0, 1.0);
+        float rippleFreq = mix(42.0, 14.0, depth);
+        float w1 = sin(uv.y * rippleFreq * 3.14159 + t * 1.45 + uv.x * 8.0);
+        float w2 = sin(uv.y * rippleFreq * 5.2 - t * 1.05 + fbm(vec2(uv.x * 6.0, depth * 10.0)) * 4.5);
+        float dx = (w1 * 0.0032 + w2 * 0.0020) * (0.25 + depth * 0.95);
+        float dy = (w1 * 0.0018 - w2 * 0.0012) * (0.20 + depth * 0.75);
+
+        vec2 refUv = vec2(clamp(uv.x + dx, 0.001, 0.999), clamp(0.42 + (0.42 - uv.y) * 1.08 + dy, 0.421, 0.999));
+        vec3 refl = renderSkyAndMountains(refUv, t, aspect);
+
+        // Tint and darken reflection with depth
+        vec3 waterTint = mix(vec3(0.075, 0.195, 0.310), vec3(0.025, 0.075, 0.145), depth);
+        col = mix(refl * 0.76, waterTint, 0.28 + depth * 0.32);
+
+        // Shimmering horizontal glacier-ice ripples across the lake
+        float shimmerBand = pow(max(0.0, sin(uv.y * 135.0 + t * 1.8 + sin(uv.x * 9.0 + t * 0.5) * 1.8)), 10.0);
+        float shimmerMask = smoothstep(0.0, 0.18, depth) * (1.0 - depth * 0.55);
+        float centerSpec = 0.35 + 0.65 * exp(-pow((uv.x - 0.52) * 2.3, 2.0));
+        col += vec3(0.62, 0.88, 1.0) * shimmerBand * shimmerMask * centerSpec * 0.24;
+
+        // Soft misty waterline glow
+        float waterline = exp(-depth * 26.0);
+        col = mix(col, vec3(0.24, 0.46, 0.62), waterline * 0.32);
+      }
+
+      // Gentle atmospheric vignette
+      vec2 vc = uv - 0.5;
+      col *= 1.0 - dot(vc, vc) * 0.32;
+
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    }
+  `;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(s));
+      return null;
+    }
+    return s;
+  }
+
+  const prog = gl.createProgram();
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(prog));
+    return;
+  }
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const posLoc = gl.getAttribLocation(prog, 'a_pos');
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+  const uRes = gl.getUniformLocation(prog, 'u_res');
+  const uTime = gl.getUniformLocation(prog, 'u_time');
+
+  function resize() {
+    const dpr = Math.max(0.5, Math.min(1.0, Number(window.__lunarRenderScale) || 1.0));
+    const W = Math.max(1, window.innerWidth || 1920);
+    const H = Math.max(1, window.innerHeight || 1080);
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  let t0 = performance.now();
+  function draw(now) {
+    _lunarRafId = 0;
+    if (_lunarPaused) return;
+    const fps = Number(window.__lunarTargetFps) || 30;
+    if (fps > 0 && _lunarLastDraw && (now - _lunarLastDraw) < (1000 / fps) - 1.5) {
+      _lunarRafId = requestAnimationFrame(draw);
+      return;
+    }
+    _lunarLastDraw = now;
+    gl.uniform2f(uRes, canvas.width, canvas.height);
+    gl.uniform1f(uTime, (now - t0) * 0.001);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    _lunarRafId = requestAnimationFrame(draw);
+  }
+  _lunarScheduleResume = () => {
+    if (!_lunarPaused && !_lunarRafId) {
+      _lunarLastDraw = 0;
+      _lunarRafId = requestAnimationFrame(draw);
+    }
+  };
+  _lunarRafId = requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>

@@ -8,6 +8,7 @@ references to live Atspi.Accessible objects for millisecond UI inspection & acti
 from __future__ import annotations
 
 import json
+import select
 import sys
 import time
 from typing import Any
@@ -54,6 +55,22 @@ INTERACTIVE_ROLES = {
 
 TEXT_ROLES = {"text", "entry", "password text", "label", "heading", "paragraph", "static"}
 VALUE_ROLES = {"slider", "spin button", "progress bar", "scroll bar"}
+SYNTH_NAME_ROLES = {
+    "list item",
+    "push button",
+    "toggle button",
+    "page tab",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "tree item",
+    "table cell",
+    "check box",
+    "radio button",
+    "switch",
+}
+NOISE_APP_PREFIXES = ("ibus-", "at-spi", "gsd-", "gnome-shell")
+IDLE_EXIT_SECONDS = 180.0
 
 REFS: dict[str, dict[str, Any]] = {}
 
@@ -118,6 +135,34 @@ def _get_text(node, role: str) -> str:
     if 0 < cnt <= 400:
         return (_safe_call(lambda: ti.get_text(0, min(cnt, 180)), "") or "").replace("\n", "\\n").strip()
     return ""
+
+
+def _synthesize_label(node, role: str) -> str:
+    """Extract a readable label from shallow descendant labels for unnamed GTK3 containers (e.g. ListBoxRow)."""
+    if role not in SYNTH_NAME_ROLES:
+        return ""
+    parts: list[str] = []
+
+    def _scan(cur, depth: int) -> None:
+        if depth > 3 or len(parts) >= 2:
+            return
+        cc = int(_safe_call(cur.get_child_count, 0) or 0)
+        for i in range(min(cc, 8)):
+            if len(parts) >= 2:
+                return
+            ch = _safe_call(lambda idx=i, nd=cur: nd.get_child_at_index(idx))
+            if ch is None:
+                continue
+            cr = (_safe_call(ch.get_role_name, "") or "").lower()
+            cn = (_safe_call(ch.get_name, "") or "").strip()
+            if cn and cr in {"label", "static", "heading", "paragraph", "text", "push button", "toggle button"}:
+                if cn not in parts:
+                    parts.append(cn[:70])
+            elif cr in {"panel", "filler", "box", "table cell", "list item", "grouping"}:
+                _scan(ch, depth + 1)
+
+    _scan(node, 0)
+    return " — ".join(parts)[:140]
 
 
 def _get_value(node, role: str) -> float | None:
@@ -202,7 +247,15 @@ def _select_roots(
         return title_hits[:1], app_names
     if pid_hits:
         return pid_hits[:1], app_names
-    return [(nm, "", anode) for nm, anode in apps[:4]], app_names
+    if scope == "active" and (at or active_pid):
+        # Active X11 window is not registered on AT-SPI2 (e.g., Xlib/SDL/Electron without a11y)
+        return [], app_names
+    useful = [
+        (nm, "", anode)
+        for nm, anode in apps
+        if nm and not any(nm.lower().startswith(p) for p in NOISE_APP_PREFIXES)
+    ]
+    return useful[:4], app_names
 
 
 def _node_record(node, app_name: str, win_title: str, role: str, st_set, include_extra: bool = True) -> dict[str, Any]:
@@ -304,6 +357,8 @@ def _handle_snapshot(params: dict[str, Any]) -> dict[str, Any]:
         if include:
             name = (_safe_call(node.get_name, "") or "").strip()
             text_val = _get_text(node, role)
+            if not name and not text_val:
+                name = _synthesize_label(node, role)
             if name or text_val or is_inter or actions:
                 desc = (_safe_call(node.get_description, "") or "").strip()
                 hay = f"{name} {desc} {text_val} {role}".lower()
@@ -368,6 +423,10 @@ def _handle_snapshot(params: dict[str, Any]) -> dict[str, Any]:
         "truncated": truncated,
         "duration_ms": round((time.monotonic() - t0) * 1000, 2),
     }
+    if not roots and scope == "active" and (active_title or active_pid):
+        res["active_window_not_accessible"] = True
+        if active_title:
+            res["active_window_title"] = active_title
     if fmt == "json":
         res["elements"] = elements
     else:
@@ -415,6 +474,8 @@ def _resolve_node(params: dict[str, Any]) -> tuple[dict[str, Any] | None, str | 
         name = (_safe_call(node.get_name, "") or "").strip()
         desc = (_safe_call(node.get_description, "") or "").strip()
         text_val = _get_text(node, role)
+        if not name and not text_val and role in SYNTH_NAME_ROLES:
+            name = _synthesize_label(node, role)
         role_ok = (not role_f) or (role_f in role)
         q_ok = (not query) or (query in f"{name} {desc} {text_val}".lower())
         if role_ok and q_ok and (name or text_val or role_f):
@@ -659,7 +720,14 @@ def _handle_status() -> dict[str, Any]:
 def main() -> int:
     sys.stdout.write(json.dumps({"ready": True}) + "\n")
     sys.stdout.flush()
-    for raw in sys.stdin:
+    while True:
+        ready, _, _ = select.select([sys.stdin], [], [], IDLE_EXIT_SECONDS)
+        if not ready:
+            # Free ~23 MB RAM when idle; a11y.py respawns transparently in ~65 ms on demand
+            return 0
+        raw = sys.stdin.readline()
+        if not raw:
+            return 0
         line = raw.strip()
         if not line:
             continue

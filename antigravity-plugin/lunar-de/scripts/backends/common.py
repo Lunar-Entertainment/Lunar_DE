@@ -204,7 +204,16 @@ def list_monitors(display: str | None = None, force: bool = False) -> list[dict[
             return cached
 
     monitors: list[dict[str, Any]] = []
-    if has_cmd("xrandr"):
+    try:
+        from . import x11_fast
+
+        fast_mons = x11_fast.get_monitors_fast(disp)
+        if fast_mons:
+            monitors = fast_mons
+    except Exception:
+        monitors = []
+
+    if not monitors and has_cmd("xrandr"):
         res = run_cmd(["xrandr", "--listmonitors"], display=disp, timeout=3.0)
         if res["ok"] and res["stdout"]:
             pat = re.compile(r"^\s*(\d+):\s+\+(\*?)(\S+)\s+(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)\s+(\S+)")

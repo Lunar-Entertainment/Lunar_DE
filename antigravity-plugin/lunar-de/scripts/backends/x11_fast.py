@@ -163,14 +163,31 @@ class _XEvent(ctypes.Union):
     _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
 
 
+class _XRRMonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_ulong),
+        ("primary", ctypes.c_int),
+        ("automatic", ctypes.c_int),
+        ("noutput", ctypes.c_int),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("mwidth", ctypes.c_int),
+        ("mheight", ctypes.c_int),
+        ("outputs", ctypes.c_void_p),
+    ]
+
+
 _X11_LIB: Any = None
 _XTST_LIB: Any = None
+_XRANDR_LIB: Any = None
 _X11_ERR_CB: Any = None
 _INIT_LOCK = threading.Lock()
 
 
 def _load_libs() -> tuple[Any, Any]:
-    global _X11_LIB, _XTST_LIB, _X11_ERR_CB
+    global _X11_LIB, _XTST_LIB, _XRANDR_LIB, _X11_ERR_CB
     with _INIT_LOCK:
         if _X11_LIB is not None:
             return _X11_LIB, _XTST_LIB
@@ -241,6 +258,8 @@ def _load_libs() -> tuple[Any, Any]:
         x11.XStringToKeysym.restype = ctypes.c_ulong
         x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XGetAtomName.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XGetAtomName.restype = ctypes.c_void_p
 
         xtst: Any = None
         try:
@@ -254,8 +273,19 @@ def _load_libs() -> tuple[Any, Any]:
         except OSError:
             xtst = None
 
+        xrandr: Any = None
+        try:
+            xrandr = ctypes.cdll.LoadLibrary("libXrandr.so.2")
+            xrandr.XRRGetMonitors.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            xrandr.XRRGetMonitors.restype = ctypes.POINTER(_XRRMonitorInfo)
+            xrandr.XRRFreeMonitors.argtypes = [ctypes.POINTER(_XRRMonitorInfo)]
+            xrandr.XRRFreeMonitors.restype = None
+        except OSError:
+            xrandr = None
+
         _X11_LIB = x11
         _XTST_LIB = xtst
+        _XRANDR_LIB = xrandr
         return x11, xtst
 
 
@@ -531,6 +561,50 @@ def send_lunar_panel_action(d0: int, d1: int = 0, d2: int = 0, display: str | No
     if not pwin:
         return False
     return send_client_message(display, pwin, "_LUNAR_PANEL_ACTION", d0, d1, d2)
+
+
+def get_monitors_fast(display: str | None = None) -> list[dict[str, Any]] | None:
+    """Query active XRandR monitors in-process (<0.3 ms) without spawning xrandr."""
+    cli = _get_client(display)
+    if _XRANDR_LIB is None:
+        return None
+    with cli.lock:
+        if not cli.ensure_open():
+            return None
+        n_mon = ctypes.c_int(0)
+        infos = _XRANDR_LIB.XRRGetMonitors(cli.dpy, cli.root, 1, ctypes.byref(n_mon))
+        if not infos or n_mon.value <= 0:
+            if infos:
+                _XRANDR_LIB.XRRFreeMonitors(infos)
+            return None
+        out: list[dict[str, Any]] = []
+        try:
+            for i in range(int(n_mon.value)):
+                mi = infos[i]
+                if mi.width <= 0 or mi.height <= 0:
+                    continue
+                name = f"Monitor-{i}"
+                if mi.name:
+                    ptr = cli.x11.XGetAtomName(cli.dpy, mi.name)
+                    if ptr:
+                        try:
+                            name = ctypes.string_at(ptr).decode("utf-8", errors="replace")
+                        finally:
+                            cli.x11.XFree(ptr)
+                out.append(
+                    {
+                        "index": i,
+                        "primary": bool(mi.primary),
+                        "name": name,
+                        "width": int(mi.width),
+                        "height": int(mi.height),
+                        "x": int(mi.x),
+                        "y": int(mi.y),
+                    }
+                )
+        finally:
+            _XRANDR_LIB.XRRFreeMonitors(infos)
+        return out
 
 
 def get_workspaces(display: str | None = None) -> dict[str, Any]:

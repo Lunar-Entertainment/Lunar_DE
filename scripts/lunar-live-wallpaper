@@ -295,15 +295,78 @@ def resolve_source(source: str) -> dict[str, Any]:
     }
 
 
+def _find_gl_runner() -> str:
+    here = Path(__file__).resolve().parent
+    for cand in (
+        here / "lunar-gl-wallpaper",
+        here.parent / "build" / "lunar-gl-wallpaper",
+        Path("/usr/bin/lunar-gl-wallpaper"),
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return shutil.which("lunar-gl-wallpaper") or ""
+
+
+def _is_native_glsl_scene(item: dict[str, Any]) -> bool:
+    if item.get("type") != "html":
+        return False
+    p = item.get("path", "")
+    if not p or p.startswith(("http://", "https://")):
+        return False
+    if p.startswith("file://"):
+        p = urllib.parse.urlparse(p).path
+    try:
+        txt = Path(p).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if "const vsSrc =" not in txt or "const fsSrc =" not in txt:
+        return False
+    if "u_res" not in txt or "u_time" not in txt:
+        return False
+    # Exclude scenes referencing external textures/audio/videos
+    if any(tok in txt for tok in ("texImage2D", "<video", "<audio", "AudioContext", "new Image")):
+        return False
+    return True
+
+
+def _normalize_fps(val: Any) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 30
+    if n <= 0:
+        return 0
+    if n <= 24:
+        return 24
+    if n <= 45:
+        return 30
+    return 60
+
+
+def _normalize_scale(val: Any) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 100
+    return 75 if n <= 85 else 100
+
+
 def detect_engine(item: dict[str, Any], requested: str) -> str:
     req = (requested or "auto").strip().lower()
+    is_xephyr = os.environ.get("LUNAR_XEPHYR") == "1"
+    gl_bin = _find_gl_runner()
+    can_gl = bool(gl_bin) and not is_xephyr and _is_native_glsl_scene(item)
     if req == "mpv":
         return "mpv" if shutil.which("mpv") else "webkit"
+    if req == "gl":
+        return "gl" if can_gl else "webkit"
     if req == "webkit":
         return "webkit"
-    # Auto: prefer mpv for video formats when mpv is installed; webkit for html/url
+    # Auto: mpv for video, native C++ GLX runner for single-pass GLSL shaders, webkit otherwise
     if item["type"] == "video":
         return "mpv" if shutil.which("mpv") else "webkit"
+    if can_gl:
+        return "gl"
     return "webkit"
 
 
@@ -352,6 +415,13 @@ def notify_wm_reload_wallpaper() -> None:
         lib.XFlush.restype = ctypes.c_int
         lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
         lib.XCloseDisplay.restype = ctypes.c_int
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XSync.restype = ctypes.c_int
+        _err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _err_cb = _err_cb_type(lambda _d, _e: 0)
+        lib.XSetErrorHandler.argtypes = [_err_cb_type]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+        lib.XSetErrorHandler(_err_cb)
         dpy = lib.XOpenDisplay(disp.encode("utf-8"))
         if not dpy:
             return
@@ -392,7 +462,7 @@ def notify_wm_reload_wallpaper() -> None:
                         lib.XSendEvent(dpy, pwin, 0, 0, ctypes.byref(pev))
                 lib.XFree(pdata)
 
-            lib.XFlush(dpy)
+            lib.XSync(dpy, 0)
         finally:
             lib.XCloseDisplay(dpy)
     except Exception:
@@ -463,7 +533,9 @@ def _find_foreground_pids_for_display() -> list[int]:
         except OSError:
             continue
         args = [p.decode("utf-8", "ignore") for p in raw_cmd.split(b"\x00") if p]
-        if not any("lunar-live-wallpaper" in a for a in args) or "--foreground" not in args:
+        is_py_lw = any("lunar-live-wallpaper" in a for a in args) and "--foreground" in args
+        is_gl_lw = any("lunar-gl-wallpaper" in a for a in args)
+        if not is_py_lw and not is_gl_lw:
             continue
         try:
             raw_env = Path(f"/proc/{pid}/environ").read_bytes()
@@ -765,6 +837,8 @@ def run_daemon(
     engine_pref: str,
     mute: bool,
     pause_fullscreen: bool,
+    fps: int = 30,
+    scale: int = 100,
 ) -> int:
     # Must configure environment BEFORE importing GTK / WebKit2!
     os.environ["GDK_BACKEND"] = "x11"
@@ -776,8 +850,30 @@ def run_daemon(
         os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
         os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
+    fps = _normalize_fps(fps)
+    scale = _normalize_scale(scale)
     item = resolve_source(source)
     engine = detect_engine(item, engine_pref)
+    if engine == "gl":
+        gl_bin = _find_gl_runner()
+        if gl_bin:
+            p = item["path"]
+            if p.startswith("file://"):
+                p = urllib.parse.urlparse(p).path
+            cmd = [
+                gl_bin,
+                "--html", p,
+                "--fps", str(fps),
+                "--scale", str(scale),
+                "--pause-fullscreen", "1" if pause_fullscreen else "0",
+                "--pid-file", str(pid_file_path()),
+                "--state-file", str(state_file_path()),
+                "--id", item["id"],
+                "--title", item["title"],
+                "--thumbnail", item.get("thumbnail", ""),
+            ]
+            os.execv(gl_bin, cmd)
+        engine = "webkit"
 
     import cairo
     import gi
@@ -838,6 +934,8 @@ def run_daemon(
         "engine": engine,
         "mute": bool(mute),
         "pause_fullscreen": bool(pause_fullscreen),
+        "fps": fps,
+        "scale": scale,
         "paused": False,
         "paused_monitors": [],
         "monitors": 0,
@@ -951,6 +1049,13 @@ Object.defineProperty(window, '__lunarPaused', {
         except Exception as exc:
             sys.stderr.write(f"lunar-live-wallpaper: load_into_webview failed: {exc}\n")
 
+    shared_web_context = None
+    if engine == "webkit" and WebKit2 is not None:
+        try:
+            shared_web_context = WebKit2.WebContext.get_default()
+        except Exception:
+            shared_web_context = None
+
     def build_windows() -> None:
         cleanup_all()
         display = Gdk.Display.get_default()
@@ -1009,7 +1114,19 @@ Object.defineProperty(window, '__lunarPaused', {
                     if is_xephyr:
                         cmd += ["--vo=x11", "--hwdec=no", "--profile=fast"]
                     else:
-                        cmd += ["--vo=gpu,x11", "--hwdec=auto-safe", "--profile=fast", "--interpolation=no", "--vd-lavc-threads=2"]
+                        cmd += [
+                            "--vo=gpu,x11",
+                            "--hwdec=auto-safe",
+                            "--profile=fast",
+                            "--interpolation=no",
+                            "--vd-lavc-threads=2",
+                            "--framedrop=vo",
+                            "--scale=bilinear",
+                            "--cscale=bilinear",
+                            "--dscale=bilinear",
+                            "--deband=no",
+                            "--demuxer-max-bytes=16MiB",
+                        ]
                     if mute:
                         cmd.append("--no-audio")
                     cmd.append(item["path"])
@@ -1038,7 +1155,10 @@ Object.defineProperty(window, '__lunarPaused', {
                         "paused": False,
                     })
             else:
-                wv = WebKit2.WebView()
+                if shared_web_context is not None:
+                    wv = WebKit2.WebView.new_with_context(shared_web_context)
+                else:
+                    wv = WebKit2.WebView()
                 settings = wv.get_settings()
                 try:
                     settings.set_enable_webgl(True)
@@ -1079,8 +1199,12 @@ Object.defineProperty(window, '__lunarPaused', {
                     if target_wv not in webviews:
                         return
                     paused_lit = "true" if target_slot["paused"] else "false"
+                    scale_f = max(0.5, min(1.0, float(scale) / 100.0))
                     _eval_js(
                         target_wv,
+                        f"window.__lunarTargetFps = {int(fps)};"
+                        f"window.__lunarRenderScale = {scale_f:.3f};"
+                        f"if (typeof window.__lunarApplyPerf === 'function') window.__lunarApplyPerf({int(fps)}, {scale_f:.3f});"
                         f"window.__lunarPaused = {paused_lit};"
                         "if (typeof window.__lunarForceRedraw === 'function') window.__lunarForceRedraw();",
                     )
@@ -1182,112 +1306,209 @@ Object.defineProperty(window, '__lunarPaused', {
     write_state()
     notify_wm_reload_wallpaper()
 
-    # Setup lightweight X11 connection for per-monitor fullscreen auto-pause
+    # Setup lightweight X11 connection for event-driven per-monitor occlusion & lock pause
     # Never replace global XSetErrorHandler (clobbers GTK3/GDK3's handler); use GdkX11 error traps instead.
-    x11_state: dict[str, Any] = {"lib": None, "dpy": None, "atoms": {}}
-    if pause_fullscreen:
-        try:
-            xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
-            xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-            xlib.XOpenDisplay.restype = ctypes.c_void_p
-            xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-            xlib.XDefaultRootWindow.restype = ctypes.c_ulong
-            xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-            xlib.XInternAtom.restype = ctypes.c_ulong
-            xlib.XGetWindowProperty.argtypes = [
-                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
-                ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
-            ]
-            xlib.XGetWindowProperty.restype = ctypes.c_int
-            xlib.XGetGeometry.argtypes = [
-                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
-                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
-                ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
-            ]
-            xlib.XGetGeometry.restype = ctypes.c_int
-            xlib.XTranslateCoordinates.argtypes = [
-                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
-            ]
-            xlib.XTranslateCoordinates.restype = ctypes.c_int
-            xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            xlib.XSync.restype = ctypes.c_int
-            xlib.XFree.argtypes = [ctypes.c_void_p]
-            xlib.XFree.restype = ctypes.c_int
-            xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-            xlib.XCloseDisplay.restype = ctypes.c_int
-            dpy = xlib.XOpenDisplay(os.environ.get("DISPLAY", ":0").encode("utf-8"))
-            if dpy:
-                x11_state["lib"] = xlib
-                x11_state["dpy"] = dpy
-                x11_state["atoms"] = {
-                    "active": xlib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0),
-                    "state": xlib.XInternAtom(dpy, b"_NET_WM_STATE", 0),
-                    "fs": xlib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0),
-                    "max_h": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0),
-                    "max_v": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0),
-                    "hidden": xlib.XInternAtom(dpy, b"_NET_WM_STATE_HIDDEN", 0),
-                    "clients": xlib.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0),
-                    "cur_desk": xlib.XInternAtom(dpy, b"_NET_CURRENT_DESKTOP", 0),
-                    "wm_desk": xlib.XInternAtom(dpy, b"_NET_WM_DESKTOP", 0),
-                    "wm_state": xlib.XInternAtom(dpy, b"WM_STATE", 0),
-                }
-        except Exception:
-            pass
+    x11_state: dict[str, Any] = {"lib": None, "dpy": None, "atoms": {}, "io_watch": 0, "has_occ_prop": False}
+    try:
+        xlib = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xlib.XOpenDisplay.restype = ctypes.c_void_p
+        xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+        xlib.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        xlib.XConnectionNumber.restype = ctypes.c_int
+        xlib.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        xlib.XSelectInput.restype = ctypes.c_int
+        xlib.XPending.argtypes = [ctypes.c_void_p]
+        xlib.XPending.restype = ctypes.c_int
+        xlib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        xlib.XNextEvent.restype = ctypes.c_int
+        xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        xlib.XInternAtom.restype = ctypes.c_ulong
+        xlib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        xlib.XGetWindowProperty.restype = ctypes.c_int
+        xlib.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        xlib.XGetGeometry.restype = ctypes.c_int
+        xlib.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+        ]
+        xlib.XTranslateCoordinates.restype = ctypes.c_int
+        xlib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xlib.XSync.restype = ctypes.c_int
+        xlib.XFlush.argtypes = [ctypes.c_void_p]
+        xlib.XFlush.restype = ctypes.c_int
+        xlib.XFree.argtypes = [ctypes.c_void_p]
+        xlib.XFree.restype = ctypes.c_int
+        xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        xlib.XCloseDisplay.restype = ctypes.c_int
+        dpy = xlib.XOpenDisplay(os.environ.get("DISPLAY", ":0").encode("utf-8"))
+        if dpy:
+            root = xlib.XDefaultRootWindow(dpy)
+            xlib.XSelectInput(dpy, root, 1 << 22)  # PropertyChangeMask
+            xlib.XFlush(dpy)
+            x11_state["lib"] = xlib
+            x11_state["dpy"] = dpy
+            x11_state["root"] = root
+            x11_state["atoms"] = {
+                "active": xlib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0),
+                "state": xlib.XInternAtom(dpy, b"_NET_WM_STATE", 0),
+                "fs": xlib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0),
+                "max_h": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0),
+                "max_v": xlib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0),
+                "hidden": xlib.XInternAtom(dpy, b"_NET_WM_STATE_HIDDEN", 0),
+                "clients": xlib.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0),
+                "cur_desk": xlib.XInternAtom(dpy, b"_NET_CURRENT_DESKTOP", 0),
+                "wm_desk": xlib.XInternAtom(dpy, b"_NET_WM_DESKTOP", 0),
+                "wm_state": xlib.XInternAtom(dpy, b"WM_STATE", 0),
+                "occ_mon": xlib.XInternAtom(dpy, b"_LUNAR_OCCLUDED_MONITORS", 0),
+                "locked": xlib.XInternAtom(dpy, b"_LUNAR_SCREEN_LOCKED", 0),
+            }
+    except Exception:
+        pass
 
-    def poll_fullscreen() -> bool:
-        if not pause_fullscreen or not x11_state["dpy"]:
-            return False
-        try:
-            rects = [tuple(s["rect"]) for s in monitor_slots]
-            gdk_disp = Gdk.Display.get_default()
-            trapped = False
-            if gdk_disp is not None and isinstance(gdk_disp, GdkX11.X11Display):
-                gdk_disp.error_trap_push()
-                trapped = True
+    def _read_root_u32(atom_key: str) -> tuple[bool, int]:
+        xlib = x11_state["lib"]
+        dpy = x11_state["dpy"]
+        atom = x11_state["atoms"].get(atom_key, 0)
+        if not xlib or not dpy or not atom:
+            return (False, 0)
+        at = ctypes.c_ulong(0)
+        af = ctypes.c_int(0)
+        ni = ctypes.c_ulong(0)
+        ba = ctypes.c_ulong(0)
+        pdata = ctypes.c_void_p(0)
+        if xlib.XGetWindowProperty(
+            dpy, x11_state["root"], atom, 0, 1, 0, 6,  # XA_CARDINAL
+            ctypes.byref(at), ctypes.byref(af), ctypes.byref(ni), ctypes.byref(ba), ctypes.byref(pdata),
+        ) == 0 and pdata.value:
             try:
-                want_list = _check_occluded_monitors(
-                    x11_state["lib"], x11_state["dpy"], x11_state["atoms"], rects
-                )
+                if ni.value >= 1 and af.value == 32:
+                    return (True, int(ctypes.cast(pdata, ctypes.POINTER(ctypes.c_ulong))[0]))
             finally:
-                if trapped:
-                    try:
-                        x11_state["lib"].XSync(x11_state["dpy"], 0)
-                    except Exception:
-                        pass
-                    gdk_disp.error_trap_pop_ignored()
-            changed = False
-            for idx, slot in enumerate(monitor_slots):
-                want_p = bool(want_list[idx]) if idx < len(want_list) else False
-                if want_p != slot["paused"]:
-                    slot["paused"] = want_p
-                    changed = True
-                    if engine == "mpv":
-                        _mpv_ipc_set_pause(slot["mpv_sock"], want_p)
-                    elif slot["wv"] is not None:
-                        js = (
-                            f"window.__lunarPaused = {'true' if want_p else 'false'};"
-                            "if (typeof window.__lunarForceRedraw === 'function') window.__lunarForceRedraw();"
-                        )
-                        _eval_js(slot["wv"], js)
+                xlib.XFree(pdata)
+        return (False, 0)
+
+    def _apply_pause_mask(want_list: list[bool]) -> None:
+        changed = False
+        for idx, slot in enumerate(monitor_slots):
+            want_p = bool(want_list[idx]) if idx < len(want_list) else False
+            if want_p != slot["paused"]:
+                slot["paused"] = want_p
+                changed = True
+                if engine == "mpv":
+                    _mpv_ipc_set_pause(slot["mpv_sock"], want_p)
+                elif slot["wv"] is not None:
+                    js = (
+                        f"window.__lunarPaused = {'true' if want_p else 'false'};"
+                        "if (typeof window.__lunarForceRedraw === 'function') window.__lunarForceRedraw();"
+                    )
+                    _eval_js(slot["wv"], js)
+                    if not want_p:
                         try:
                             slot["wv"].queue_draw()
                             if slot["win"] is not None:
                                 slot["win"].queue_draw()
                         except Exception:
                             pass
-            if changed:
-                state_payload["paused_monitors"] = [bool(s["paused"]) for s in monitor_slots]
-                state_payload["paused"] = bool(monitor_slots and all(s["paused"] for s in monitor_slots))
-                write_state()
+        if changed:
+            state_payload["paused_monitors"] = [bool(s["paused"]) for s in monitor_slots]
+            state_payload["paused"] = bool(monitor_slots and all(s["paused"] for s in monitor_slots))
+            write_state()
+
+    def _sync_pause_state(allow_legacy_scan: bool = False) -> None:
+        if not x11_state["dpy"]:
+            return
+        _has_lock, lock_val = _read_root_u32("locked")
+        is_locked = (lock_val != 0)
+        has_occ, occ_mask = _read_root_u32("occ_mon")
+        x11_state["has_occ_prop"] = has_occ
+        n_slots = max(1, len(monitor_slots))
+        if is_locked:
+            _apply_pause_mask([True] * n_slots)
+            return
+        if not pause_fullscreen:
+            _apply_pause_mask([False] * n_slots)
+            return
+        if has_occ:
+            _apply_pause_mask([bool(occ_mask & (1 << i)) for i in range(n_slots)])
+            return
+        if not allow_legacy_scan:
+            return
+        rects = [tuple(s["rect"]) for s in monitor_slots]
+        gdk_disp = Gdk.Display.get_default()
+        trapped = False
+        if gdk_disp is not None and isinstance(gdk_disp, GdkX11.X11Display):
+            gdk_disp.error_trap_push()
+            trapped = True
+        try:
+            want_list = _check_occluded_monitors(
+                x11_state["lib"], x11_state["dpy"], x11_state["atoms"], rects
+            )
+        finally:
+            if trapped:
+                try:
+                    x11_state["lib"].XSync(x11_state["dpy"], 0)
+                except Exception:
+                    pass
+                gdk_disp.error_trap_pop_ignored()
+        _apply_pause_mask(want_list)
+
+    def _on_x11_fd(_source: Any, _cond: Any) -> bool:
+        xlib = x11_state["lib"]
+        dpy = x11_state["dpy"]
+        if not xlib or not dpy:
+            return False
+        occ_a = x11_state["atoms"].get("occ_mon", 0)
+        lock_a = x11_state["atoms"].get("locked", 0)
+        ev_buf = (ctypes.c_long * 24)()
+        need_sync = False
+        try:
+            while xlib.XPending(dpy) > 0:
+                xlib.XNextEvent(dpy, ev_buf)
+                etype = ctypes.cast(ev_buf, ctypes.POINTER(ctypes.c_int))[0]
+                if etype == 28:  # PropertyNotify
+                    # XPropertyEvent.atom is at offset 40 on 64-bit LP64 (type+pad+serial+send_event+dpy+win)
+                    class _XPropEv(ctypes.Structure):
+                        _fields_ = [
+                            ("type", ctypes.c_int),
+                            ("serial", ctypes.c_ulong),
+                            ("send_event", ctypes.c_int),
+                            ("display", ctypes.c_void_p),
+                            ("window", ctypes.c_ulong),
+                            ("atom", ctypes.c_ulong),
+                        ]
+                    pev = ctypes.cast(ev_buf, ctypes.POINTER(_XPropEv)).contents
+                    if pev.atom in (occ_a, lock_a):
+                        need_sync = True
         except Exception:
-            pass
+            return True
+        if need_sync:
+            _sync_pause_state(allow_legacy_scan=False)
         return True
 
-    if pause_fullscreen:
-        GLib.timeout_add(1000, poll_fullscreen)
+    def poll_fullscreen_fallback() -> bool:
+        if not x11_state["dpy"]:
+            return False
+        if not x11_state["has_occ_prop"]:
+            _sync_pause_state(allow_legacy_scan=True)
+        return True
+
+    if x11_state["dpy"]:
+        _sync_pause_state(allow_legacy_scan=True)
+        xfd = x11_state["lib"].XConnectionNumber(x11_state["dpy"])
+        x11_state["io_watch"] = GLib.io_add_watch(xfd, GLib.IO_IN, _on_x11_fd)
+        if pause_fullscreen and not x11_state["has_occ_prop"]:
+            GLib.timeout_add(10000, poll_fullscreen_fallback)
 
     def handle_sig(_signum: int, _frame: Any) -> None:
         GLib.idle_add(lambda: (Gtk.main_quit(), False)[1])
@@ -1298,6 +1519,12 @@ Object.defineProperty(window, '__lunarPaused', {
     try:
         Gtk.main()
     finally:
+        if x11_state.get("io_watch"):
+            try:
+                GLib.source_remove(x11_state["io_watch"])
+            except Exception:
+                pass
+            x11_state["io_watch"] = 0
         cleanup_all()
         if x11_state["lib"] and x11_state["dpy"]:
             try:
@@ -1315,7 +1542,11 @@ def launch_background(
     engine_pref: str,
     mute: bool,
     pause_fullscreen: bool,
+    fps: int = 30,
+    scale: int = 100,
 ) -> dict[str, Any]:
+    fps = _normalize_fps(fps)
+    scale = _normalize_scale(scale)
     item = resolve_source(source)
     update_settings_keys(
         {
@@ -1324,6 +1555,8 @@ def launch_background(
             "live_wallpaper_engine": engine_pref,
             "live_wallpaper_mute": "true" if mute else "false",
             "live_wallpaper_pause_fullscreen": "true" if pause_fullscreen else "false",
+            "live_wallpaper_fps": str(fps),
+            "live_wallpaper_scale": str(scale),
         }
     )
     # Trigger adaptive wallpaper color sync asynchronously when enabled
@@ -1342,37 +1575,80 @@ def launch_background(
                 )
     except Exception:
         pass
+    chosen_engine = detect_engine(item, engine_pref)
     with _daemon_lock():
         _stop_daemon_unlocked(update_ini=False)
-
-        cmd = [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "start",
-            item["id"],
-            "--foreground",
-            "--engine",
-            engine_pref,
-            "--mute" if mute else "--unmute",
-            "--pause-fullscreen" if pause_fullscreen else "--no-pause-fullscreen",
-        ]
         log_path = str(log_file_path())
-        with open(log_path, "ab") as lf:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=lf,
-                start_new_session=True,
-            )
-        # Wait briefly for PID file & window readiness
-        deadline = time.monotonic() + 2.5
-        while time.monotonic() < deadline:
-            if pid_file_path().is_file() and state_file_path().is_file():
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.05)
+        proc = None
+
+        if chosen_engine == "gl":
+            gl_bin = _find_gl_runner()
+            if gl_bin:
+                p = item["path"]
+                if p.startswith("file://"):
+                    p = urllib.parse.urlparse(p).path
+                gl_cmd = [
+                    gl_bin,
+                    "--html", p,
+                    "--fps", str(fps),
+                    "--scale", str(scale),
+                    "--pause-fullscreen", "1" if pause_fullscreen else "0",
+                    "--pid-file", str(pid_file_path()),
+                    "--state-file", str(state_file_path()),
+                    "--id", item["id"],
+                    "--title", item["title"],
+                    "--thumbnail", item.get("thumbnail", ""),
+                ]
+                with open(log_path, "ab") as lf:
+                    proc = subprocess.Popen(
+                        gl_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=lf,
+                        stderr=lf,
+                        start_new_session=True,
+                    )
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    if pid_file_path().is_file() and state_file_path().is_file():
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.04)
+                if proc.poll() is not None:
+                    # Seamless fallback to WebKit2 if GLX/shader fails
+                    chosen_engine = "webkit"
+                    proc = None
+
+        if proc is None:
+            fallback_eng = "webkit" if chosen_engine == "webkit" else engine_pref
+            cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "start",
+                item["id"],
+                "--foreground",
+                "--engine",
+                fallback_eng,
+                "--mute" if mute else "--unmute",
+                "--pause-fullscreen" if pause_fullscreen else "--no-pause-fullscreen",
+                "--fps", str(fps),
+                "--scale", str(scale),
+            ]
+            with open(log_path, "ab") as lf:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=lf,
+                    start_new_session=True,
+                )
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if pid_file_path().is_file() and state_file_path().is_file():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
 
     notify_wm_reload_wallpaper()
     return {
@@ -1381,7 +1657,9 @@ def launch_background(
         "id": item["id"],
         "title": item["title"],
         "type": item["type"],
-        "engine": detect_engine(item, engine_pref),
+        "engine": chosen_engine,
+        "fps": fps,
+        "scale": scale,
     }
 
 
@@ -1603,6 +1881,8 @@ def get_status() -> dict[str, Any]:
         "engine_pref": smap.get("live_wallpaper_engine", "auto"),
         "mute": smap.get("live_wallpaper_mute", "true") == "true",
         "pause_fullscreen": smap.get("live_wallpaper_pause_fullscreen", "true") == "true",
+        "fps": _normalize_fps(smap.get("live_wallpaper_fps", "30")),
+        "scale": _normalize_scale(smap.get("live_wallpaper_scale", "100")),
     }
     sf = state_file_path()
     if pid > 0 and sf.is_file():
@@ -1627,11 +1907,13 @@ def main() -> int:
     for cname in ("start", "set"):
         ps = sub.add_parser(cname)
         ps.add_argument("source", nargs="?", default="")
-        ps.add_argument("--engine", default="", choices=["", "auto", "mpv", "webkit"])
+        ps.add_argument("--engine", default="", choices=["", "auto", "gl", "mpv", "webkit"])
         ps.add_argument("--mute", dest="mute", action="store_true", default=None)
         ps.add_argument("--unmute", dest="mute", action="store_false")
         ps.add_argument("--pause-fullscreen", dest="pause_fs", action="store_true", default=None)
         ps.add_argument("--no-pause-fullscreen", dest="pause_fs", action="store_false")
+        ps.add_argument("--fps", type=int, default=None)
+        ps.add_argument("--scale", type=int, default=None)
         if cname == "start":
             ps.add_argument("--foreground", action="store_true")
 
@@ -1654,6 +1936,8 @@ def main() -> int:
     def_engine = smap.get("live_wallpaper_engine", "auto")
     def_mute = smap.get("live_wallpaper_mute", "true") == "true"
     def_pfs = smap.get("live_wallpaper_pause_fullscreen", "true") == "true"
+    def_fps = _normalize_fps(smap.get("live_wallpaper_fps", "30"))
+    def_scale = _normalize_scale(smap.get("live_wallpaper_scale", "100"))
     def_src = smap.get("live_wallpaper_source", "")
 
     if args.cmd == "list":
@@ -1685,9 +1969,11 @@ def main() -> int:
         eng = args.engine or def_engine
         mute = def_mute if args.mute is None else args.mute
         pfs = def_pfs if args.pause_fs is None else args.pause_fs
+        fps_v = def_fps if args.fps is None else _normalize_fps(args.fps)
+        scale_v = def_scale if args.scale is None else _normalize_scale(args.scale)
         if getattr(args, "foreground", False):
-            return run_daemon(src, eng, mute, pfs)
-        res = launch_background(src, eng, mute, pfs)
+            return run_daemon(src, eng, mute, pfs, fps_v, scale_v)
+        res = launch_background(src, eng, mute, pfs, fps_v, scale_v)
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
 
@@ -1695,7 +1981,7 @@ def main() -> int:
         if read_running_pid() > 0:
             res = stop_daemon(update_ini=True)
         else:
-            res = launch_background(def_src, def_engine, def_mute, def_pfs)
+            res = launch_background(def_src, def_engine, def_mute, def_pfs, def_fps, def_scale)
         print(json.dumps(res))
         return 0
 
@@ -1708,13 +1994,13 @@ def main() -> int:
         cur_idx = next((i for i, it in enumerate(items) if it["id"] == cur_id), -1)
         step = 1 if args.cmd == "next" else -1
         nxt = items[(cur_idx + step) % len(items)]
-        res = launch_background(nxt["id"], def_engine, def_mute, def_pfs)
+        res = launch_background(nxt["id"], def_engine, def_mute, def_pfs, def_fps, def_scale)
         print(json.dumps(res))
         return 0
 
     if args.cmd == "autostart":
         if smap.get("live_wallpaper_enabled", "false") == "true":
-            res = launch_background(def_src, def_engine, def_mute, def_pfs)
+            res = launch_background(def_src, def_engine, def_mute, def_pfs, def_fps, def_scale)
             print(json.dumps(res))
             return 0 if res.get("ok") else 1
         stop_daemon(update_ini=False)
@@ -1723,7 +2009,7 @@ def main() -> int:
     if args.cmd == "add":
         info = cmd_add(args.path, args.name)
         if args.apply:
-            res = launch_background(info["id"], def_engine, def_mute, def_pfs)
+            res = launch_background(info["id"], def_engine, def_mute, def_pfs, def_fps, def_scale)
             info["applied"] = res
         print(json.dumps(info, indent=2))
         return 0

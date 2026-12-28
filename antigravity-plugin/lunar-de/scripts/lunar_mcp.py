@@ -10,6 +10,7 @@ Combines Lunar DE native shell control and general PC automation into ONE fast s
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from backends import a11y, common, media_sys, x11_fast  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "lunar-de", "version": "2.0.0"}
+SERVER_INFO = {"name": "lunar-de", "version": "2.1.0"}
 
 TOOLS: list[dict[str, Any]] = [
     # --- 1. Accessibility-First UI (Fast, Zero Images) ---
@@ -540,19 +541,29 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "get_context":
         t0 = time.monotonic()
-        wins = x11_fast.list_windows(disp)
-        act = x11_fast.get_active_window(disp)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_a11y = pool.submit(a11y.status, disp)
+            f_audio = pool.submit(media_sys.audio_control, "status")
+            f_media = pool.submit(media_sys.media_control, "status")
+            wins = x11_fast.list_windows(disp)
+            act = x11_fast.get_active_window(disp)
+            ws = x11_fast.get_workspaces(disp)
+            mons = common.list_monitors(disp)
+            cur = x11_fast.get_cursor(disp)
+            a11y_st = f_a11y.result()
+            audio_st = f_audio.result()
+            media_st = f_media.result()
         ctx: dict[str, Any] = {
             "ok": True,
             "display": disp,
-            "workspace": x11_fast.get_workspaces(disp),
+            "workspace": ws,
             "active_window": act,
             "windows": wins.get("windows", []),
-            "monitors": common.list_monitors(disp),
-            "cursor": x11_fast.get_cursor(disp),
-            "a11y": a11y.status(disp),
-            "audio": media_sys.audio_control("status"),
-            "media": media_sys.media_control("status"),
+            "monitors": mons,
+            "cursor": cur,
+            "a11y": a11y_st,
+            "audio": audio_st,
+            "media": media_st,
         }
         if args.get("include_ui"):
             ctx["ui"] = a11y.ui_snapshot(scope="active", display=disp)

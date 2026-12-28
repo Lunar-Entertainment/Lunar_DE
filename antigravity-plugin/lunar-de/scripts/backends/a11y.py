@@ -28,18 +28,23 @@ def ensure_a11y_enabled() -> bool:
     if _ENSURED_BUS:
         return True
     _ENSURED_BUS = True
-    r = run_cmd(
-        [
-            "gdbus", "call", "--session",
-            "--dest", "org.a11y.Bus",
-            "--object-path", "/org/a11y/bus",
-            "--method", "org.freedesktop.DBus.Properties.Set",
-            "org.a11y.Status", "IsEnabled", "<true>",
-        ],
-        timeout=2.0,
-    )
-    run_cmd(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"], timeout=1.5)
-    return r["ok"]
+
+    def _enable_bg() -> None:
+        run_cmd(
+            [
+                "gdbus", "call", "--session",
+                "--dest", "org.a11y.Bus",
+                "--object-path", "/org/a11y/bus",
+                "--method", "org.freedesktop.DBus.Properties.Set",
+                "org.a11y.Status", "IsEnabled", "<true>",
+            ],
+            timeout=2.0,
+        )
+        run_cmd(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"], timeout=1.5)
+
+    # Lunar DE session already enables AT-SPI2 at startup; run verification non-blocking
+    threading.Thread(target=_enable_bg, name="a11y-ensure", daemon=True).start()
+    return True
 
 
 def shutdown_worker() -> None:

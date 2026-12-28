@@ -390,11 +390,13 @@ if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
     WIDGETS_TOOL="${BIN_DIR}/lunar-widgets"
     [[ -x "${WIDGETS_TOOL}" ]] || WIDGETS_TOOL="$(command -v lunar-widgets || true)"
     if [[ -n "${WIDGETS_TOOL}" && -x "${WIDGETS_TOOL}" ]]; then
-        pkill -u "${UID_TAG}" -TERM -f '[l]unar-widgets daemon' 2>/dev/null || true
+        "${WIDGETS_TOOL}" stop 2>/dev/null || true
+        pkill -u "${UID_TAG}" -TERM -f '[l]unar-widgets (daemon|autostart)' 2>/dev/null || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            pgrep -u "${UID_TAG}" -f '[l]unar-widgets daemon' >/dev/null 2>&1 || break
+            pgrep -u "${UID_TAG}" -f '[l]unar-widgets (daemon|autostart)' >/dev/null 2>&1 || break
             sleep 0.1
         done
+        pkill -u "${UID_TAG}" -KILL -f '[l]unar-widgets (daemon|autostart)' 2>/dev/null || true
         setsid "${WIDGETS_TOOL}" autostart </dev/null >"/tmp/lunar-widgets-${UID_TAG}.log" 2>&1 &
     fi
 
