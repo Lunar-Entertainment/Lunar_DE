@@ -988,8 +988,12 @@ bool Panel::init(const char* display_name) {
                                    XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
     }
 
-    xcb_map_window(conn_, win_);
-    panel_mapped_ = true;
+    if (!is_taskbar_hidden()) {
+        xcb_map_window(conn_, win_);
+        panel_mapped_ = true;
+    } else {
+        panel_mapped_ = false;
+    }
     refresh_current_desktop();
     refresh_active_window();
     refresh_client_list();
@@ -1081,8 +1085,29 @@ void Panel::apply_panel_window_geometry() {
     }
     applied_win_w_ = width_;
     applied_win_h_ = height_;
-    if (need_unmap_remap) {
+    if (need_unmap_remap && !is_taskbar_hidden()) {
         xcb_map_window(conn_, win_);
+    }
+}
+
+void Panel::sync_taskbar_visibility() {
+    if (!conn_ || win_ == XCB_WINDOW_NONE) return;
+    if (is_taskbar_hidden()) {
+        if (panel_mapped_) {
+            xcb_unmap_window(conn_, win_);
+            panel_mapped_ = false;
+        }
+        panel_hidden_for_grid_ = false;
+        publish_dock_properties();
+    } else {
+        publish_dock_properties();
+        if (!panel_mapped_) {
+            if (compositor_active_) {
+                set_window_opacity(conn_, net_wm_opacity_atom_, win_, 1.0f);
+            }
+            xcb_map_window(conn_, win_);
+            panel_mapped_ = true;
+        }
     }
 }
 
@@ -1272,6 +1297,11 @@ void Panel::publish_dock_properties() {
     xcb_ewmh_set_wm_window_type(&ewmh_, win_, 1, &dock_type);
 
     xcb_ewmh_wm_strut_partial_t strut{};
+    if (is_taskbar_hidden()) {
+        xcb_ewmh_set_wm_strut_partial(&ewmh_, win_, strut);
+        xcb_ewmh_set_wm_strut(&ewmh_, win_, 0, 0, 0, 0);
+        return;
+    }
     if (is_bottom_bar()) {
         int root_h = static_cast<int>(screen_->height_in_pixels);
         auto gcookie = xcb_get_geometry(conn_, screen_->root);
@@ -2487,7 +2517,8 @@ void Panel::on_client_message(const xcb_client_message_event_t* ev) {
     const uint32_t action = ev->data.data32[0];
     switch (action) {
     case ipc::kPanelToggleAppMenu:
-        if (ev->data.data32[1] == 1 && settings_.super_opens_fullscreen_grid) {
+        if ((ev->data.data32[1] == 1 && settings_.super_opens_fullscreen_grid) ||
+            is_taskbar_hidden()) {
             open_popup(popup_kind_ == PopupKind::GnomeAppGrid
                            ? PopupKind::None
                            : PopupKind::GnomeAppGrid);
@@ -3238,13 +3269,13 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
                             lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &mode);
     }
 
-    if (kind == PopupKind::GnomeAppGrid && compositor_active_) {
+    if (kind == PopupKind::GnomeAppGrid && compositor_active_ && panel_mapped_ && !is_taskbar_hidden()) {
         if (!panel_hidden_for_grid_ && win_ != XCB_WINDOW_NONE) {
             set_window_opacity(conn_, net_wm_opacity_atom_, win_, 0.0f);
             panel_hidden_for_grid_ = true;
         }
     } else if (panel_hidden_for_grid_) {
-        if (win_ != XCB_WINDOW_NONE) {
+        if (win_ != XCB_WINDOW_NONE && panel_mapped_ && !is_taskbar_hidden()) {
             set_window_opacity(conn_, net_wm_opacity_atom_, win_, 1.0f);
         }
         panel_hidden_for_grid_ = false;
@@ -7418,6 +7449,7 @@ void Panel::draw_status_icons(int right_edge_x) {
 }
 
 void Panel::redraw() {
+    if (!panel_mapped_ || is_taskbar_hidden()) return;
     if (backbuf_ == XCB_PIXMAP_NONE || gc_ == XCB_NONE) return;
 
     std::copy_n(bg_strip_.pixels.begin(),
@@ -9087,7 +9119,7 @@ void Panel::reload_settings() {
     apply_panel_window_geometry();
     recreate_backbuffer();
     rebuild_background_strip(false);
-    publish_dock_properties();
+    sync_taskbar_visibility();
     last_clock_ = format_clock();
     redraw();
     if (popup_kind_ != PopupKind::None) {

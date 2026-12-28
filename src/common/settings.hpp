@@ -32,15 +32,22 @@ struct LunarSettings {
     int window_border_width = 2;           // 1..4
     bool show_window_titlebars = true;
     bool windows_cover_taskbar = false;    // allow non-fullscreen windows to cover taskbar
+    bool hide_taskbar = false;             // completely remove taskbar (requires super_opens_fullscreen_grid)
     bool separate_open_windows = false;    // show all open windows separately next to pinned apps
     bool window_animations = true;
     int workspaces = 4;                    // 1..unlimited (dynamic)
     bool super_opens_fullscreen_grid = false;
+
+    bool effective_hide_taskbar() const noexcept {
+        return hide_taskbar && super_opens_fullscreen_grid;
+    }
     bool live_wallpaper_enabled = false;
     std::string live_wallpaper_source;     // preset id or file/URL
-    std::string live_wallpaper_engine = "auto"; // auto, mpv, webkit
+    std::string live_wallpaper_engine = "auto"; // auto, gl, mpv, webkit
     bool live_wallpaper_mute = true;
     bool live_wallpaper_pause_fullscreen = true;
+    int live_wallpaper_fps = 30;           // 0 (unlimited), 24, 30, 60
+    int live_wallpaper_scale = 100;        // 75 (Eco 0.75x), 100 (Native 1.0x)
     std::string terminal_theme = "midnight"; // midnight, aurora, cyber, ember, frost
     int terminal_opacity = 92;             // 75..100
     std::string cursor_theme = "Lunar-Midnight";
@@ -218,10 +225,22 @@ inline std::string normalize_accent_color(std::string v) {
 
 inline std::string normalize_live_engine(std::string v) {
     v = detail::lower_ascii(detail::trim_ws(v));
-    if (v == "auto" || v == "mpv" || v == "webkit") {
+    if (v == "auto" || v == "gl" || v == "mpv" || v == "webkit") {
         return v;
     }
     return "auto";
+}
+
+inline int normalize_live_fps(int v) noexcept {
+    if (v == 0 || v == 24 || v == 30 || v == 60) return v;
+    if (v < 0) return 0;
+    if (v <= 24) return 24;
+    if (v <= 45) return 30;
+    return 60;
+}
+
+inline int normalize_live_scale(int v) noexcept {
+    return (v <= 85) ? 75 : 100;
 }
 
 inline std::string normalize_terminal_theme(std::string v) {
@@ -419,6 +438,8 @@ inline LunarSettings load_lunar_settings() {
                 s.show_window_titlebars = detail::parse_bool_val(v, s.show_window_titlebars);
             } else if (k == "windows_cover_taskbar") {
                 s.windows_cover_taskbar = detail::parse_bool_val(v, s.windows_cover_taskbar);
+            } else if (k == "hide_taskbar") {
+                s.hide_taskbar = detail::parse_bool_val(v, s.hide_taskbar);
             } else if (k == "separate_open_windows") {
                 s.separate_open_windows = detail::parse_bool_val(v, s.separate_open_windows);
             } else if (k == "window_animations") {
@@ -437,6 +458,10 @@ inline LunarSettings load_lunar_settings() {
                 s.live_wallpaper_mute = detail::parse_bool_val(v, s.live_wallpaper_mute);
             } else if (k == "live_wallpaper_pause_fullscreen") {
                 s.live_wallpaper_pause_fullscreen = detail::parse_bool_val(v, s.live_wallpaper_pause_fullscreen);
+            } else if (k == "live_wallpaper_fps") {
+                s.live_wallpaper_fps = normalize_live_fps(detail::parse_int_val(v, s.live_wallpaper_fps, 0, 144));
+            } else if (k == "live_wallpaper_scale") {
+                s.live_wallpaper_scale = normalize_live_scale(detail::parse_int_val(v, s.live_wallpaper_scale, 50, 100));
             } else if (k == "terminal_theme") {
                 s.terminal_theme = normalize_terminal_theme(v);
             } else if (k == "terminal_opacity") {
@@ -481,6 +506,9 @@ inline LunarSettings load_lunar_settings() {
             s.panel_layout = normalize_panel_layout(lval);
         }
     }
+    if (!s.super_opens_fullscreen_grid) {
+        s.hide_taskbar = false;
+    }
     return s;
 }
 
@@ -501,11 +529,16 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
     s.window_border_width = std::clamp(s.window_border_width, 1, 4);
     s.workspaces = std::max(1, s.workspaces);
     s.live_wallpaper_engine = normalize_live_engine(s.live_wallpaper_engine);
+    s.live_wallpaper_fps = normalize_live_fps(s.live_wallpaper_fps);
+    s.live_wallpaper_scale = normalize_live_scale(s.live_wallpaper_scale);
     s.terminal_theme = normalize_terminal_theme(s.terminal_theme);
     s.terminal_opacity = std::clamp(s.terminal_opacity, 55, 100);
     if (s.cursor_theme.empty()) s.cursor_theme = "Lunar-Midnight";
     s.cursor_size = std::clamp(s.cursor_size, 16, 64);
     s.connect_port = std::clamp(s.connect_port, 1024, 65535);
+    if (!s.super_opens_fullscreen_grid) {
+        s.hide_taskbar = false;
+    }
 
     const std::filesystem::path ini_path = dir / "settings.ini";
     const std::filesystem::path tmp_path = dir / ("settings.ini.tmp." + std::to_string(getpid()));
@@ -529,6 +562,7 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
             << "window_border_width=" << s.window_border_width << '\n'
             << "show_window_titlebars=" << (s.show_window_titlebars ? "true" : "false") << '\n'
             << "windows_cover_taskbar=" << (s.windows_cover_taskbar ? "true" : "false") << '\n'
+            << "hide_taskbar=" << (s.hide_taskbar ? "true" : "false") << '\n'
             << "separate_open_windows=" << (s.separate_open_windows ? "true" : "false") << '\n'
             << "window_animations=" << (s.window_animations ? "true" : "false") << '\n'
             << "workspaces=" << s.workspaces << '\n'
@@ -540,6 +574,8 @@ inline bool save_lunar_settings(const LunarSettings& raw_in) {
             << "live_wallpaper_mute=" << (s.live_wallpaper_mute ? "true" : "false") << '\n'
             << "live_wallpaper_pause_fullscreen="
             << (s.live_wallpaper_pause_fullscreen ? "true" : "false") << '\n'
+            << "live_wallpaper_fps=" << s.live_wallpaper_fps << '\n'
+            << "live_wallpaper_scale=" << s.live_wallpaper_scale << '\n'
             << "terminal_theme=" << s.terminal_theme << '\n'
             << "terminal_opacity=" << s.terminal_opacity << '\n'
             << "cursor_theme=" << s.cursor_theme << '\n'

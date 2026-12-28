@@ -212,6 +212,8 @@ private:
                               uint16_t& out_w, uint16_t& out_h) const noexcept;
     const char* layout_display_name(BarLayout layout) const noexcept;
     void apply_panel_window_geometry();
+    void sync_taskbar_visibility();
+    bool is_taskbar_hidden() const noexcept { return settings_.effective_hide_taskbar(); }
     void rebuild_background_strip(bool animate = false, bool refresh_live_wp = true);
     void send_wm_action(uint32_t action, uint32_t arg1 = 0);
     void send_wm_reload_wallpaper();
@@ -280,6 +282,8 @@ private:
     void connect_notify_daemon();
     bool flush_notify_tx();
     bool poll_notify_ipc();
+    void init_inotify();
+    void poll_inotify();
     void send_notify_command(const std::string& json_line);
     int compute_notif_card_height(const NotifyItem& n) const;
     int compute_notif_max_scroll() const;
@@ -425,7 +429,9 @@ private:
     xcb_atom_t lunar_panel_action_atom_ = XCB_ATOM_NONE;
     xcb_atom_t lunar_wm_action_atom_ = XCB_ATOM_NONE;
     xcb_atom_t lunar_popup_open_atom_ = XCB_ATOM_NONE;
+    xcb_atom_t lunar_popup_win_atom_ = XCB_ATOM_NONE;
     xcb_atom_t net_wm_opacity_atom_ = XCB_ATOM_NONE;
+    bool panel_hidden_for_grid_ = false;
 
     FontRenderer font_bold_;
     FontRenderer font_regular_;
@@ -547,6 +553,7 @@ private:
         std::vector<NotifActionHit> actions;
     };
     int notify_fd_ = -1;
+    int inotify_fd_ = -1;
     std::string notify_rx_buf_;
     std::string notify_tx_buf_;
     std::chrono::steady_clock::time_point last_notify_retry_time_{};

@@ -3600,7 +3600,7 @@ Rect WindowManager::strut_workarea_for_monitor(const Rect& mon) const noexcept {
 }
 
 Rect WindowManager::workarea_for_monitor(const Rect& mon) const noexcept {
-    if (settings_.windows_cover_taskbar) {
+    if (settings_.windows_cover_taskbar || settings_.effective_hide_taskbar()) {
         return mon;
     }
     return strut_workarea_for_monitor(mon);
