@@ -869,14 +869,19 @@ def prepare_direct_executable_metadata(exe_path: Path, pin_id: str) -> None:
             parent / f"{stem}.png",
             parent / "icon.png",
             parent / "resources" / "icon.png",
+            parent / "resources" / "app" / "icon.png",
+            parent / "resources" / "app.asar.unpacked" / "icon.png",
             parent / ".DirIcon",
             parent / f"{stem}.svg",
             parent / "icon.svg",
+            parent / "resources" / "app.asar.unpacked" / "icon.ico",
+            parent / "resources" / "icon.ico",
+            parent / "icon.ico",
         ]
         if meta.get("Icon"):
             hint = meta["Icon"]
             cands.insert(0, Path(hint) if hint.startswith("/") else (parent / hint))
-            if not hint.endswith((".png", ".svg")):
+            if not hint.endswith((".png", ".svg", ".ico")):
                 cands.insert(1, parent / f"{hint}.png")
                 cands.insert(2, parent / f"{hint}.svg")
         for cand in cands:
@@ -887,6 +892,29 @@ def prepare_direct_executable_metadata(exe_path: Path, pin_id: str) -> None:
                         break
             except Exception:
                 pass
+        if not icon_saved:
+            asar_p = parent / "resources" / "app.asar"
+            if asar_p.is_file():
+                try:
+                    import json as _json
+                    with asar_p.open("rb") as af:
+                        hdr = af.read(16)
+                        if len(hdr) == 16:
+                            _, hdr_sz, _, str_len = struct.unpack("<IIII", hdr)
+                            ameta = _json.loads(af.read(str_len).decode("utf-8"))
+                            files = ameta.get("files", {}) if isinstance(ameta, dict) else {}
+                            info = files.get("icon.png")
+                            if isinstance(info, dict) and "offset" in info and "size" in info:
+                                af.seek(8 + hdr_sz + int(info["offset"]))
+                                png_bytes = af.read(int(info["size"]))
+                                if png_bytes.startswith(b"\x89PNG"):
+                                    cache_dir.mkdir(parents=True, exist_ok=True)
+                                    tmp = out_png.with_name(f"{out_png.name}.tmp.{os.getpid()}")
+                                    tmp.write_bytes(png_bytes)
+                                    os.replace(tmp, out_png)
+                                    icon_saved = True
+                except Exception:
+                    pass
 
     if meta.get("Name") or meta.get("StartupWMClass") or meta.get("Terminal"):
         try:

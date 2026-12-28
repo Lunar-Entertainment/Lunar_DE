@@ -364,7 +364,7 @@ bool is_generic_icon_stem(const std::string& raw_stem) {
 
 bool needs_icon_raster_cache(const std::string& src) {
     if (src.empty()) return false;
-    if (src.rfind("asar://", 0) == 0) return true;
+    if (src.rfind("asar://", 0) == 0 || src.rfind("appimage://", 0) == 0) return true;
     const fs::path p(src);
     if (p.filename() == ".DirIcon") return true;
     const std::string ext = to_lower(p.extension().string());
@@ -374,7 +374,7 @@ bool needs_icon_raster_cache(const std::string& src) {
 
 std::string make_icon_cache_path(const std::string& cache_dir, const std::string& app_id,
                                  const std::string& src) {
-    std::string stem = (src.rfind("asar://", 0) == 0)
+    std::string stem = (src.rfind("asar://", 0) == 0 || src.rfind("appimage://", 0) == 0)
                            ? fs::path(app_id).stem().string()
                            : fs::path(src).stem().string();
     std::string clean;
@@ -481,10 +481,40 @@ std::string next_exec_token(const std::string& cmd, size_t& pos) {
 std::string extract_first_command_token(const std::string& cmd) {
     const auto argv = parse_simple_argv(cmd);
     if (!argv.empty()) {
+        bool in_systemd_run = false;
         for (size_t i = 0; i < argv.size(); ++i) {
             const std::string& tok = argv[i];
             if (tok.empty()) continue;
-            if (tok == "env" || tok == "/usr/bin/env") continue;
+            const std::string base = fs::path(tok).filename().string();
+            if (in_systemd_run) {
+                if (tok == "--") {
+                    in_systemd_run = false;
+                    continue;
+                }
+                if (tok == "-p" || tok == "--property" || tok == "-E" || tok == "--setenv" ||
+                    tok == "-u" || tok == "--unit" || tok == "--slice" ||
+                    tok == "--working-directory" || tok == "--description") {
+                    if (i + 1 < argv.size()) ++i;
+                    continue;
+                }
+                if (tok.front() == '-') continue;
+                in_systemd_run = false;
+            }
+            if (base == "systemd-run") {
+                in_systemd_run = true;
+                continue;
+            }
+            if (base == "env" || base == "nohup" || base == "gamemoderun" ||
+                base == "mangohud" || base == "prime-run" || base == "dbus-launch") {
+                continue;
+            }
+            if (base == "nice" || base == "ionice") {
+                while (i + 1 < argv.size() && !argv[i + 1].empty() && argv[i + 1].front() == '-') {
+                    ++i;
+                    if ((argv[i] == "-n" || argv[i] == "-c") && i + 1 < argv.size()) ++i;
+                }
+                continue;
+            }
             if (tok == "-i" || tok == "-u") {
                 if (tok == "-u" && i + 1 < argv.size()) ++i;
                 continue;
@@ -1155,7 +1185,11 @@ std::string AppRegistry::lookup_indexed_icon(const std::string& raw_name) const 
 
 std::string AppRegistry::resolve_app_icon_source(const DesktopApp& app) const {
     std::error_code ec;
-    if (!app.icon_name.empty()) {
+    const bool is_generic_exec_icon = (app.icon_name == "application-x-executable");
+    if (!app.icon_name.empty() && !is_generic_exec_icon) {
+        if (app.icon_name.rfind("asar://", 0) == 0 || app.icon_name.rfind("appimage://", 0) == 0) {
+            return app.icon_name;
+        }
         if (app.icon_name.front() == '/') {
             if (fs::exists(app.icon_name, ec) && fs::is_regular_file(app.icon_name, ec)) {
                 return app.icon_name;
@@ -1177,20 +1211,29 @@ std::string AppRegistry::resolve_app_icon_source(const DesktopApp& app) const {
         if (!hit.empty()) return hit;
     }
 
-    // Inspect app binary directory (Electron/custom bundles & app.asar resources)
+    // Inspect app binary directory (AppImages, Electron/custom bundles & app.asar resources)
     const std::string first_bin = extract_first_command_token(app.exec_cmd);
     const std::string exe_path = resolve_executable_path(first_bin);
     if (!exe_path.empty()) {
         const fs::path exe_p(exe_path);
+        const std::string exe_ext = to_lower(exe_p.extension().string());
+        if (exe_ext == ".appimage" && fs::exists(exe_p, ec) && fs::is_regular_file(exe_p, ec)) {
+            return "appimage://" + exe_p.string();
+        }
         const fs::path exe_dir = exe_p.parent_path();
         const std::string exe_stem = exe_p.stem().string();
-        const std::array<fs::path, 6> cands = {{
+        const std::array<fs::path, 11> cands = {{
             exe_dir / "resources" / "icon.png",
             exe_dir / "icon.png",
             exe_dir / "icon.svg",
             exe_dir / "resources" / "app" / "icon.png",
+            exe_dir / "resources" / "app.asar.unpacked" / "icon.png",
             exe_dir / (exe_stem + ".png"),
             exe_dir / "resources" / (exe_stem + ".png"),
+            exe_dir / "resources" / "app.asar.unpacked" / "icon.ico",
+            exe_dir / "resources" / "icon.ico",
+            exe_dir / "icon.ico",
+            exe_dir / ".DirIcon",
         }};
         for (const fs::path& cand : cands) {
             if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
@@ -1210,6 +1253,10 @@ std::string AppRegistry::resolve_app_icon_source(const DesktopApp& app) const {
             const std::string hit = lookup_indexed_icon(stem);
             if (!hit.empty()) return hit;
         }
+    }
+    if (is_generic_exec_icon) {
+        const std::string hit = lookup_indexed_icon("application-x-executable");
+        if (!hit.empty()) return hit;
     }
     return {};
 }
@@ -1850,21 +1897,35 @@ bool build_direct_executable_app(const std::string& raw_path, const AppRegistry&
 
     const fs::path parent_dir = p.parent_path();
     const std::string raw_stem = p.stem().string();
+    const std::string ext_low = to_lower(p.extension().string());
+    if (ext_low == ".appimage") {
+        out.icon_name = "appimage://" + abs_path;
+        return true;
+    }
     if (!parent_dir.empty() && fs::exists(parent_dir, ec) && fs::is_directory(parent_dir, ec)) {
-        const std::array<fs::path, 7> sib_cands = {{
+        const std::array<fs::path, 11> sib_cands = {{
             parent_dir / (raw_stem + ".png"),
             !wm_hint.empty() ? (parent_dir / (wm_hint + ".png")) : fs::path{},
             parent_dir / "icon.png",
             parent_dir / "resources" / "icon.png",
+            parent_dir / "resources" / "app" / "icon.png",
+            parent_dir / "resources" / "app.asar.unpacked" / "icon.png",
             parent_dir / ".DirIcon",
             parent_dir / (raw_stem + ".svg"),
             parent_dir / "icon.svg",
+            parent_dir / "resources" / "app.asar.unpacked" / "icon.ico",
+            parent_dir / "icon.ico",
         }};
         for (const fs::path& cand : sib_cands) {
             if (!cand.empty() && fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
                 out.icon_name = cand.string();
                 return true;
             }
+        }
+        const fs::path asar_path = parent_dir / "resources" / "app.asar";
+        if (fs::exists(asar_path, ec) && fs::is_regular_file(asar_path, ec)) {
+            out.icon_name = "asar://" + asar_path.string();
+            return true;
         }
     }
 
