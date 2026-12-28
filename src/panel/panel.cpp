@@ -18,6 +18,8 @@
 #include <iostream>
 #include <poll.h>
 #include <sstream>
+#include <string_view>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -680,7 +682,7 @@ bool has_lunar_tool(const std::string& resolved) {
 void build_x11_app_env(bool force_gnome_desktop,
                        std::vector<std::string>& storage,
                        std::vector<char*>& envp) {
-    static constexpr std::array<const char*, 19> kDropOrOverrideKeys = {
+    static constexpr std::array<const char*, 20> kDropOrOverrideKeys = {
         "WAYLAND_DISPLAY",
         "SESSION_MANAGER",
         "GNOME_DESKTOP_SESSION_ID",
@@ -688,6 +690,7 @@ void build_x11_app_env(bool force_gnome_desktop,
         "GTK_MODULES",
         "GTK3_MODULES",
         "QT_ACCESSIBILITY",
+        "ACCESSIBILITY_ENABLED",
         "GIO_USE_VFS",
         "GDK_BACKEND",
         "QT_QPA_PLATFORM",
@@ -732,8 +735,10 @@ void build_x11_app_env(bool force_gnome_desktop,
     storage.emplace_back("CLUTTER_BACKEND=x11");
     storage.emplace_back("ELECTRON_OZONE_PLATFORM_HINT=x11");
     storage.emplace_back("GTK_USE_PORTAL=0");
-    storage.emplace_back("NO_AT_BRIDGE=1");
-    storage.emplace_back("GTK_A11Y=none");
+    storage.emplace_back("NO_AT_BRIDGE=0");
+    storage.emplace_back("GTK_A11Y=atspi");
+    storage.emplace_back("QT_ACCESSIBILITY=1");
+    storage.emplace_back("ACCESSIBILITY_ENABLED=1");
     if (has_nvidia_gpu() && !has_webkit_dmabuf) {
         storage.emplace_back("WEBKIT_DISABLE_DMABUF_RENDERER=1");
     }
@@ -818,6 +823,10 @@ void fill_argb32_premul_buffer(const std::vector<uint32_t>& src,
 } // namespace
 
 Panel::~Panel() {
+    if (inotify_fd_ >= 0) {
+        close(inotify_fd_);
+        inotify_fd_ = -1;
+    }
     if (notify_fd_ >= 0) {
         close(notify_fd_);
         notify_fd_ = -1;
@@ -841,6 +850,9 @@ Panel::~Panel() {
                 xcb_delete_property(conn_, screen_->root, lunar_panel_win_atom_);
                 if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
                     xcb_delete_property(conn_, screen_->root, lunar_popup_open_atom_);
+                }
+                if (lunar_popup_win_atom_ != XCB_ATOM_NONE) {
+                    xcb_delete_property(conn_, screen_->root, lunar_popup_win_atom_);
                 }
             }
         }
@@ -895,6 +907,7 @@ bool Panel::init(const char* display_name) {
     lunar_panel_action_atom_ = intern_atom(conn_, ipc::kPanelActionAtom);
     lunar_wm_action_atom_ = intern_atom(conn_, ipc::kWmActionAtom);
     lunar_popup_open_atom_ = intern_atom(conn_, "_LUNAR_POPUP_OPEN");
+    lunar_popup_win_atom_ = intern_atom(conn_, "_LUNAR_POPUP_WINDOW");
     net_wm_opacity_atom_ = intern_atom(conn_, "_NET_WM_WINDOW_OPACITY");
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
     argb_visual_ = find_argb32_visual(conn_, screen_);
@@ -911,6 +924,9 @@ bool Panel::init(const char* display_name) {
         const uint32_t zero = 0;
         xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
                             lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &zero);
+    }
+    if (lunar_popup_win_atom_ != XCB_ATOM_NONE) {
+        xcb_delete_property(conn_, screen_->root, lunar_popup_win_atom_);
     }
     last_live_stat_check_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
@@ -970,7 +986,9 @@ bool Panel::init(const char* display_name) {
     refresh_client_list();
     refresh_live_status(true);
     refresh_recording_status();
+    refresh_tray_items();
     refresh_background_apps();
+    init_inotify();
     connect_notify_daemon();
     last_clock_sec_ = std::time(nullptr);
     last_clock_ = format_clock();
@@ -1314,11 +1332,15 @@ int Panel::run() {
                     popup_dirty_ = true;
                 }
             }
-            if (refresh_recording_status()) {
-                panel_dirty_ = true;
+            if (inotify_fd_ < 0 || recording_active_) {
+                if (refresh_recording_status()) {
+                    panel_dirty_ = true;
+                }
             }
-            if (refresh_tray_items()) {
-                panel_dirty_ = true;
+            if (inotify_fd_ < 0) {
+                if (refresh_tray_items()) {
+                    panel_dirty_ = true;
+                }
             }
             if (notify_fd_ < 0 &&
                 (last_notify_retry_time_ == std::chrono::steady_clock::time_point{} ||
@@ -1326,7 +1348,7 @@ int Panel::run() {
                 last_notify_retry_time_ = tick_now;
                 connect_notify_daemon();
             }
-            const int64_t bg_interval = (popup_kind_ == PopupKind::BackgroundApps) ? 2 : 4;
+            const int64_t bg_interval = (popup_kind_ == PopupKind::BackgroundApps) ? 2 : 15;
             if (last_bg_scan_time_ == std::chrono::steady_clock::time_point{} ||
                 std::chrono::duration_cast<std::chrono::seconds>(tick_now - last_bg_scan_time_).count() >= bg_interval) {
                 const int prev_bg_only = bg_only_count_;
@@ -1353,10 +1375,12 @@ int Panel::run() {
             quick_pending_refresh_ = false;
             refresh_quick_status();
         }
-        if (refresh_live_status(false)) {
-            panel_dirty_ = true;
-            if (popup_kind_ == PopupKind::GeminiLive) {
-                popup_dirty_ = true;
+        if (inotify_fd_ < 0 || popup_kind_ == PopupKind::GeminiLive) {
+            if (refresh_live_status(false)) {
+                panel_dirty_ = true;
+                if (popup_kind_ == PopupKind::GeminiLive) {
+                    popup_dirty_ = true;
+                }
             }
         }
         if (quick_async_ && quick_async_->ready.exchange(false, std::memory_order_acq_rel)) {
@@ -1459,24 +1483,51 @@ int Panel::run() {
             continue;
         }
 
-        struct pollfd pfds[2]{};
+        struct pollfd pfds[3]{};
         nfds_t nfds = 1;
+        int notify_pfd_idx = -1;
+        int inotify_pfd_idx = -1;
         pfds[0].fd = xfd;
         pfds[0].events = POLLIN;
         if (notify_fd_ >= 0) {
-            pfds[1].fd = notify_fd_;
-            pfds[1].events = static_cast<short>(POLLIN | (!notify_tx_buf_.empty() ? POLLOUT : 0));
-            nfds = 2;
+            notify_pfd_idx = static_cast<int>(nfds);
+            pfds[nfds].fd = notify_fd_;
+            pfds[nfds].events = static_cast<short>(POLLIN | (!notify_tx_buf_.empty() ? POLLOUT : 0));
+            ++nfds;
         }
-        int poll_ms = 500;
+        if (inotify_fd_ >= 0) {
+            inotify_pfd_idx = static_cast<int>(nfds);
+            pfds[nfds].fd = inotify_fd_;
+            pfds[nfds].events = POLLIN;
+            ++nfds;
+        }
+        int poll_ms = 1000;
         if (has_active_popup_animation() || bg_fade_active_) {
             poll_ms = 14;
         } else if (quick_async_ && quick_async_->pending.load(std::memory_order_acquire)) {
             poll_ms = 35;
         } else if (popup_kind_ != PopupKind::None && !popup_kb_grabbed_) {
             poll_ms = 25;
-        } else if (popup_kind_ != PopupKind::None || recording_active_) {
+        } else if (popup_kind_ != PopupKind::None) {
             poll_ms = 250;
+        } else if (recording_active_ || settings_.clock_show_seconds || inotify_fd_ < 0 || notify_fd_ < 0) {
+            poll_ms = 500;
+        } else {
+            const std::time_t cur_s = std::time(nullptr);
+            const int ms_next_min = static_cast<int>((60 - (cur_s % 60)) * 1000 + 50);
+            poll_ms = std::clamp(ms_next_min, 250, 15000);
+            if (wallpaper_cycle_) {
+                const int interval_ms = std::max(5, settings_.wallpaper_cycle_seconds) * 1000;
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - last_cycle_time_).count();
+                const int rem_cycle = static_cast<int>(std::clamp<long long>(interval_ms - elapsed_ms, 50, 15000));
+                poll_ms = std::min(poll_ms, rem_cycle);
+            }
+        }
+        if (bg_pending_refresh_) {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                bg_pending_refresh_at_ - std::chrono::steady_clock::now()).count();
+            poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<long long>(rem, 10, 400)));
         }
         if (quick_pending_refresh_) {
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1487,8 +1538,8 @@ int Panel::run() {
         if (ret < 0 && errno != EINTR) {
             break;
         }
-        if (ret > 0 && nfds == 2) {
-            if (notify_fd_ >= 0 && (pfds[1].revents & POLLOUT)) {
+        if (ret > 0 && notify_pfd_idx >= 0) {
+            if (notify_fd_ >= 0 && (pfds[notify_pfd_idx].revents & POLLOUT)) {
                 int so_err = 0;
                 socklen_t so_len = sizeof(so_err);
                 if (getsockopt(notify_fd_, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) {
@@ -1500,7 +1551,7 @@ int Panel::run() {
                     flush_notify_tx();
                 }
             }
-            if (notify_fd_ >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (notify_fd_ >= 0 && (pfds[notify_pfd_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                 if (poll_notify_ipc()) {
                     panel_dirty_ = true;
                     if (popup_kind_ == PopupKind::NotificationCenter) {
@@ -1508,6 +1559,9 @@ int Panel::run() {
                     }
                 }
             }
+        }
+        if (ret > 0 && inotify_pfd_idx >= 0 && (pfds[inotify_pfd_idx].revents & POLLIN)) {
+            poll_inotify();
         }
     }
     return 0;
@@ -1591,6 +1645,8 @@ void Panel::on_property_notify(const xcb_property_notify_event_t* ev) {
             }
         } else if (ev->atom == ewmh_._NET_CLIENT_LIST) {
             refresh_client_list();
+            bg_pending_refresh_ = true;
+            bg_pending_refresh_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
             panel_dirty_ = true;
             if (popup_kind_ == PopupKind::GnomeAppGrid) {
                 popup_dirty_ = true;
@@ -2590,13 +2646,12 @@ void Panel::ensure_gnome_backdrop() {
             gnome_live_glass_active_ = true;
             const std::string key = "live-glass|" + active_live_wp_.id + "|" +
                                     std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
-            if (gnome_bg_key_ == key &&
-                gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+            if (gnome_bg_key_ == key && !gnome_bg_cache_.pixels.empty()) {
                 return;
             }
-            gnome_bg_cache_.width = popup_w_;
-            gnome_bg_cache_.height = popup_h_;
-            gnome_bg_cache_.pixels.assign(static_cast<size_t>(popup_w_) * popup_h_, 0x080c16u);
+            gnome_bg_cache_.width = 1;
+            gnome_bg_cache_.height = 1;
+            gnome_bg_cache_.pixels.assign(1, 0x080c16u);
             gnome_bg_key_ = key;
             return;
         }
@@ -2606,11 +2661,10 @@ void Panel::ensure_gnome_backdrop() {
             : resolve_wallpaper_path();
         const std::string key = "live-thumb|" + wp_src + "|" +
                                 std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
-        if (gnome_bg_key_ == key &&
-            gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+        if (gnome_bg_key_ == key && !gnome_bg_cache_.pixels.empty()) {
             return;
         }
-        gnome_bg_cache_ = make_blurred_backdrop(wp_src, popup_w_, popup_h_, 0x0b101b, 0.68f);
+        gnome_bg_cache_ = make_blurred_backdrop_small(wp_src, popup_w_, popup_h_, 0x0b101b, 0.68f);
         gnome_bg_key_ = key;
         return;
     }
@@ -2618,11 +2672,10 @@ void Panel::ensure_gnome_backdrop() {
     gnome_live_glass_active_ = false;
     const std::string wp_path = resolve_wallpaper_path();
     const std::string key = wp_path + "|" + std::to_string(popup_w_) + "x" + std::to_string(popup_h_);
-    if (gnome_bg_key_ == key &&
-        gnome_bg_cache_.pixels.size() == static_cast<size_t>(popup_w_) * popup_h_) {
+    if (gnome_bg_key_ == key && !gnome_bg_cache_.pixels.empty()) {
         return;
     }
-    gnome_bg_cache_ = make_blurred_backdrop(wp_path, popup_w_, popup_h_, 0x0b101b, 0.72f);
+    gnome_bg_cache_ = make_blurred_backdrop_small(wp_path, popup_w_, popup_h_, 0x0b101b, 0.72f);
     gnome_bg_key_ = key;
 }
 
@@ -3060,6 +3113,7 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
         update_filtered_wallpapers();
         set_popup_wm_name("lunar-popup");
     } else if (kind == PopupKind::GeminiLive) {
+        ensure_gemini_live_daemon_running();
         refresh_live_status(true);
         popup_w_ = 380;
         popup_h_ = 328;
@@ -3162,10 +3216,26 @@ void Panel::open_popup(PopupKind kind, int16_t anchor_x, int16_t anchor_y) {
     popup_canvas_.width = popup_w_;
     popup_canvas_.height = popup_h_;
     popup_canvas_.pixels.assign(static_cast<size_t>(popup_w_) * popup_h_, 0x161a22);
-    if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
-        const uint32_t one = 1;
+    if (lunar_popup_win_atom_ != XCB_ATOM_NONE) {
         xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
-                            lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &one);
+                            lunar_popup_win_atom_, XCB_ATOM_WINDOW, 32, 1, &popup_win_);
+    }
+    if (lunar_popup_open_atom_ != XCB_ATOM_NONE) {
+        const uint32_t mode = (kind == PopupKind::GnomeAppGrid) ? 2u : 1u;
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
+                            lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &mode);
+    }
+
+    if (kind == PopupKind::GnomeAppGrid && compositor_active_) {
+        if (!panel_hidden_for_grid_ && win_ != XCB_WINDOW_NONE) {
+            set_window_opacity(conn_, net_wm_opacity_atom_, win_, 0.0f);
+            panel_hidden_for_grid_ = true;
+        }
+    } else if (panel_hidden_for_grid_) {
+        if (win_ != XCB_WINDOW_NONE) {
+            set_window_opacity(conn_, net_wm_opacity_atom_, win_, 1.0f);
+        }
+        panel_hidden_for_grid_ = false;
     }
 
     if (compositor_active_) {
@@ -3250,7 +3320,8 @@ bool Panel::acquire_popup_keyboard_grab() {
 
 void Panel::close_popup() {
     if (popup_kind_ == PopupKind::None) return;
-    const bool was_ctx = (popup_kind_ == PopupKind::ContextMenu);
+    const PopupKind prev_kind = popup_kind_;
+    const bool was_ctx = (prev_kind == PopupKind::ContextMenu);
     popup_kind_ = PopupKind::None;
     dragging_volume_ = false;
     pending_drag_volume_ = -1;
@@ -3270,6 +3341,15 @@ void Panel::close_popup() {
             xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
                                 lunar_popup_open_atom_, XCB_ATOM_CARDINAL, 32, 1, &zero);
         }
+        if (lunar_popup_win_atom_ != XCB_ATOM_NONE && screen_) {
+            xcb_delete_property(conn_, screen_->root, lunar_popup_win_atom_);
+        }
+        if (panel_hidden_for_grid_) {
+            if (win_ != XCB_WINDOW_NONE) {
+                set_window_opacity(conn_, net_wm_opacity_atom_, win_, 1.0f);
+            }
+            panel_hidden_for_grid_ = false;
+        }
         set_window_opacity(conn_, net_wm_opacity_atom_, popup_win_, 1.0f);
         if (!task_drag_active_ && task_drag_kind_ == TaskDragKind::None) {
             xcb_ungrab_pointer(conn_, XCB_CURRENT_TIME);
@@ -3281,6 +3361,27 @@ void Panel::close_popup() {
             sync_panel_user_kbd_focus(conn_, screen_->root, restore);
         }
         xcb_unmap_window(conn_, popup_win_);
+        // Free oversized popup backing buffers and wallpaper thumbnail cache on close
+        const bool big_popup = (prev_kind == PopupKind::GnomeAppGrid) ||
+                               (static_cast<size_t>(popup_backbuf_w_) * popup_backbuf_h_ > 640u * 480u);
+        if (big_popup) {
+            if (popup_backbuf_ != XCB_PIXMAP_NONE) {
+                xcb_free_pixmap(conn_, popup_backbuf_);
+                popup_backbuf_ = XCB_PIXMAP_NONE;
+            }
+            popup_backbuf_w_ = 0;
+            popup_backbuf_h_ = 0;
+            popup_shm_.release(conn_);
+            popup_canvas_.pixels.clear();
+            popup_canvas_.pixels.shrink_to_fit();
+            popup_canvas_.width = 0;
+            popup_canvas_.height = 0;
+            popup_argb_buf_.clear();
+            popup_argb_buf_.shrink_to_fit();
+        }
+        if (prev_kind == PopupKind::WallpaperPicker) {
+            wp_thumbs_.clear();
+        }
         xcb_flush(conn_);
     }
 }
@@ -4389,6 +4490,7 @@ void Panel::build_context_menu_items() {
         ctx_items_.push_back({"Open Terminal Here", "terminal_desktop", false, false});
         ctx_items_.push_back({"All Applications", "apps", true, false});
         ctx_items_.push_back({"Change Wallpaper...", "wallpaper", false, false});
+        ctx_items_.push_back({"Desktop Widgets...", "widgets", false, false});
         ctx_items_.push_back({"Appearance (6 Layouts)", "appearance", false, false});
         ctx_items_.push_back({"Lunar Settings", "settings", false, false});
         ctx_items_.push_back({"Display Settings", "displays", false, false});
@@ -4460,6 +4562,15 @@ void Panel::handle_context_menu_click(int16_t x, int16_t y) {
         open_popup(PopupKind::AppMenu);
     } else if (act == "wallpaper") {
         open_popup(PopupKind::WallpaperPicker);
+    } else if (act == "widgets") {
+        close_popup();
+        const std::string tool = resolve_lunar_tool("lunar-settings");
+        if (has_lunar_tool(tool)) {
+            const std::string cmd = shell_single_quote(tool) + " --page widgets";
+            spawn_command(cmd.c_str());
+        } else {
+            spawn_lunar_settings();
+        }
     } else if (act == "appearance") {
         open_popup(PopupKind::Appearance);
     } else if (act == "settings") {
@@ -5225,9 +5336,10 @@ void Panel::draw_gnome_app_grid_page(const GnomeLayout& gl, int page, int offset
 
 void Panel::draw_gnome_app_grid() {
     ensure_gnome_backdrop();
-    if (gnome_bg_cache_.pixels.size() == popup_canvas_.pixels.size()) {
-        std::copy_n(gnome_bg_cache_.pixels.begin(), popup_canvas_.pixels.size(),
-                    popup_canvas_.pixels.begin());
+    if (gnome_live_glass_active_) {
+        std::fill(popup_canvas_.pixels.begin(), popup_canvas_.pixels.end(), 0x080c16u);
+    } else if (!gnome_bg_cache_.pixels.empty() && gnome_bg_cache_.width > 0 && gnome_bg_cache_.height > 0) {
+        upscale_image_bilinear(gnome_bg_cache_, popup_canvas_);
     } else {
         std::fill(popup_canvas_.pixels.begin(), popup_canvas_.pixels.end(), 0x0d121f);
     }
@@ -5374,19 +5486,28 @@ void Panel::draw_gnome_app_grid() {
         const int dir = (gnome_page_ > gnome_prev_page_) ? 1 : -1;
         const int in_off = static_cast<int>(std::lround(gnome_page_anim_offset_));
         const int out_off = in_off - dir * (gl.grid_w + 80);
+        // Save the left/right clip bands from the freshly rendered backdrop before sliding
+        const int sy0 = std::max(gl.top_bar_h, gl.grid_y + grid_y_shift - 8);
+        const int sy1 = std::min<int>(popup_h_, gl.grid_y + gl.grid_h + grid_y_shift + 8);
+        const int band_h = std::max(0, sy1 - sy0);
+        const int left_w = std::clamp<int>(clip_x0, 0, popup_w_);
+        const int right_w = std::clamp<int>(popup_w_ - clip_x1, 0, popup_w_);
+        std::vector<uint32_t> left_band(static_cast<size_t>(band_h) * left_w);
+        std::vector<uint32_t> right_band(static_cast<size_t>(band_h) * right_w);
+        for (int i = 0; i < band_h; ++i) {
+            const uint32_t* src_row = popup_canvas_.pixels.data() + static_cast<size_t>(sy0 + i) * popup_w_;
+            if (left_w > 0) std::copy_n(src_row, left_w, left_band.data() + static_cast<size_t>(i) * left_w);
+            if (right_w > 0) std::copy_n(src_row + clip_x1, right_w, right_band.data() + static_cast<size_t>(i) * right_w);
+        }
+
         draw_gnome_app_grid_page(gl, gnome_prev_page_, out_off, grid_y_shift, clip_x0, clip_x1);
         draw_gnome_app_grid_page(gl, gnome_page_, in_off, grid_y_shift, clip_x0, clip_x1);
 
-        // Cleanly scissor left & right outside the grid clip band using cached backdrop
-        if (gnome_bg_cache_.pixels.size() == popup_canvas_.pixels.size()) {
-            const int sy0 = std::max(gl.top_bar_h, gl.grid_y + grid_y_shift - 8);
-            const int sy1 = std::min<int>(popup_h_, gl.grid_y + gl.grid_h + grid_y_shift + 8);
-            for (int py = sy0; py < sy1; ++py) {
-                const uint32_t* bg_row = gnome_bg_cache_.pixels.data() + static_cast<size_t>(py) * popup_w_;
-                uint32_t* dst_row = popup_canvas_.pixels.data() + static_cast<size_t>(py) * popup_w_;
-                if (clip_x0 > 0) std::copy_n(bg_row, clip_x0, dst_row);
-                if (clip_x1 < popup_w_) std::copy_n(bg_row + clip_x1, popup_w_ - clip_x1, dst_row + clip_x1);
-            }
+        // Cleanly scissor left & right outside the grid clip band
+        for (int i = 0; i < band_h; ++i) {
+            uint32_t* dst_row = popup_canvas_.pixels.data() + static_cast<size_t>(sy0 + i) * popup_w_;
+            if (left_w > 0) std::copy_n(left_band.data() + static_cast<size_t>(i) * left_w, left_w, dst_row);
+            if (right_w > 0) std::copy_n(right_band.data() + static_cast<size_t>(i) * right_w, right_w, dst_row + clip_x1);
         }
     } else {
         draw_gnome_app_grid_page(gl, gnome_page_, 0, grid_y_shift, clip_x0, clip_x1);
@@ -7895,6 +8016,62 @@ bool Panel::refresh_live_status(bool force) {
     return changed;
 }
 
+void Panel::init_inotify() {
+    if (inotify_fd_ >= 0) return;
+    inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inotify_fd_ < 0) return;
+
+    constexpr uint32_t kMask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB;
+    std::error_code ec;
+    const std::string rt_dir = lunar_notify_runtime_dir();
+    const std::string cache_dir = lunar_cache_dir();
+    const std::string live_dir = std::filesystem::path(live_tmp_path("lunar-live-state.json")).parent_path().string();
+
+    auto add_dir = [&](const std::string& d) {
+        if (d.empty()) return;
+        std::filesystem::create_directories(d, ec);
+        inotify_add_watch(inotify_fd_, d.c_str(), kMask);
+    };
+    add_dir(rt_dir);
+    if (cache_dir != rt_dir) add_dir(cache_dir);
+    if (live_dir != rt_dir && live_dir != cache_dir) add_dir(live_dir);
+}
+
+void Panel::poll_inotify() {
+    if (inotify_fd_ < 0) return;
+    alignas(struct inotify_event) char buf[4096];
+    bool check_tray = false;
+    bool check_rec = false;
+    bool check_live = false;
+    while (true) {
+        const ssize_t n = read(inotify_fd_, buf, sizeof(buf));
+        if (n <= 0) break;
+        ssize_t i = 0;
+        while (i < n) {
+            const auto* ev = reinterpret_cast<const struct inotify_event*>(buf + i);
+            if (ev->len > 0) {
+                const std::string_view name(ev->name);
+                if (name == "lunar-tray.json") check_tray = true;
+                else if (name == "recording.json") check_rec = true;
+                else if (name == "lunar-live-state.json") check_live = true;
+            }
+            i += static_cast<ssize_t>(sizeof(struct inotify_event) + ev->len);
+        }
+    }
+    if (check_tray && refresh_tray_items()) {
+        panel_dirty_ = true;
+    }
+    if (check_rec && refresh_recording_status()) {
+        panel_dirty_ = true;
+    }
+    if (check_live && refresh_live_status(true)) {
+        panel_dirty_ = true;
+        if (popup_kind_ == PopupKind::GeminiLive) {
+            popup_dirty_ = true;
+        }
+    }
+}
+
 void Panel::ensure_gemini_live_daemon_running() {
     if (const char* ns = std::getenv("LUNAR_LIVE_NO_SPAWN"); ns && *ns == '1') {
         return;
@@ -7914,13 +8091,18 @@ void Panel::ensure_gemini_live_daemon_running() {
         }
     }
 
-    static constexpr const char* kCandidates[] = {
-        "/home/lunar/Lunar_DE/scripts/lunar_live.py",
-        "/usr/share/lunar-de/scripts/lunar_live.py",
-        "/usr/local/share/lunar-de/scripts/lunar_live.py",
+    const std::filesystem::path self_exe(resolve_self_exe_path("/usr/bin/lunar-panel"));
+    const std::filesystem::path exe_dir = self_exe.parent_path();
+    const std::array<std::filesystem::path, 5> candidates = {
+        exe_dir / ".." / "share" / "lunar-de" / "scripts" / "lunar_live.py",
+        exe_dir / ".." / "scripts" / "lunar_live.py",
+        std::filesystem::path("/usr/share/lunar-de/scripts/lunar_live.py"),
+        std::filesystem::path("/usr/local/share/lunar-de/scripts/lunar_live.py"),
+        exe_dir / "lunar_live.py",
     };
-    for (const char* p : kCandidates) {
-        if (access(p, R_OK) == 0) {
+    for (const auto& cand : candidates) {
+        const std::string p = cand.lexically_normal().string();
+        if (access(p.c_str(), R_OK) == 0) {
             const std::string log_p = live_tmp_path("lunar-live.log");
             const std::string cmd = "python3 " + shell_single_quote(p) +
                                     " </dev/null >" + shell_single_quote(log_p) + " 2>&1";

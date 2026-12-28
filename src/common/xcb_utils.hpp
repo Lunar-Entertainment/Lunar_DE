@@ -110,7 +110,6 @@ inline void prepare_x11_app_env() {
     unsetenv("GNOME_SHELL_SESSION_MODE");
     unsetenv("GTK_MODULES");
     unsetenv("GTK3_MODULES");
-    unsetenv("QT_ACCESSIBILITY");
     setenv("GDK_BACKEND", "x11", 1);
     setenv("QT_QPA_PLATFORM", "xcb", 1);
     setenv("SDL_VIDEODRIVER", "x11", 1);
@@ -120,8 +119,10 @@ inline void prepare_x11_app_env() {
     setenv("ELECTRON_OZONE_PLATFORM_HINT", "x11", 1);
     setenv("GTK_USE_PORTAL", "0", 1);
     unsetenv("GIO_USE_VFS");
-    setenv("NO_AT_BRIDGE", "1", 1);
-    setenv("GTK_A11Y", "none", 1);
+    setenv("NO_AT_BRIDGE", "0", 1);
+    setenv("GTK_A11Y", "atspi", 1);
+    setenv("QT_ACCESSIBILITY", "1", 1);
+    setenv("ACCESSIBILITY_ENABLED", "1", 1);
     if (has_nvidia_gpu()) {
         setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
     }

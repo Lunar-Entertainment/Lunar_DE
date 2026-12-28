@@ -25,7 +25,7 @@ plugin, and live-reloads the running Lunar DE session.
 
 Options:
   --build [VERSION]     Build .deb packages first via scripts/build_deb.sh
-                        (defaults to latest version in dist/ or 1.2.5)
+                        (defaults to latest version in dist/ or 1.2.10)
   --rebuild-wallpapers  When used with --build, also rebuild wallpaper packs
   --push                Commit docs/ (APT repo & website) and push to origin
   --no-system-upgrade   Skip apt-get full-upgrade / autoremove / flatpak / snap
@@ -184,7 +184,7 @@ resolve_packages
 
 if [[ "${DO_BUILD}" -eq 1 || -z "${MAIN_DEB}" ]]; then
     if [[ -z "${BUILD_VERSION}" ]]; then
-        BUILD_VERSION="${MAIN_VER:-1.2.5}"
+        BUILD_VERSION="${MAIN_VER:-1.2.10}"
     fi
     log "Building Debian package(s) version ${BUILD_VERSION}..."
     if [[ "${REBUILD_WALLPAPERS}" -eq 1 ]]; then
@@ -263,53 +263,32 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Install latest Lunar DE & upgrade all system components
 # ---------------------------------------------------------------------------
-if [[ "${DRY_RUN}" -eq 0 ]]; then
-    log "Requesting sudo credentials for system installation & upgrades..."
-    sudo -v
-else
-    run_cmd sudo -v
-fi
-
-if [[ -f "${APT_DIR}/lunar-archive-keyring.gpg" || "${DRY_RUN}" -eq 1 ]]; then
-    log "Refreshing APT keyring and repository source..."
-    run_cmd sudo install -Dm644 "${APT_DIR}/lunar-archive-keyring.gpg" /usr/share/keyrings/lunar-archive-keyring.gpg
-fi
-
-if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '[dry-run] + write %s to /etc/apt/sources.list.d/lunar-de.list\n' "${REPO_SOURCE_LINE}"
-else
-    printf '%s\n' "${REPO_SOURCE_LINE}" | sudo tee /etc/apt/sources.list.d/lunar-de.list >/dev/null
-    sudo chmod 0644 /etc/apt/sources.list.d/lunar-de.list
-fi
-
-STALE_LOCAL=()
-for bin_name in lunar-wm lunar-panel lunar-notify luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-api lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-greeter lunar-cursor lunar-theme-sync lunar-pip lunar-profiles lunar-gamemode; do
-    if [[ -e "/usr/local/bin/${bin_name}" ]]; then
-        STALE_LOCAL+=("/usr/local/bin/${bin_name}")
-    fi
-done
-if [[ ${#STALE_LOCAL[@]} -gt 0 ]]; then
-    log "Removing shadowing /usr/local/bin binaries so /usr/bin takes precedence..."
-    run_cmd sudo rm -f "${STALE_LOCAL[@]}"
-fi
-
-log "Refreshing APT package lists..."
-run_cmd sudo apt-get update
-
-log "Installing Lunar DE ${MAIN_VER} packages..."
 INSTALL_DEBS=(${WP_DEBS[@]+"${WP_DEBS[@]}"} "${MAIN_DEB}")
 if [[ -n "${GREETER_DEB}" ]] && dpkg-query -W -f='${Status}\n' lunar-greeter 2>/dev/null | grep -q "install ok installed"; then
     log "Upgrading already-installed optional lunar-greeter (${GREETER_VER})..."
     INSTALL_DEBS+=("${GREETER_DEB}")
 fi
-run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall --allow-downgrades "${INSTALL_DEBS[@]}"
 
-if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]]; then
-    log "Upgrading all system packages..."
-    run_cmd sudo apt-get full-upgrade -y
-    run_cmd sudo apt-get autoremove -y
+HELPER_BIN="/usr/local/sbin/lunar-install-release"
+USE_HELPER=0
+if [[ -x "${HELPER_BIN}" && "$(stat -c '%u:%g' "${HELPER_BIN}" 2>/dev/null || true)" == "0:0" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]] || sudo -n "${HELPER_BIN}" --check >/dev/null 2>&1; then
+        USE_HELPER=1
+    fi
+fi
 
-    if command -v flatpak >/dev/null 2>&1; then
+if [[ "${USE_HELPER}" -eq 1 ]]; then
+    log "Installing Lunar DE ${MAIN_VER} via scoped helper ${HELPER_BIN}..."
+    HELPER_ARGS=()
+    if [[ "${DO_SYSTEM_UPGRADE}" -eq 0 ]]; then
+        HELPER_ARGS+=(--no-system-upgrade)
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        HELPER_ARGS+=(--dry-run)
+    fi
+    sudo -n "${HELPER_BIN}" "${HELPER_ARGS[@]}" "${INSTALL_DEBS[@]}"
+
+    if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]] && command -v flatpak >/dev/null 2>&1; then
         log "Updating Flatpak applications/runtimes..."
         if [[ "${DRY_RUN}" -eq 1 ]]; then
             run_cmd flatpak update -y
@@ -317,33 +296,84 @@ if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]]; then
             flatpak update -y || true
         fi
     fi
+else
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        log "Requesting sudo credentials for system installation & upgrades..."
+        sudo -v
+    else
+        run_cmd sudo -v
+    fi
 
-    if command -v snap >/dev/null 2>&1; then
-        log "Refreshing Snap packages..."
-        if [[ "${DRY_RUN}" -eq 1 ]]; then
-            run_cmd sudo snap refresh
-        else
-            sudo snap refresh || true
+    if [[ -f "${APT_DIR}/lunar-archive-keyring.gpg" || "${DRY_RUN}" -eq 1 ]]; then
+        log "Refreshing APT keyring and repository source..."
+        run_cmd sudo install -Dm644 "${APT_DIR}/lunar-archive-keyring.gpg" /usr/share/keyrings/lunar-archive-keyring.gpg
+    fi
+
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        printf '[dry-run] + write %s to /etc/apt/sources.list.d/lunar-de.list\n' "${REPO_SOURCE_LINE}"
+    else
+        printf '%s\n' "${REPO_SOURCE_LINE}" | sudo tee /etc/apt/sources.list.d/lunar-de.list >/dev/null
+        sudo chmod 0644 /etc/apt/sources.list.d/lunar-de.list
+    fi
+
+    STALE_LOCAL=()
+    for bin_name in lunar-wm lunar-panel lunar-notify lunar-gl-wallpaper lunar-clip-daemon lunar-services lunar-widgets luna lunar-session lunar-debug lunar-restart-update lunar-displays lunar-settings lunar-capture lunar-win lunar-live-wallpaper lunar-desktop-action lunar-terminal lunar-connect lunar-api lunar-sandbox lunar-osd-action lunar-scripts lunar-tray-watcher lunar-lock lunar-clip lunar-overview lunar-whats-new lunar-greeter-admin lunar-greeter lunar-cursor lunar-theme-sync lunar-pip lunar-profiles lunar-gamemode; do
+        if [[ -e "/usr/local/bin/${bin_name}" ]]; then
+            STALE_LOCAL+=("/usr/local/bin/${bin_name}")
+        fi
+    done
+    if [[ ${#STALE_LOCAL[@]} -gt 0 ]]; then
+        log "Removing shadowing /usr/local/bin binaries so /usr/bin takes precedence..."
+        run_cmd sudo rm -f "${STALE_LOCAL[@]}"
+    fi
+
+    log "Refreshing APT package lists..."
+    run_cmd sudo apt-get update
+
+    log "Installing Lunar DE ${MAIN_VER} packages..."
+    run_cmd sudo env LUNAR_SKIP_POSTINST_RESTART=1 apt-get install -y --reinstall --allow-downgrades "${INSTALL_DEBS[@]}"
+
+    if [[ "${DO_SYSTEM_UPGRADE}" -eq 1 ]]; then
+        log "Upgrading all system packages..."
+        run_cmd sudo apt-get full-upgrade -y
+        run_cmd sudo apt-get autoremove -y
+
+        if command -v flatpak >/dev/null 2>&1; then
+            log "Updating Flatpak applications/runtimes..."
+            if [[ "${DRY_RUN}" -eq 1 ]]; then
+                run_cmd flatpak update -y
+            else
+                flatpak update -y || true
+            fi
+        fi
+
+        if command -v snap >/dev/null 2>&1; then
+            log "Refreshing Snap packages..."
+            if [[ "${DRY_RUN}" -eq 1 ]]; then
+                run_cmd sudo snap refresh
+            else
+                sudo snap refresh || true
+            fi
         fi
     fi
-fi
 
-log "Refreshing desktop databases and systemd units..."
-if [[ "${DRY_RUN}" -eq 1 ]]; then
-    run_cmd sudo update-desktop-database /usr/share/applications
-    run_cmd sudo gtk-update-icon-cache -q /usr/share/icons/hicolor
-    run_cmd sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service
-    run_cmd sudo systemctl disable lunar-de-autoupdate.service
-    run_cmd sudo systemctl daemon-reload
-    run_cmd sudo systemctl enable --now lunar-de-autoupdate.timer
-else
-    command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && sudo gtk-update-icon-cache -q /usr/share/icons/hicolor || true
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service || true
-        sudo systemctl disable lunar-de-autoupdate.service >/dev/null 2>&1 || true
-        sudo systemctl daemon-reload || true
-        sudo systemctl enable --now lunar-de-autoupdate.timer || true
+    log "Refreshing desktop databases and systemd units..."
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        run_cmd sudo update-desktop-database /usr/share/applications
+        run_cmd sudo gtk-update-icon-cache -q /usr/share/icons/hicolor
+        run_cmd sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service
+        run_cmd sudo systemctl disable lunar-de-autoupdate.service
+        run_cmd sudo systemctl daemon-reload
+        run_cmd sudo systemctl enable --now lunar-de-autoupdate.timer
+    else
+        command -v update-desktop-database >/dev/null 2>&1 && sudo update-desktop-database /usr/share/applications || true
+        command -v gtk-update-icon-cache >/dev/null 2>&1 && sudo gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            sudo rm -f /etc/systemd/system/multi-user.target.wants/lunar-de-autoupdate.service || true
+            sudo systemctl disable lunar-de-autoupdate.service >/dev/null 2>&1 || true
+            sudo systemctl daemon-reload || true
+            sudo systemctl enable --now lunar-de-autoupdate.timer || true
+        fi
     fi
 fi
 
@@ -357,6 +387,9 @@ if [[ -d "${PLUGIN_SRC}" && -d "${HOME}/.gemini/config/plugins" ]]; then
     run_cmd mkdir -p "${PLUGIN_DST}"
     run_cmd cp -a "${PLUGIN_SRC}/." "${PLUGIN_DST}/"
     run_cmd chmod 0755 "${PLUGIN_DST}/scripts/lunar_mcp.py"
+    if [[ -f "${PLUGIN_DST}/scripts/backends/a11y_worker.py" ]]; then
+        run_cmd chmod 0755 "${PLUGIN_DST}/scripts/backends/a11y_worker.py"
+    fi
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         printf '[dry-run] + write %s/mcp_config.json pointing to %s/scripts/lunar_mcp.py\n' "${PLUGIN_DST}" "${PLUGIN_DST}"
     else

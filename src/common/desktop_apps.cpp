@@ -1327,10 +1327,11 @@ void AppRegistry::launch_app(const DesktopApp& app) {
             " --env=SDL_VIDEODRIVER=x11 --env=SDL_VIDEO_DRIVER=x11"
             " --env=SDL_MOUSE_FOCUS_CLICKTHROUGH=1 --env=XMODIFIERS=@im=none"
             " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
-            " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
+            " --env=NO_AT_BRIDGE=0 --env=GTK_A11Y=atspi"
+            " --env=QT_ACCESSIBILITY=1 --env=ACCESSIBILITY_ENABLED=1"
             " --env=XDG_CURRENT_DESKTOP=LunarDE"
             " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
-            " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
+            " --unset-env=GTK3_MODULES"
             " --unset-env=GIO_USE_VFS";
         if (const char* xct = std::getenv("XCURSOR_THEME"); xct && *xct) {
             bool safe_theme = true;

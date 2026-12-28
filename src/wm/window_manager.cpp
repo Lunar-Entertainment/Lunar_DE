@@ -78,6 +78,10 @@ bool client_supports_protocol(xcb_connection_t* conn, xcb_window_t win,
 
 WindowManager::~WindowManager() {
     stop_wp_worker();
+    if (!restart_requested_ && auto_gamemode_active_) {
+        spawn_gamemode(false, {});
+        auto_gamemode_active_ = false;
+    }
     if (conn_) {
         if (drag_mode_ != DragMode::None || desktop_drag_pending_ || desktop_drag_active_ ||
             desktop_rubberband_pending_ || desktop_rubberband_active_) {
@@ -94,11 +98,14 @@ WindowManager::~WindowManager() {
                     xi_set_client_pointer(win, 2u /*Virtual core pointer*/);
                 }
                 if (cw.frame != XCB_WINDOW_NONE) {
-                    if (restart_requested_ && cw.minimized && cw.parked_offscreen) {
+                    if (restart_requested_ && cw.minimized) {
                         xcb_unmap_window(conn_, win);
                         set_icccm_wm_state(win, 3 /*IconicState*/);
                     }
                     xcb_reparent_window(conn_, win, screen_->root, cw.rect.x, cw.rect.y);
+                    // Remove from save-set after reparenting so Xorg does not
+                    // auto-map minimized windows or shift coordinates on disconnect.
+                    xcb_change_save_set(conn_, XCB_SET_MODE_DELETE, win);
                     if (!restart_requested_ || !cw.minimized) {
                         xcb_map_window(conn_, win);
                     }
@@ -168,6 +175,14 @@ WindowManager::~WindowManager() {
             xcb_change_window_attributes(conn_, screen_->root, XCB_CW_EVENT_MASK, &zero_mask);
         }
         xcb_flush(conn_);
+        // Round-trip sync so Xorg processes all reparent/save-set/unmap requests
+        // before socket close (prevents HandleSaveSet from re-mapping minimized
+        // windows or shifting frame positions by titlebar height).
+        if (!xcb_connection_has_error(conn_)) {
+            auto sync_ck = xcb_get_input_focus(conn_);
+            UniqueMalloc<xcb_get_input_focus_reply_t> sync_rep(
+                xcb_get_input_focus_reply(conn_, sync_ck, nullptr));
+        }
         xcb_disconnect(conn_);
         conn_ = nullptr;
     }
@@ -242,7 +257,15 @@ bool WindowManager::init(const char* display_name) {
     lunar_panel_action_atom_ = intern_atom(conn_, ipc::kPanelActionAtom);
     lunar_wm_action_atom_ = intern_atom(conn_, ipc::kWmActionAtom);
     lunar_popup_open_atom_ = intern_atom(conn_, "_LUNAR_POPUP_OPEN");
-    panel_popup_open_ = read_root_cardinal_bool(lunar_popup_open_atom_);
+    lunar_popup_win_atom_ = intern_atom(conn_, "_LUNAR_POPUP_WINDOW");
+    lunar_occluded_monitors_atom_ = intern_atom(conn_, "_LUNAR_OCCLUDED_MONITORS");
+    lunar_widget_win_atom_ = intern_atom(conn_, "_LUNAR_WIDGET_WINDOW");
+    {
+        const uint32_t popup_mode = read_root_cardinal_u32(lunar_popup_open_atom_);
+        panel_popup_open_ = (popup_mode != 0);
+        panel_popup_fullscreen_ = (popup_mode == 2);
+        panel_popup_win_ = read_root_window_prop(lunar_popup_win_atom_);
+    }
 
     start_wp_worker();
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
@@ -250,6 +273,8 @@ bool WindowManager::init(const char* display_name) {
 
     recompute_workarea();
     scan_existing_windows();
+    update_occluded_monitors();
+    update_auto_gamemode();
     if (!mpx_invis_cursors_.empty()) {
         hide_mpx_cursors_all();
     }
@@ -612,7 +637,22 @@ bool WindowManager::publish_root_pixels(const std::vector<uint32_t>& pixels) {
 
 void WindowManager::finalize_root_wallpaper(const ImageBuffer& img) {
     publish_root_pixels(img.pixels);
-    prev_wallpaper_pixels_ = img.pixels;
+    const bool cycle_enabled = is_wallpaper_cycle_enabled();
+    if (settings_.wallpaper_fade_ms > 0 && cycle_enabled) {
+        prev_wallpaper_pixels_ = img.pixels;
+    } else if (!prev_wallpaper_pixels_.empty()) {
+        prev_wallpaper_pixels_.clear();
+        prev_wallpaper_pixels_.shrink_to_fit();
+    }
+    if (!settings_.show_desktop_icons && !settings_.show_desktop_clock && !cycle_enabled) {
+        cached_wp_base_.pixels.clear();
+        cached_wp_base_.pixels.shrink_to_fit();
+        cached_wp_base_.width = 0;
+        cached_wp_base_.height = 0;
+        cached_wp_key_.clear();
+        desktop_sub_scratch_.pixels.clear();
+        desktop_sub_scratch_.pixels.shrink_to_fit();
+    }
 }
 
 ImageBuffer WindowManager::build_wallpaper_base(const std::string& wp_path,
@@ -789,13 +829,120 @@ bool WindowManager::is_desktop_occluded() const noexcept {
     return true;
 }
 
-bool WindowManager::read_root_cardinal_bool(xcb_atom_t atom) const {
-    if (!conn_ || !screen_ || atom == XCB_ATOM_NONE) return false;
+void WindowManager::update_occluded_monitors() {
+    if (!conn_ || !screen_ || lunar_occluded_monitors_atom_ == XCB_ATOM_NONE) return;
+    uint32_t mask = 0;
+    const auto check_mon = [&](const Rect& mrect, size_t idx) {
+        if (idx >= 32 || mrect.width == 0 || mrect.height == 0) return;
+        const int64_t mon_area = static_cast<int64_t>(mrect.width) * mrect.height;
+        const int64_t thresh_area = mon_area * 55;
+        for (const auto& [w, cw] : clients_) {
+            (void)w;
+            if (!cw.mapped || cw.minimized || cw.parked_offscreen ||
+                cw.is_splash || cw.is_popup ||
+                !client_on_desktop(cw, current_desktop_)) {
+                continue;
+            }
+            const int ix0 = std::max<int>(mrect.x, cw.rect.x);
+            const int iy0 = std::max<int>(mrect.y, cw.rect.y);
+            const int ix1 = std::min<int>(mrect.x + mrect.width, cw.rect.x + cw.rect.width);
+            const int iy1 = std::min<int>(mrect.y + mrect.height, cw.rect.y + cw.rect.height);
+            if (ix1 <= ix0 || iy1 <= iy0) continue;
+            const int64_t inter_area = static_cast<int64_t>(ix1 - ix0) * (iy1 - iy0);
+            if (inter_area * 100 >= thresh_area) {
+                mask |= (1u << idx);
+                break;
+            }
+        }
+    };
+    if (monitors_.empty()) {
+        check_mon(Rect{0, 0, screen_width_, screen_height_}, 0);
+    } else {
+        for (size_t i = 0; i < monitors_.size(); ++i) {
+            check_mon(monitors_[i].rect, i);
+        }
+    }
+    if (mask != last_occluded_mask_) {
+        last_occluded_mask_ = mask;
+        xcb_change_property(conn_, XCB_PROP_MODE_REPLACE, screen_->root,
+                            lunar_occluded_monitors_atom_, XCB_ATOM_CARDINAL, 32,
+                            1, &mask);
+    }
+}
+
+void WindowManager::update_auto_gamemode() {
+    static constexpr std::array<const char*, 10> kGamePatterns = {
+        "steam_app_", "sober", "minecraft", "lutris", "heroic",
+        "wine", "gamescope", "retroarch", "rpcs3", "dolphin",
+    };
+    bool should_enable = false;
+    std::string matched_class;
+    if (settings_.auto_game_mode && conn_ && focused_window_ != XCB_WINDOW_NONE) {
+        auto it = clients_.find(focused_window_);
+        if (it != clients_.end() && it->second.mapped && !it->second.minimized &&
+            it->second.fullscreen && client_on_desktop(it->second, current_desktop_)) {
+            auto ck = xcb_get_property(conn_, 0, focused_window_,
+                                       XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 0, 128);
+            UniqueMalloc<xcb_get_property_reply_t> rep(
+                xcb_get_property_reply(conn_, ck, nullptr));
+            if (rep && xcb_get_property_value_length(rep.get()) > 0) {
+                const char* raw = static_cast<const char*>(xcb_get_property_value(rep.get()));
+                const int len = xcb_get_property_value_length(rep.get());
+                std::string wm_class;
+                wm_class.reserve(static_cast<size_t>(len));
+                for (int i = 0; i < len; ++i) {
+                    const char ch = raw[i];
+                    if (ch == '\0') {
+                        if (!wm_class.empty() && wm_class.back() != ' ') wm_class.push_back(' ');
+                    } else {
+                        wm_class.push_back(ch);
+                    }
+                }
+                while (!wm_class.empty() && wm_class.back() == ' ') wm_class.pop_back();
+                std::string low = wm_class;
+                for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                for (const char* pat : kGamePatterns) {
+                    if (low.find(pat) != std::string::npos) {
+                        should_enable = true;
+                        matched_class = wm_class;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (should_enable && (!auto_gamemode_active_ || auto_gamemode_class_ != matched_class)) {
+        auto_gamemode_active_ = true;
+        auto_gamemode_class_ = matched_class;
+        spawn_gamemode(true, matched_class);
+    } else if (!should_enable && auto_gamemode_active_) {
+        auto_gamemode_active_ = false;
+        auto_gamemode_class_.clear();
+        spawn_gamemode(false, {});
+    }
+}
+
+uint32_t WindowManager::read_root_cardinal_u32(xcb_atom_t atom) const {
+    if (!conn_ || !screen_ || atom == XCB_ATOM_NONE) return 0;
     auto c = xcb_get_property(conn_, 0, screen_->root, atom, XCB_ATOM_CARDINAL, 0, 1);
     UniqueMalloc<xcb_get_property_reply_t> r(xcb_get_property_reply(conn_, c, nullptr));
-    if (!r || xcb_get_property_value_length(r.get()) < 4) return false;
-    const uint32_t v = *static_cast<const uint32_t*>(xcb_get_property_value(r.get()));
-    return v != 0;
+    if (!r || xcb_get_property_value_length(r.get()) < 4) return 0;
+    return *static_cast<const uint32_t*>(xcb_get_property_value(r.get()));
+}
+
+xcb_window_t WindowManager::read_root_window_prop(xcb_atom_t atom) const {
+    if (!conn_ || !screen_ || atom == XCB_ATOM_NONE) return XCB_WINDOW_NONE;
+    auto c = xcb_get_property(conn_, 0, screen_->root, atom, XCB_ATOM_WINDOW, 0, 1);
+    UniqueMalloc<xcb_get_property_reply_t> r(xcb_get_property_reply(conn_, c, nullptr));
+    if (!r || xcb_get_property_value_length(r.get()) < static_cast<int>(sizeof(xcb_window_t))) {
+        return XCB_WINDOW_NONE;
+    }
+    return *static_cast<const xcb_window_t*>(xcb_get_property_value(r.get()));
+}
+
+bool WindowManager::read_root_cardinal_bool(xcb_atom_t atom) const {
+    return read_root_cardinal_u32(atom) != 0;
 }
 
 void WindowManager::finish_apply_wallpaper(bool animate) {
@@ -923,8 +1070,7 @@ void WindowManager::refresh_desktop_region(int rx, int ry, int rw, int rh) {
     const size_t full_px = static_cast<size_t>(screen_width_) * screen_height_;
     if (wp_fade_.active || root_pixmaps_[active_root_pixmap_] == XCB_PIXMAP_NONE ||
         root_gc_ == XCB_NONE ||
-        cached_wp_base_.pixels.size() != full_px ||
-        prev_wallpaper_pixels_.size() != full_px) {
+        cached_wp_base_.pixels.size() != full_px) {
         apply_wallpaper(false);
         xcb_flush(conn_);
         return;
@@ -950,9 +1096,11 @@ void WindowManager::refresh_desktop_region(int rx, int ry, int rw, int rh) {
     draw_desktop_rubberband(desktop_sub_scratch_, x0, y0);
     draw_desktop_clock(desktop_sub_scratch_, x0, y0);
 
-    for (int row = 0; row < ch; ++row) {
-        std::copy_n(desktop_sub_scratch_.pixels.data() + static_cast<size_t>(row) * cw,
-                    cw, prev_wallpaper_pixels_.data() + static_cast<size_t>(y0 + row) * screen_width_ + x0);
+    if (prev_wallpaper_pixels_.size() == full_px) {
+        for (int row = 0; row < ch; ++row) {
+            std::copy_n(desktop_sub_scratch_.pixels.data() + static_cast<size_t>(row) * cw,
+                        cw, prev_wallpaper_pixels_.data() + static_cast<size_t>(y0 + row) * screen_width_ + x0);
+        }
     }
 
     shm_blitter_.upload_subrect(conn_, screen_, root_pixmaps_[active_root_pixmap_], root_gc_,
@@ -1185,6 +1333,7 @@ void WindowManager::reload_settings() {
     recompute_workarea();
     apply_wallpaper(false);
     grab_keys();
+    update_auto_gamemode();
     xcb_flush(conn_);
 }
 
@@ -1701,7 +1850,11 @@ void WindowManager::render_desktop_overlay() {
             ImageBuffer flat;
             flat.width = static_cast<uint16_t>(rw);
             flat.height = static_cast<uint16_t>(rh);
-            flat.pixels.assign(static_cast<size_t>(rw) * rh, 0x0b101b);
+            flat.pixels.resize(static_cast<size_t>(rw) * rh);
+            for (int row = 0; row < rh; ++row) {
+                std::copy_n(overlay_pixels_.data() + static_cast<size_t>(y0 + row) * ow + x0,
+                            rw, flat.pixels.data() + static_cast<size_t>(row) * rw);
+            }
             draw_fn(flat, ox, oy);
             for (int row = 0; row < rh; ++row) {
                 std::copy_n(flat.pixels.data() + static_cast<size_t>(row) * rw,
@@ -1740,7 +1893,21 @@ void WindowManager::render_desktop_overlay() {
                 const uint32_t r = static_cast<uint32_t>(std::min(rb, a));
                 const uint32_t g = static_cast<uint32_t>(std::min(gb, a));
                 const uint32_t bl = static_cast<uint32_t>(std::min(bb, a));
-                dst[col] = (static_cast<uint32_t>(a) << 24) | (r << 16) | (g << 8) | bl;
+                const uint32_t d = dst[col];
+                if (d == 0u || a >= 255) {
+                    dst[col] = (static_cast<uint32_t>(a) << 24) | (r << 16) | (g << 8) | bl;
+                } else {
+                    const uint32_t da = (d >> 24) & 0xFFu;
+                    const uint32_t dr = (d >> 16) & 0xFFu;
+                    const uint32_t dg = (d >> 8) & 0xFFu;
+                    const uint32_t db = d & 0xFFu;
+                    const uint32_t inv_sa = 255u - static_cast<uint32_t>(a);
+                    const uint32_t out_a = std::min<uint32_t>(255u, static_cast<uint32_t>(a) + ((da * inv_sa + 127u) / 255u));
+                    const uint32_t out_r = std::min<uint32_t>(out_a, r + ((dr * inv_sa + 127u) / 255u));
+                    const uint32_t out_g = std::min<uint32_t>(out_a, g + ((dg * inv_sa + 127u) / 255u));
+                    const uint32_t out_b = std::min<uint32_t>(out_a, bl + ((db * inv_sa + 127u) / 255u));
+                    dst[col] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                }
             }
         }
     };
@@ -2716,6 +2883,8 @@ void WindowManager::scan_existing_windows() {
         }
         if (is_desktop_window(w)) {
             if (!start_minimized) manage_desktop(w);
+        } else if (is_widget_window(w)) {
+            if (!start_minimized) manage_widget(w);
         } else if (is_dock_window(w)) {
             if (!start_minimized) manage_dock(w);
         } else {
@@ -3077,6 +3246,14 @@ bool WindowManager::is_desktop_window(xcb_window_t win) const {
         if (desktop) return true;
     }
     return false;
+}
+
+bool WindowManager::is_widget_window(xcb_window_t win) const {
+    if (!conn_ || lunar_widget_win_atom_ == XCB_ATOM_NONE) return false;
+    auto ck = xcb_get_property(conn_, 0, win, lunar_widget_win_atom_, XCB_ATOM_CARDINAL, 0, 1);
+    UniqueMalloc<xcb_get_property_reply_t> rep(xcb_get_property_reply(conn_, ck, nullptr));
+    if (!rep || xcb_get_property_value_length(rep.get()) < 4) return false;
+    return *static_cast<const uint32_t*>(xcb_get_property_value(rep.get())) != 0;
 }
 
 bool WindowManager::is_dock_window(xcb_window_t win) const {
@@ -3790,9 +3967,13 @@ void WindowManager::poll_dock_edge_reveal() {
 
 void WindowManager::raise_docks() {
     auto restack_desktop_layers = [&]() {
+        const uint32_t stack_below = XCB_STACK_MODE_BELOW;
+        // Bottom -> Top: desktop_windows_ < desktop_overlay_win_ < widget_windows_ < normal clients
+        for (xcb_window_t wwin : widget_windows_) {
+            xcb_configure_window(conn_, wwin, XCB_CONFIG_WINDOW_STACK_MODE, &stack_below);
+        }
         const bool has_overlay =
             desktop_overlay_mapped_ && desktop_overlay_win_ != XCB_WINDOW_NONE;
-        const uint32_t stack_below = XCB_STACK_MODE_BELOW;
         if (has_overlay) {
             xcb_configure_window(conn_, desktop_overlay_win_,
                                  XCB_CONFIG_WINDOW_STACK_MODE, &stack_below);
@@ -3863,9 +4044,24 @@ void WindowManager::raise_docks() {
     }
 
     const uint32_t stack_above = XCB_STACK_MODE_ABOVE;
-    for (const auto& [dock_win, strut] : docks_) {
-        (void)strut;
-        xcb_configure_window(conn_, dock_win, XCB_CONFIG_WINDOW_STACK_MODE, &stack_above);
+    if (panel_popup_open_ && panel_popup_win_ != XCB_WINDOW_NONE && panel_popup_fullscreen_) {
+        // Keep fullscreen app overview strictly above docks/taskbars
+        xcb_configure_window(conn_, panel_popup_win_, XCB_CONFIG_WINDOW_STACK_MODE, &stack_above);
+        const uint32_t below_popup[] = {panel_popup_win_, XCB_STACK_MODE_BELOW};
+        for (const auto& [dock_win, strut] : docks_) {
+            (void)strut;
+            xcb_configure_window(conn_, dock_win,
+                                 XCB_CONFIG_WINDOW_SIBLING | XCB_CONFIG_WINDOW_STACK_MODE,
+                                 below_popup);
+        }
+    } else {
+        for (const auto& [dock_win, strut] : docks_) {
+            (void)strut;
+            xcb_configure_window(conn_, dock_win, XCB_CONFIG_WINDOW_STACK_MODE, &stack_above);
+        }
+        if (panel_popup_open_ && panel_popup_win_ != XCB_WINDOW_NONE) {
+            xcb_configure_window(conn_, panel_popup_win_, XCB_CONFIG_WINDOW_STACK_MODE, &stack_above);
+        }
     }
     docks_stacked_below_fs_ = XCB_WINDOW_NONE;
     docks_stacked_below_clients_ = false;
@@ -3875,6 +4071,19 @@ void WindowManager::raise_docks() {
 void WindowManager::manage_desktop(xcb_window_t win) {
     if (desktop_windows_.contains(win)) return;
     desktop_windows_.insert(win);
+    // Live/desktop window covers root wallpaper: release WM root wallpaper buffers & SHM
+    if (!wp_fade_.active) {
+        cached_wp_base_.pixels.clear();
+        cached_wp_base_.pixels.shrink_to_fit();
+        cached_wp_base_.width = 0;
+        cached_wp_base_.height = 0;
+        cached_wp_key_.clear();
+        prev_wallpaper_pixels_.clear();
+        prev_wallpaper_pixels_.shrink_to_fit();
+        desktop_sub_scratch_.pixels.clear();
+        desktop_sub_scratch_.pixels.shrink_to_fit();
+        shm_blitter_.release(conn_);
+    }
 
     const uint32_t ev_mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     xcb_change_window_attributes(conn_, win, XCB_CW_EVENT_MASK, &ev_mask);
@@ -3914,6 +4123,24 @@ void WindowManager::manage_desktop(xcb_window_t win) {
     xcb_flush(conn_);
 }
 
+void WindowManager::manage_widget(xcb_window_t win) {
+    if (widget_windows_.contains(win)) return;
+    widget_windows_.insert(win);
+
+    const uint32_t ev_mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(conn_, win, XCB_CW_EVENT_MASK, &ev_mask);
+
+    const uint32_t cfg_vals[] = {0u, XCB_STACK_MODE_BELOW};
+    xcb_configure_window(conn_, win,
+                         XCB_CONFIG_WINDOW_BORDER_WIDTH | XCB_CONFIG_WINDOW_STACK_MODE,
+                         cfg_vals);
+    xcb_map_window(conn_, win);
+
+    stacking_dirty_ = true;
+    raise_docks();
+    xcb_flush(conn_);
+}
+
 void WindowManager::manage_dock(xcb_window_t win) {
     Strut strut{};
     read_window_strut(win, strut);
@@ -3933,7 +4160,8 @@ void WindowManager::manage_dock(xcb_window_t win) {
 
 void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
     if (clients_.contains(win) || docks_.contains(win) ||
-        desktop_windows_.contains(win) || frame_to_client_.contains(win)) {
+        desktop_windows_.contains(win) || widget_windows_.contains(win) ||
+        frame_to_client_.contains(win)) {
         return;
     }
     compositor_active_ = is_compositor_active(conn_, screen_idx_);
@@ -4199,6 +4427,7 @@ void WindowManager::manage_client(xcb_window_t win, bool start_minimized) {
         raise_client(win);
     }
     raise_docks();
+    update_occluded_monitors();
 }
 
 void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
@@ -4208,6 +4437,13 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
         if (desktop_windows_.empty()) {
             apply_wallpaper(false);
         }
+        raise_docks();
+        xcb_flush(conn_);
+        return;
+    }
+
+    if (widget_windows_.erase(win) > 0) {
+        stacking_dirty_ = true;
         raise_docks();
         xcb_flush(conn_);
         return;
@@ -4335,6 +4571,8 @@ void WindowManager::unmanage_window(xcb_window_t win, bool destroyed) {
     if (was_fullscreen || stacking_dirty_) {
         raise_docks();
     }
+    update_occluded_monitors();
+    update_auto_gamemode();
     xcb_flush(conn_);
 }
 
@@ -4351,6 +4589,8 @@ void WindowManager::on_map_request(const xcb_map_request_event_t* ev) {
 
     if (is_desktop_window(ev->window)) {
         manage_desktop(ev->window);
+    } else if (is_widget_window(ev->window)) {
+        manage_widget(ev->window);
     } else if (is_dock_window(ev->window)) {
         manage_dock(ev->window);
     } else if (clients_.contains(ev->window)) {
@@ -4361,7 +4601,7 @@ void WindowManager::on_map_request(const xcb_map_request_event_t* ev) {
 }
 
 void WindowManager::on_configure_request(const xcb_configure_request_event_t* ev) {
-    if (desktop_windows_.contains(ev->window)) {
+    if (desktop_windows_.contains(ev->window) || widget_windows_.contains(ev->window)) {
         uint16_t req_mask = ev->value_mask & static_cast<uint16_t>(
             ~(XCB_CONFIG_WINDOW_SIBLING | XCB_CONFIG_WINDOW_STACK_MODE));
         uint32_t values[7];
@@ -4447,7 +4687,7 @@ void WindowManager::on_destroy_notify(const xcb_destroy_notify_event_t* ev) {
 
 void WindowManager::on_unmap_notify(const xcb_unmap_notify_event_t* ev) {
     if (ev->from_configure) return;
-    if (desktop_windows_.contains(ev->window)) {
+    if (desktop_windows_.contains(ev->window) || widget_windows_.contains(ev->window)) {
         unmanage_window(ev->window, false);
         return;
     }
@@ -4459,7 +4699,11 @@ void WindowManager::on_unmap_notify(const xcb_unmap_notify_event_t* ev) {
     auto it = clients_.find(ev->window);
     if (it == clients_.end()) return;
     const bool is_synthetic = (ev->response_type & 0x80) != 0;
-    if (!is_synthetic && ev->event != it->second.frame && ev->event != screen_->root) return;
+    // Ignore real UnmapNotify emitted on root when reparenting an already-mapped
+    // client from root into our frame during in-place WM restarts.
+    if (!is_synthetic && ev->event != it->second.frame && it->second.frame != XCB_WINDOW_NONE) {
+        return;
+    }
 
     auto ig_it = ignore_unmap_.find(ev->window);
     if (ig_it != ignore_unmap_.end() && ig_it->second > 0) {
@@ -5216,6 +5460,7 @@ void WindowManager::on_button_release(const xcb_button_release_event_t* ev) {
             }
         }
         raise_docks();
+        update_occluded_monitors();
     }
 }
 
@@ -5557,11 +5802,18 @@ void WindowManager::on_key_release(const xcb_key_release_event_t* ev) {
 }
 
 void WindowManager::on_property_notify(const xcb_property_notify_event_t* ev) {
-    if (ev->window == screen_->root && lunar_popup_open_atom_ != XCB_ATOM_NONE &&
-        ev->atom == lunar_popup_open_atom_) {
-        const bool next_open = read_root_cardinal_bool(lunar_popup_open_atom_);
-        if (next_open != panel_popup_open_) {
+    if (ev->window == screen_->root &&
+        ((lunar_popup_open_atom_ != XCB_ATOM_NONE && ev->atom == lunar_popup_open_atom_) ||
+         (lunar_popup_win_atom_ != XCB_ATOM_NONE && ev->atom == lunar_popup_win_atom_))) {
+        const uint32_t popup_mode = read_root_cardinal_u32(lunar_popup_open_atom_);
+        const bool next_open = (popup_mode != 0);
+        const bool next_fs = (popup_mode == 2);
+        const xcb_window_t next_win = read_root_window_prop(lunar_popup_win_atom_);
+        if (next_open != panel_popup_open_ || next_fs != panel_popup_fullscreen_ ||
+            next_win != panel_popup_win_) {
             panel_popup_open_ = next_open;
+            panel_popup_fullscreen_ = next_fs;
+            panel_popup_win_ = next_win;
             stacking_dirty_ = true;
             raise_docks();
             xcb_flush(conn_);
@@ -5614,6 +5866,9 @@ void WindowManager::on_client_message(const xcb_client_message_event_t* ev) {
         if (clients_.contains(ev->window)) {
             restore_window(ev->window);
             focus_window(ev->window, true);
+            xcb_flush(conn_);
+        } else if (widget_windows_.contains(ev->window)) {
+            set_user_input_focus(ev->window);
             xcb_flush(conn_);
         }
     } else if ((wm_protocols_atom_ != XCB_ATOM_NONE && ev->type == wm_protocols_atom_ &&
@@ -5957,6 +6212,7 @@ void WindowManager::on_randr_screen_change() {
     wp_fade_.active = false;
     wp_fade_.stepped = false;
     monitors_ = query_monitors(conn_, screen_);
+    last_occluded_mask_ = UINT32_MAX;
     assign_desktop_item_grid_slots();
     apply_wallpaper();
     recompute_workarea();
@@ -5980,6 +6236,7 @@ void WindowManager::on_randr_screen_change() {
             configure_client_rect(win, target);
         }
     }
+    update_occluded_monitors();
     xcb_flush(conn_);
 }
 
@@ -6204,6 +6461,7 @@ bool WindowManager::step_animations(float dt) {
 
     if (finished_resize) {
         raise_docks();
+        update_occluded_monitors();
     }
     return any_dirty;
 }
@@ -6251,6 +6509,7 @@ void WindowManager::set_maximized(xcb_window_t win, bool enable, bool animate) {
         raise_docks();
         configure_client_rect(win, target, border_width());
     }
+    update_occluded_monitors();
 }
 
 void WindowManager::begin_window_move(xcb_window_t win, int16_t root_x, int16_t root_y,
@@ -7008,6 +7267,8 @@ void WindowManager::set_fullscreen(xcb_window_t win, bool enable) {
 
     update_wm_state_property(win, cw);
     raise_docks();
+    update_occluded_monitors();
+    update_auto_gamemode();
 }
 
 void WindowManager::minimize_window(xcb_window_t win) {
@@ -7059,6 +7320,8 @@ void WindowManager::minimize_window(xcb_window_t win) {
     if (was_fullscreen || stacking_dirty_) {
         raise_docks();
     }
+    update_occluded_monitors();
+    update_auto_gamemode();
     xcb_flush(conn_);
 }
 
@@ -7134,6 +7397,7 @@ void WindowManager::restore_window(xcb_window_t win) {
                                    effective_border_width(cw), 0.14f, true);
         }
     }
+    update_occluded_monitors();
 }
 
 void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bool follow) {
@@ -7157,6 +7421,7 @@ void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bo
         focus_window(win);
         raise_client(win);
         raise_docks();
+        update_occluded_monitors();
         xcb_flush(conn_);
         return;
     }
@@ -7226,6 +7491,7 @@ void WindowManager::move_client_to_desktop(xcb_window_t win, uint32_t target, bo
     }
     stacking_dirty_ = true;
     raise_docks();
+    update_occluded_monitors();
     xcb_flush(conn_);
 }
 
@@ -7361,6 +7627,7 @@ void WindowManager::focus_window(xcb_window_t win, bool force) {
     if (stacking_dirty_ && docks_stacked_below_fs_ != XCB_WINDOW_NONE && !it->second.fullscreen) {
         raise_docks();
     }
+    update_auto_gamemode();
 }
 
 void WindowManager::switch_desktop(uint32_t target) {
@@ -7471,6 +7738,8 @@ void WindowManager::switch_desktop(uint32_t target) {
         }
     }
     raise_docks();
+    update_occluded_monitors();
+    update_auto_gamemode();
     xcb_flush(conn_);
 }
 
@@ -8116,17 +8385,16 @@ void WindowManager::send_panel_action(uint32_t action, uint32_t arg1, uint32_t a
 namespace {
 
 void build_x11_app_env(std::vector<std::string>& storage, std::vector<char*>& envp) {
-    static constexpr std::array<const char*, 8> kUnsetKeys = {
+    static constexpr std::array<const char*, 7> kUnsetKeys = {
         "WAYLAND_DISPLAY",
         "SESSION_MANAGER",
         "GNOME_DESKTOP_SESSION_ID",
         "GNOME_SHELL_SESSION_MODE",
         "GTK_MODULES",
         "GTK3_MODULES",
-        "QT_ACCESSIBILITY",
         "GIO_USE_VFS",
     };
-    static constexpr std::array<std::pair<const char*, const char*>, 11> kForceSet = {{
+    static constexpr std::array<std::pair<const char*, const char*>, 13> kForceSet = {{
         {"GDK_BACKEND", "x11"},
         {"QT_QPA_PLATFORM", "xcb"},
         {"SDL_VIDEODRIVER", "x11"},
@@ -8135,8 +8403,10 @@ void build_x11_app_env(std::vector<std::string>& storage, std::vector<char*>& en
         {"CLUTTER_BACKEND", "x11"},
         {"ELECTRON_OZONE_PLATFORM_HINT", "x11"},
         {"GTK_USE_PORTAL", "0"},
-        {"NO_AT_BRIDGE", "1"},
-        {"GTK_A11Y", "none"},
+        {"NO_AT_BRIDGE", "0"},
+        {"GTK_A11Y", "atspi"},
+        {"QT_ACCESSIBILITY", "1"},
+        {"ACCESSIBILITY_ENABLED", "1"},
         {"XDG_CURRENT_DESKTOP", "LunarDE"},
     }};
 
@@ -8191,6 +8461,52 @@ void build_x11_app_env(std::vector<std::string>& storage, std::vector<char*>& en
 }
 
 } // namespace
+
+void WindowManager::spawn_gamemode(bool enable, const std::string& game_class) {
+    std::error_code ec;
+    const std::filesystem::path self_exe(resolve_self_exe_path("/usr/bin/lunar-wm"));
+    const std::filesystem::path exe_dir = self_exe.parent_path();
+    std::string resolved = "lunar-gamemode";
+    const std::array<std::filesystem::path, 3> candidates = {
+        exe_dir / "lunar-gamemode",
+        exe_dir / ".." / "scripts" / "lunar-gamemode",
+        std::filesystem::path("/usr/bin/lunar-gamemode"),
+    };
+    for (const auto& cand : candidates) {
+        if (std::filesystem::exists(cand, ec)) {
+            resolved = cand.lexically_normal().string();
+            break;
+        }
+    }
+
+    std::string action = enable ? "on" : "off";
+    std::string auto_flag = "--auto";
+    std::string cls_flag = "--game-class";
+    std::string cls_val = game_class;
+    std::vector<std::string> env_storage;
+    std::vector<char*> env_ptrs;
+    build_x11_app_env(env_storage, env_ptrs);
+    char* const* envp = env_ptrs.data();
+
+    char* const argv_on[] = {resolved.data(), action.data(), auto_flag.data(),
+                             cls_flag.data(), cls_val.data(), nullptr};
+    char* const argv_off[] = {resolved.data(), action.data(), auto_flag.data(), nullptr};
+    char* const* argv = (enable && !cls_val.empty()) ? argv_on : argv_off;
+
+    const pid_t pid = fork();
+    if (pid == 0) {
+        std::signal(SIGPIPE, SIG_DFL);
+        setsid();
+        close_range(3u, ~0u, 0);
+        execvpe(argv[0], argv, envp);
+        std::string fb = "lunar-gamemode";
+        char* const fb_on[] = {fb.data(), action.data(), auto_flag.data(),
+                               cls_flag.data(), cls_val.data(), nullptr};
+        char* const fb_off[] = {fb.data(), action.data(), auto_flag.data(), nullptr};
+        execvpe(fb.data(), (enable && !cls_val.empty()) ? fb_on : fb_off, envp);
+        _exit(127);
+    }
+}
 
 void WindowManager::spawn_lunar_tool(const char* tool_name, const char* arg) {
     if (!tool_name || !*tool_name) return;

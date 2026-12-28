@@ -521,7 +521,6 @@ def sanitize_app_env(display: str | None = None) -> dict[str, str]:
         "GNOME_SHELL_SESSION_MODE",
         "GTK_MODULES",
         "GTK3_MODULES",
-        "QT_ACCESSIBILITY",
         "GIO_USE_VFS",
     ):
         env.pop(var, None)
@@ -531,8 +530,10 @@ def sanitize_app_env(display: str | None = None) -> dict[str, str]:
     env["CLUTTER_BACKEND"] = "x11"
     env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
     env["GTK_USE_PORTAL"] = "0"
-    env["NO_AT_BRIDGE"] = "1"
-    env["GTK_A11Y"] = "none"
+    env["NO_AT_BRIDGE"] = "0"
+    env["GTK_A11Y"] = "atspi"
+    env["QT_ACCESSIBILITY"] = "1"
+    env["ACCESSIBILITY_ENABLED"] = "1"
     env["XDG_CURRENT_DESKTOP"] = "LunarDE"
     return env
 
@@ -544,10 +545,11 @@ def inject_flatpak_x11_flags(exec_cmd: str, display: str) -> str:
         f" --env=DISPLAY={display}"
         " --env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb"
         " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
-        " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
+        " --env=NO_AT_BRIDGE=0 --env=GTK_A11Y=atspi"
+        " --env=QT_ACCESSIBILITY=1 --env=ACCESSIBILITY_ENABLED=1"
         " --env=XDG_CURRENT_DESKTOP=LunarDE"
         " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
-        " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
+        " --unset-env=GTK3_MODULES"
         " --unset-env=GIO_USE_VFS"
     )
     return exec_cmd.replace("flatpak run", f"flatpak run{extra}", 1)

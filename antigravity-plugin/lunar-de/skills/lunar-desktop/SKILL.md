@@ -1,26 +1,40 @@
 ---
 name: lunar-desktop
-description: Control the user's Linux PC and Lunar DE desktop environment via the lunar-de MCP server (launch apps, inspect and manage windows, take screenshots, set volume, switch wallpapers, change bar layout, and read system/monitor status).
+description: Control the user's Linux PC and Lunar DE desktop environment via the unified high-speed lunar-de MCP server (AT-SPI2 accessibility tree, direct widget click/type, in-process X11 window/workspace/input control, audio/media, system stats, files, shell, wallpapers, bar layouts, and Gemini Live).
 ---
 
-# Lunar DE PC Control
+# Lunar DE & Accessibility PC Control (`lunar-de` v2.0)
 
-Use the `lunar-de` MCP server tools whenever the user asks to control or inspect their Linux desktop or Lunar DE session.
+Use the unified **`lunar-de`** MCP server for all desktop, application, window, input, audio, media, system, and Lunar DE shell tasks.
 
-## Available MCP Tools (`lunar-de`)
+## Accessibility-First Fast Loop (Skip Screenshots!)
 
-- `get_system_info`: Inspect connected monitors (`xrandr`), CPU/RAM/disk usage, audio volume, and active `DISPLAY`.
-- `list_windows`: List visible X11 windows with IDs and titles.
-- `launch_app`: Launch any installed desktop application by name (e.g., `brave`, `files`, `terminal`, `discord`, `antigravity`).
-- `window_action`: Focus, close, maximize, or snap a window by title substring or X11 window ID.
-- `take_screenshot`: Capture the active X11 display to a PNG file (then inspect it with `read_file` if visual verification is needed).
-- `set_volume`: Set system volume (`0`–`100`) or toggle mute.
-- `set_wallpaper`: List wallpapers, switch to a wallpaper by keyword, or enable `CYCLE_ALL` auto-rotation.
-- `set_bar_layout`: Switch Lunar DE between `top` (Top Bar), `taskbar` (Bottom Taskbar), and `taskbar-top` (Top Taskbar).
-- `send_input`: Send key presses or mouse clicks via `xdotool` when explicitly requested by the user.
-- `gemini_live`: Inspect status or control the built-in Gemini Live voice assistant (`status`, `start`, `stop`, `toggle`, `toggle_vision`, or `send_prompt` with a `prompt`).
+1. **Perceive via text, not images**:
+   - Call `get_context` for a fast one-shot snapshot (active window, open windows, monitors, workspace, cursor, AT-SPI2 apps, audio, media).
+   - Call `ui_snapshot` (`scope="active"`, `only_interactive=true`) to inspect semantic UI controls as compact refs like `[e1] push button "Save" (1420,92) {click}` in milliseconds.
+2. **Act directly through AT-SPI2**:
+   - Call `ui_click(ref="e1")` (or semantic `query`/`role`) to fire the control's `DoAction` directly without guessing pixels or taking screenshots.
+   - Call `ui_set_text(ref="e2", text="...", enter=true)` to write directly via `EditableText`.
+   - Call `ui_action` (`focus`, `toggle`, `expand`, `scroll_to`, `get_value`, `set_value`) for specialized controls.
+   - Call `ui_wait_for` (`exists`, `gone`, `focused`, `text_contains`) instead of blind sleeps.
+   - Chain multi-step deterministic flows in a single call with `ui_batch`.
+3. **Screenshot only as a fallback**:
+   - Call `take_screenshot` **only** when AT-SPI2 exposes no useful controls (fullscreen games, raw WebGL/OpenGL canvases, custom-drawn viewports) or when the user explicitly asks to see a screenshot.
 
-## Guidelines
+## Tool Groups (22 Unified Tools)
 
-- Always confirm destructive or disruptive actions (like closing unsaved windows) if ambiguous.
-- Prefer `display=":0"` on the user's main desktop session, or pass `display=":2"` when targeting the Xephyr test session.
+| Domain | Tools |
+| :--- | :--- |
+| **Accessibility UI** | `ui_snapshot`, `ui_click`, `ui_set_text`, `ui_action`, `ui_wait_for`, `ui_batch` |
+| **Windows & Context** | `get_context`, `list_windows`, `window_action`, `switch_workspace`, `move_window_to_workspace`, `launch_app` |
+| **Input & Clipboard** | `send_input` (in-process `libXtst`, or background `lunar-win` when `target` is set), `clipboard` |
+| **Audio & Media** | `audio_control` (master/mic/devices/per-app streams), `media_control` (MPRIS) |
+| **Lunar DE Shell** | `set_wallpaper`, `set_bar_layout`, `lunar_settings`, `lunar_desktop_tools` (`gemini_live`, `connect`, `sandbox`, `capture`, `notify`) |
+| **System & Files** | `system_control` (`stats`, `shell`, `processes`, `kill_process`, `services`, `network`, `files_list`, `file_trash`, `open_path`, `audit_log`, `lock`, power) |
+| **Visual Fallback** | `take_screenshot` |
+
+## Safety
+
+- Ask the user before closing windows with unsaved work, killing critical processes, stopping system services, deleting files permanently, or passing `confirm=true` to `logout`/`suspend`/`reboot`/`shutdown`.
+- Prefer `system_control(action="file_trash", path=...)` over destructive removal.
+- Do not expose sensitive clipboard text or credentials unless relevant to the user's request.

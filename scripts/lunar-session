@@ -27,7 +27,7 @@ LUNAR_PANEL="$(resolve_bin lunar-panel)"
 LUNAR_WM="$(resolve_bin lunar-wm)"
 LUNAR_NOTIFY="$(resolve_bin lunar-notify)"
 
-unset WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY
+unset WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES
 export DESKTOP_SESSION=lunar
 export XDG_SESSION_DESKTOP=LunarDE
 export XDG_SESSION_TYPE=x11
@@ -38,8 +38,10 @@ export SDL_VIDEODRIVER=x11
 export CLUTTER_BACKEND=x11
 export ELECTRON_OZONE_PLATFORM_HINT=x11
 export GTK_USE_PORTAL=0
-export NO_AT_BRIDGE=1
-export GTK_A11Y=none
+export NO_AT_BRIDGE=0
+export GTK_A11Y=atspi
+export QT_ACCESSIBILITY=1
+export ACCESSIBILITY_ENABLED=1
 if [[ -e /dev/nvidiactl || -d /sys/module/nvidia ]]; then
     export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 fi
@@ -110,13 +112,27 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user unset-environment \
         WAYLAND_DISPLAY GIO_USE_VFS SESSION_MANAGER GNOME_DESKTOP_SESSION_ID \
-        GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES QT_ACCESSIBILITY \
+        GNOME_SHELL_SESSION_MODE GTK_MODULES GTK3_MODULES \
         2>/dev/null || true
 fi
 
 if [[ -n "${DISPLAY:-}" ]] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd --all 2>/dev/null || \
         dbus-update-activation-environment --all 2>/dev/null || true
+fi
+
+# Enable AT-SPI2 accessibility bus (without starting a screen reader) so
+# accessibility-first automation and assistive tools can read live UI trees.
+if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+fi
+if [[ -x /usr/libexec/at-spi-bus-launcher ]] && ! pgrep -u "${UID_TAG}" -x at-spi-bus-launcher >/dev/null 2>&1; then
+    /usr/libexec/at-spi-bus-launcher --launch-immediately </dev/null >/dev/null 2>&1 &
+fi
+if command -v gdbus >/dev/null 2>&1; then
+    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+        --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>' \
+        >/dev/null 2>&1 || true
 fi
 
 # ---------------------------------------------------------------------------
@@ -218,9 +234,13 @@ EOF
 ) </dev/null >/dev/null 2>&1 &
 
 (
+    CFG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/lunar-de"
     if command -v python3 >/dev/null 2>&1 && [[ -f "${SHARE_DIR}/scripts/lunar_live.py" ]]; then
-        python3 "${SHARE_DIR}/scripts/lunar_live.py" </dev/null >"/tmp/lunar-live-${UID_TAG}.log" 2>&1 &
-        echo "$!" >> "${PID_FILE}"
+        if [[ -s "${CFG_DIR}/gemini_api_key" ]] && \
+           python3 -c "import os; p=os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'lunar-de','settings.ini'); vals={k.strip().lower():v.strip().lower() for raw in (open(p,encoding='utf-8',errors='ignore').read().splitlines() if os.path.isfile(p) else []) if (s:=raw.strip()) and not s.startswith(('#',';','[')) and '=' in s for k,v in [s.split('=',1)]}; exit(0 if vals.get('live_wake_enabled') in ('1','true','yes','on') else 1)" 2>/dev/null; then
+            python3 "${SHARE_DIR}/scripts/lunar_live.py" </dev/null >"/tmp/lunar-live-${UID_TAG}.log" 2>&1 &
+            echo "$!" >> "${PID_FILE}"
+        fi
     fi
 
     TRAY_WATCHER="$(resolve_bin lunar-tray-watcher)"
@@ -229,10 +249,16 @@ EOF
         echo "$!" >> "${PID_FILE}"
     fi
 
-    CLIP_DAEMON="$(resolve_bin lunar-clip)"
+    CLIP_DAEMON="$(resolve_bin lunar-clip-daemon)"
     if [[ -x "${CLIP_DAEMON}" ]]; then
-        "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
+        "${CLIP_DAEMON}" </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
         echo "$!" >> "${PID_FILE}"
+    else
+        CLIP_DAEMON="$(resolve_bin lunar-clip)"
+        if [[ -x "${CLIP_DAEMON}" ]]; then
+            "${CLIP_DAEMON}" daemon </dev/null >"/tmp/lunar-clip-${UID_TAG}.log" 2>&1 &
+            echo "$!" >> "${PID_FILE}"
+        fi
     fi
 
     LIVE_WP_TOOL="$(resolve_bin lunar-live-wallpaper)"
@@ -240,28 +266,48 @@ EOF
         (sleep 0.5 && "${LIVE_WP_TOOL}" autostart) </dev/null >"/tmp/lunar-live-wallpaper-autostart-${UID_TAG}.log" 2>&1 &
     fi
 
-    CONNECT_TOOL="$(resolve_bin lunar-connect)"
-    if [[ -x "${CONNECT_TOOL}" ]]; then
-        if python3 -c "import os; p=os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'lunar-de','settings.ini'); vals={k.strip().lower():v.strip().lower() for raw in (open(p,encoding='utf-8',errors='ignore').read().splitlines() if os.path.isfile(p) else []) if (s:=raw.strip()) and not s.startswith(('#',';','[')) and '=' in s for k,v in [s.split('=',1)]}; exit(0 if vals.get('connect_enabled') in ('1','true','yes','on') else 1)" 2>/dev/null; then
+    CONNECT_WANT=0
+    if python3 -c "import os; p=os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),'lunar-de','settings.ini'); vals={k.strip().lower():v.strip().lower() for raw in (open(p,encoding='utf-8',errors='ignore').read().splitlines() if os.path.isfile(p) else []) if (s:=raw.strip()) and not s.startswith(('#',';','[')) and '=' in s for k,v in [s.split('=',1)]}; exit(0 if vals.get('connect_enabled') in ('1','true','yes','on') else 1)" 2>/dev/null; then
+        CONNECT_WANT=1
+    fi
+    API_SYSTEMD=0
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled --quiet lunar-api.service 2>/dev/null; then
+        API_SYSTEMD=1
+        if [[ "${LUNAR_XEPHYR:-0}" != "1" ]]; then
+            systemctl --user start lunar-api.service >/dev/null 2>&1 || true
+        fi
+    fi
+    SERVICES_TOOL="$(resolve_bin lunar-services)"
+    if [[ -x "${SERVICES_TOOL}" ]]; then
+        SVC_ARGS=()
+        if [[ "${API_SYSTEMD}" -eq 1 || "${LUNAR_XEPHYR:-0}" == "1" ]]; then
+            SVC_ARGS+=(--no-api)
+        fi
+        if [[ "${CONNECT_WANT}" -eq 0 ]]; then
+            SVC_ARGS+=(--no-connect)
+        fi
+        if [[ "${API_SYSTEMD}" -eq 0 && "${LUNAR_XEPHYR:-0}" != "1" ]] || [[ "${CONNECT_WANT}" -eq 1 ]]; then
+            "${SERVICES_TOOL}" "${SVC_ARGS[@]}" </dev/null >"/tmp/lunar-services-${UID_TAG}.log" 2>&1 &
+            echo "$!" >> "${PID_FILE}"
+        fi
+    else
+        CONNECT_TOOL="$(resolve_bin lunar-connect)"
+        if [[ "${CONNECT_WANT}" -eq 1 && -x "${CONNECT_TOOL}" ]]; then
             "${CONNECT_TOOL}" daemon </dev/null >"/tmp/lunar-connect-${UID_TAG}.log" 2>&1 &
             echo "$!" >> "${PID_FILE}"
         fi
-    fi
-
-    API_TOOL="$(resolve_bin lunar-api)"
-    if [[ -x "${API_TOOL}" && "${LUNAR_XEPHYR:-0}" != "1" ]]; then
-        if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled --quiet lunar-api.service 2>/dev/null; then
-            systemctl --user start lunar-api.service >/dev/null 2>&1 || true
-        else
+        API_TOOL="$(resolve_bin lunar-api)"
+        if [[ "${API_SYSTEMD}" -eq 0 && -x "${API_TOOL}" && "${LUNAR_XEPHYR:-0}" != "1" ]]; then
             "${API_TOOL}" autostart </dev/null >"/tmp/lunar-api-${UID_TAG}.log" 2>&1 &
             echo "$!" >> "${PID_FILE}"
         fi
     fi
 
-    GAMEMODE_TOOL="$(resolve_bin lunar-gamemode)"
-    if [[ -x "${GAMEMODE_TOOL}" ]]; then
-        "${GAMEMODE_TOOL}" daemon </dev/null >"/tmp/lunar-gamemode-${UID_TAG}.log" 2>&1 &
-        echo "$!" >> "${PID_FILE}"
+    # Auto Game Mode is now handled natively inside lunar-wm (zero daemon RAM overhead).
+
+    WIDGETS_TOOL="$(resolve_bin lunar-widgets)"
+    if [[ -x "${WIDGETS_TOOL}" ]]; then
+        (sleep 0.6 && "${WIDGETS_TOOL}" autostart) </dev/null >"/tmp/lunar-widgets-${UID_TAG}.log" 2>&1 &
     fi
 
     WHATS_NEW="$(resolve_bin lunar-whats-new)"

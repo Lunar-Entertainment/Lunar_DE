@@ -1,14 +1,8 @@
-# Lunar DE Antigravity Plugin
+# Lunar DE & Accessibility PC Control (`lunar-de` MCP v2.0)
 
-Gives Gemini models in Antigravity direct, safe MCP tools to inspect and control your Linux PC and Lunar DE session.
+Unified high-speed Antigravity plugin combining Lunar DE shell control and general PC automation in one MCP server:
 
-## Included Tools
-- `get_system_info` — Monitors, RAM, disk, volume, and active display
-- `list_windows` — List open X11 windows
-- `launch_app` — Search and launch installed desktop apps
-- `window_action` — Focus, close, maximize, or snap windows
-- `take_screenshot` — Capture the desktop screen to PNG
-- `set_volume` — Set volume percentage or toggle mute
-- `set_wallpaper` — Switch wallpapers or enable `CYCLE_ALL`
-- `set_bar_layout` — Switch between `top` (Top Bar), `taskbar` (Bottom Taskbar), and `taskbar-top` (Top Taskbar)
-- `send_input` — Send keystrokes or clicks via `xdotool`
+- **Persistent AT-SPI2 worker** (`scripts/backends/a11y_worker.py`): keeps PyGObject/Atspi warm in memory with `[e1]`, `[e2]` live refs for millisecond semantic UI inspection and direct `DoAction` / `EditableText` execution — **no screenshots needed** for standard apps.
+- **Persistent in-process `libX11` + `libXtst` backend** (`scripts/backends/x11_fast.py`): ~1–3 ms window listing, snapping, workspace switching, cursor queries, and input.
+- **Consolidated audio, media, clipboard, files, shell, telemetry, and Lunar DE tools** (`scripts/backends/media_sys.py`).
+- **Opt-in screenshot fallback** (`take_screenshot`) only for raw canvases/games or explicit image requests.

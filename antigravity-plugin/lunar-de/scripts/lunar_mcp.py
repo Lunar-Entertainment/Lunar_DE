@@ -1,160 +1,348 @@
 #!/usr/bin/env python3
-"""Lunar DE MCP Server (JSON-RPC 2.0 over stdio) for Antigravity."""
+"""Unified Accessibility-First Lunar DE MCP Server (JSON-RPC 2.0 over stdio).
+
+Combines Lunar DE native shell control and general PC automation into ONE fast server:
+- Persistent pre-warmed AT-SPI2 accessibility worker (no screenshots needed for normal UI)
+- Persistent in-process libX11 + libXtst client (~1-3 ms window/workspace/input calls)
+- Compact [e1], [e2] text element refs with direct DoAction / EditableText execution
+- Optional screenshot fallback strictly for canvas/3D/game apps without AT-SPI2
+"""
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
-import re
-import shlex
-import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from backends import a11y, common, media_sys, x11_fast  # noqa: E402
+
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "lunar-de", "version": "1.0.20"}
+SERVER_INFO = {"name": "lunar-de", "version": "2.0.0"}
 
 TOOLS: list[dict[str, Any]] = [
+    # --- 1. Accessibility-First UI (Fast, Zero Images) ---
     {
-        "name": "get_system_info",
-        "description": "Get connected RandR monitors, memory/disk usage, audio volume, and active X11 display.",
+        "name": "ui_snapshot",
+        "description": "Fast semantic UI tree via persistent AT-SPI2 worker (no screenshot!). Returns compact element refs like [e1] push button \"Save\" (x,y) [states] {actions} for ui_click / ui_set_text / ui_action.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "display": {"type": "string", "description": "Optional X11 display (e.g. :0 or :2). Defaults to active DISPLAY."}
+                "scope": {"type": "string", "enum": ["active", "app", "all"], "description": "Default 'active' (fastest — inspects only the active window)."},
+                "app": {"type": "string", "description": "Optional app name substring."},
+                "query": {"type": "string", "description": "Optional case-insensitive filter across name/text/description/role."},
+                "role": {"type": "string", "description": "Optional role filter (e.g. 'button', 'entry', 'menu item', 'link', 'tab')."},
+                "only_interactive": {"type": "boolean", "description": "Return only interactive/actionable controls (default true)."},
+                "only_visible": {"type": "boolean", "description": "Skip hidden/offscreen nodes (default true)."},
+                "max_items": {"type": "integer", "description": "Max elements returned (default 80, max 250)."},
+                "max_depth": {"type": "integer", "description": "Max tree depth (default 14)."},
+                "format": {"type": "string", "enum": ["compact", "json"], "description": "Default 'compact' (minimal tokens)."},
+                "timeout": {"type": "number", "description": "Timeout seconds (default 4.0)."},
+                "display": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ui_click",
+        "description": "Click/activate an element via AT-SPI2 DoAction (no screenshot or cursor guessing!). Pass 'ref' from ui_snapshot (fastest) or semantic 'query'/'role'. Falls back to X11 click at exact element center if DoAction isn't exposed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "string", "description": "Element ref from ui_snapshot, e.g. 'e3'."},
+                "query": {"type": "string", "description": "Element name/text/description substring."},
+                "role": {"type": "string", "description": "Optional role filter."},
+                "app": {"type": "string"},
+                "index": {"type": "integer", "description": "0-based match index when multiple match."},
+                "scope": {"type": "string", "enum": ["active", "app", "all"]},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "clicks": {"type": "integer", "minimum": 1, "maximum": 5},
+                "display": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ui_set_text",
+        "description": "Set or append text directly in an editable widget via AT-SPI2 EditableText (instant, no screenshots). Falls back to X11 focus + paste/type if EditableText isn't exposed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "ref": {"type": "string"},
+                "query": {"type": "string"},
+                "role": {"type": "string"},
+                "app": {"type": "string"},
+                "index": {"type": "integer"},
+                "scope": {"type": "string", "enum": ["active", "app", "all"]},
+                "clear": {"type": "boolean", "description": "Replace existing text (default true)."},
+                "enter": {"type": "boolean", "description": "Press Return afterwards (default false)."},
+                "display": {"type": "string"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "ui_action",
+        "description": "Perform a semantic AT-SPI2 action (focus, toggle, expand, collapse, scroll_to, get_value, set_value, activate, press, or custom action name) on an element by ref or query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "Action verb (e.g. focus, toggle, expand, scroll_to, get_value, set_value, click)."},
+                "ref": {"type": "string"},
+                "query": {"type": "string"},
+                "role": {"type": "string"},
+                "app": {"type": "string"},
+                "index": {"type": "integer"},
+                "scope": {"type": "string", "enum": ["active", "app", "all"]},
+                "value": {"type": "number", "description": "Numeric value for set_value."},
+                "display": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "ui_wait_for",
+        "description": "Wait for a UI accessibility condition (exists, gone, focused, enabled, checked, selected, or text_contains) instead of blind sleeps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "role": {"type": "string"},
+                "app": {"type": "string"},
+                "scope": {"type": "string", "enum": ["active", "app", "all"]},
+                "condition": {"type": "string", "enum": ["exists", "showing", "gone", "focused", "enabled", "checked", "selected", "text_contains"]},
+                "text_contains": {"type": "string"},
+                "timeout": {"type": "number", "description": "Max wait seconds (default 5.0)."},
+                "display": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ui_batch",
+        "description": "Execute multiple fast UI/input steps in a single MCP round-trip (ui_click, ui_set_text, ui_action, ui_wait_for, key_press, key_type, mouse_click, window_action, launch_app, sleep).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {"type": "string"},
+                            "args": {"type": "object"},
+                        },
+                        "required": ["op"],
+                    },
+                },
+                "stop_on_error": {"type": "boolean", "description": "Abort remaining steps if one fails (default true)."},
+                "display": {"type": "string"},
+            },
+            "required": ["steps"],
+        },
+    },
+    # --- 2. Fast Context, Windows & Workspaces (In-Process libX11) ---
+    {
+        "name": "get_context",
+        "description": "Fast one-shot text snapshot of the desktop: active window, open windows, monitors, workspaces, cursor, AT-SPI2 app list, audio volume/mute, and active media (no screenshot!).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_ui": {"type": "boolean", "description": "Also include a compact ui_snapshot of the active window (default false)."},
+                "display": {"type": "string"},
             },
         },
     },
     {
         "name": "list_windows",
-        "description": "List visible X11 windows (window ID and title).",
+        "description": "List open X11 windows with ID, title, WM_CLASS, PID, workspace, geometry, monitor, and active flag (~1-3 ms in-process libX11).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "display": {"type": "string", "description": "Optional X11 display (default :0 or current DISPLAY)."}
+                "include_hidden": {"type": "boolean"},
+                "display": {"type": "string"},
             },
-        },
-    },
-    {
-        "name": "launch_app",
-        "description": "Search installed .desktop applications by name and launch the matching app on X11.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "App name or keyword (e.g. brave, files, terminal, discord, settings)."},
-                "display": {"type": "string", "description": "Optional X11 display (default current DISPLAY or :0)."},
-            },
-            "required": ["name"],
         },
     },
     {
         "name": "window_action",
-        "description": "Focus, close, maximize, or snap (left/right) a window by title substring or X11 window ID.",
+        "description": "Control a window via in-process EWMH/X11 (focus, close, kill, minimize, maximize, unmaximize, fullscreen, always_on_top, snap_left, snap_right, top/bottom/corner snaps, center, fill, move, resize, move_to_workspace, move_to_monitor).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Window title substring or numeric X11 window ID."},
-                "action": {
-                    "type": "string",
-                    "enum": ["focus", "close", "maximize", "snap_left", "snap_right"],
-                    "description": "Action to perform on the window.",
-                },
-                "display": {"type": "string", "description": "Optional X11 display."},
+                "target": {"type": "string", "description": "Window ID, hex ID, 'active', or title/WM_CLASS substring."},
+                "action": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "workspace": {},
+                "monitor": {"type": "string"},
+                "follow": {"type": "boolean"},
+                "display": {"type": "string"},
             },
             "required": ["target", "action"],
         },
     },
     {
-        "name": "take_screenshot",
-        "description": "Capture the active X11 screen to a PNG file and return its path.",
+        "name": "switch_workspace",
+        "description": "Switch active Lunar DE virtual workspace (1..N, 'next', or 'prev').",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "display": {"type": "string", "description": "Optional X11 display (default current DISPLAY or :0)."},
-                "output_path": {"type": "string", "description": "Optional output PNG path (defaults to /tmp/lunar-mcp-shot-<ts>.png)."},
+                "workspace": {"description": "1-based number, 'next', or 'prev'."},
+                "display": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
+    {
+        "name": "move_window_to_workspace",
+        "description": "Move a window to a virtual workspace (1..N) or 'sticky' across all workspaces.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {},
+                "window_id": {"type": "string"},
+                "target": {"type": "string"},
+                "follow": {"type": "boolean"},
+                "display": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
+    {
+        "name": "launch_app",
+        "description": "Launch an installed desktop app by name/keyword with AT-SPI2 accessibility enabled.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "display": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+    },
+    # --- 3. Fast Input & Clipboard (In-Process libXtst + lunar-win) ---
+    {
+        "name": "send_input",
+        "description": "Fast keyboard/mouse input via in-process libXtst (keys, hold, text, click, move, drag, scroll, button down/up), or non-focus-stealing background input via lunar-win when 'target' is set.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Optional background window title/WM_CLASS/XID (uses lunar-win)."},
+                "key": {"type": "string", "description": "Key chord like 'ctrl+l', 'Return', 'alt+Tab', 'super+Left'."},
+                "repeat": {"type": "integer"},
+                "hold_seconds": {"type": "number"},
+                "text": {"type": "string"},
+                "paste": {"type": "boolean"},
+                "enter": {"type": "boolean"},
+                "click_x": {"type": "number"},
+                "click_y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right", "middle", "back", "forward"]},
+                "clicks": {"type": "integer"},
+                "modifiers": {"type": "array", "items": {"type": "string"}},
+                "move_x": {"type": "number"},
+                "move_y": {"type": "number"},
+                "relative": {"type": "boolean"},
+                "smooth": {"type": "boolean"},
+                "drag": {
+                    "type": "object",
+                    "properties": {
+                        "x1": {"type": "number"},
+                        "y1": {"type": "number"},
+                        "x2": {"type": "number"},
+                        "y2": {"type": "number"},
+                        "duration": {"type": "number"},
+                    },
+                },
+                "scroll_direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                "scroll_steps": {"type": "integer"},
+                "mouse_button_action": {"type": "string", "enum": ["down", "up"]},
+                "monitor": {"type": "string"},
+                "mode": {"type": "string", "enum": ["auto", "mpx", "sendevent", "focus"]},
+                "display": {"type": "string"},
             },
         },
     },
     {
-        "name": "set_volume",
-        "description": "Set system audio volume percentage (0-100) or toggle mute via pactl.",
+        "name": "clipboard",
+        "description": "Read, write, or clear the X11 clipboard.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "percent": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Volume percentage 0-100."},
-                "mute": {"type": "boolean", "description": "Optional: true to mute, false to unmute."},
+                "action": {"type": "string", "enum": ["get", "set", "clear"]},
+                "text": {"type": "string"},
+                "selection": {"type": "string", "enum": ["clipboard", "primary", "secondary"]},
+                "display": {"type": "string"},
             },
+            "required": ["action"],
         },
     },
+    # --- 4. Audio & Media ---
+    {
+        "name": "audio_control",
+        "description": "Control PipeWire/PulseAudio master volume, mute, microphone, devices, and per-app audio streams.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "set", "mute", "mic_mute", "set_mic_volume", "list_apps", "set_app_volume", "set_app_mute", "list_devices", "set_sink"],
+                },
+                "percent": {"type": "integer"},
+                "delta": {"type": "integer"},
+                "mute": {"type": "boolean"},
+                "target": {"type": "string", "description": "App name, stream_id, or sink name."},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "media_control",
+        "description": "Control MPRIS media players (status, list_players, play, pause, play_pause, stop, next, previous, seek).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "list_players", "play", "pause", "play_pause", "stop", "next", "previous", "seek"]},
+                "player": {"type": "string"},
+                "seek_seconds": {"type": "number"},
+            },
+            "required": ["action"],
+        },
+    },
+    # --- 5. Lunar DE Native Shell Controls ---
     {
         "name": "set_wallpaper",
-        "description": "List or switch static wallpapers ('list', keyword, path, or 'CYCLE_ALL'), or control live wallpapers ('live:list', 'live:<id|keyword|path|url>', 'live:off'/'live:stop').",
+        "description": "List or switch static wallpapers ('list', keyword, path, 'CYCLE_ALL') or live wallpapers ('live:list', 'live:<id|keyword|path|url>', 'live:off').",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Wallpaper keyword, full path, 'CYCLE_ALL', 'list', or live wallpaper command ('live:list', 'live:<id|keyword|path|url>', 'live:off', 'live:stop')."}
+                "query": {"type": "string"},
+                "display": {"type": "string"},
             },
             "required": ["query"],
         },
     },
     {
         "name": "set_bar_layout",
-        "description": "Switch Lunar DE bar layout between 'top' (compact Top Bar), 'taskbar' (centered bottom taskbar), 'taskbar-top' (centered top taskbar), 'floating-dock' (rounded bottom dock), 'classic-bottom' (left Apps + wide tasks), and 'compact-bottom' (minimal bottom bar).",
+        "description": "Switch Lunar DE panel layout live.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "layout": {
-                    "type": "string",
-                    "enum": ["top", "taskbar", "taskbar-top", "floating-dock", "classic-bottom", "compact-bottom"],
-                }
+                "layout": {"type": "string", "enum": ["top", "taskbar", "taskbar-top", "floating-dock", "classic-bottom", "compact-bottom"]},
+                "display": {"type": "string"},
             },
             "required": ["layout"],
         },
     },
     {
-        "name": "send_input",
-        "description": "Send keystrokes, held keys, text, or a mouse click globally via xdotool, or directly to a specific background window via lunar-win without stealing focus.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target": {"type": "string", "description": "Optional target window title, WM_CLASS (e.g. 'sober', 'discord', 'brave'), or XID to message in the background without stealing focus."},
-                "key": {"type": "string", "description": "Optional key chord (e.g. 'Super_L+g', 'w', 'space', 'Ctrl+a')."},
-                "hold_seconds": {"type": "number", "description": "Optional seconds to hold 'key' down when 'target' is specified."},
-                "text": {"type": "string", "description": "Optional text to type."},
-                "enter": {"type": "boolean", "description": "Optional: press Return after typing 'text' (when 'target' is set)."},
-                "click_x": {"type": "integer", "description": "Optional X coordinate to click (window-relative when 'target' is set, root-relative otherwise)."},
-                "click_y": {"type": "integer", "description": "Optional Y coordinate to click (window-relative when 'target' is set, root-relative otherwise)."},
-                "mode": {"type": "string", "enum": ["auto", "mpx", "sendevent", "focus"], "description": "Optional lunar-win backend when 'target' is set (default: auto)."},
-                "display": {"type": "string", "description": "Optional X11 display."},
-            },
-        },
-    },
-    {
-        "name": "gemini_live",
-        "description": "Inspect or control the Lunar DE Gemini Live voice assistant (status, start, stop, toggle, toggle_vision, or send_prompt).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "start", "stop", "toggle", "toggle_vision", "send_prompt"],
-                    "description": "Action to perform on Gemini Live.",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Text prompt to send when action='send_prompt'.",
-                },
-            },
-            "required": ["action"],
-        },
-    },
-    {
         "name": "lunar_settings",
-        "description": "Get or set Lunar DE settings in ~/.config/lunar-de/settings.ini and reload panel/WM live.",
+        "description": "Get or set keys in ~/.config/lunar-de/settings.ini and live-reload lunar-wm / lunar-panel.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -167,964 +355,362 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "manage_background_apps",
-        "description": "List running user background applications/processes or terminate one cleanly.",
+        "name": "lunar_desktop_tools",
+        "description": "Control Lunar DE subsystems: gemini_live (status/start/stop/toggle/toggle_vision/send_prompt), connect (status/pair-info/start/stop/rotate-pin), sandbox (scenarios/start/run/status/reset/stop), capture (screen/area/record/record-area/stop), or notify.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "close"]},
-                "pid": {"type": "integer"},
-                "name": {"type": "string"},
-                "force": {"type": "boolean"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "capture_screen",
-        "description": "Take a screenshot or start/stop video screen recording using lunar-capture.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "mode": {"type": "string", "enum": ["screen", "area", "record", "record-area", "stop"]},
-                "display": {"type": "string"},
-            },
-            "required": ["mode"],
-        },
-    },
-    {
-        "name": "lunar_connect",
-        "description": "Inspect, pair-info, start, or stop the Lunar DE Connect Android companion service.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["status", "pair-info", "start", "stop", "rotate-pin"]},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "open_sandbox",
-        "description": "Control the isolated Lunar DE Xephyr Testing Sandbox VM or list showcase scenarios.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["scenarios", "start", "run", "status", "reset", "stop"]},
+                "tool": {"type": "string", "enum": ["gemini_live", "connect", "sandbox", "capture", "notify"]},
+                "action": {"type": "string"},
+                "prompt": {"type": "string"},
                 "scenario": {"type": "string"},
                 "monitors": {"type": "integer"},
                 "latest_only": {"type": "boolean"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "urgency": {"type": "string", "enum": ["low", "normal", "critical"]},
+                "display": {"type": "string"},
+            },
+            "required": ["tool", "action"],
+        },
+    },
+    # --- 6. System, Files, Shell & Power ---
+    {
+        "name": "system_control",
+        "description": "System telemetry & utilities: stats, shell, processes, kill_process, services, network, files_list, file_trash, open_path, audit_log, lock, logout/suspend/reboot/shutdown (confirm=true required for power/logout).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["stats", "shell", "processes", "kill_process", "services", "network", "files_list", "file_trash", "open_path", "audit_log", "lock", "logout", "suspend", "reboot", "shutdown"],
+                },
+                "command": {"type": "string"},
+                "cwd": {"type": "string"},
+                "timeout": {"type": "number"},
+                "background": {"type": "boolean"},
+                "query": {"type": "string"},
+                "pid": {"type": "integer"},
+                "name": {"type": "string"},
+                "force": {"type": "boolean"},
+                "service_action": {"type": "string", "enum": ["list", "status", "start", "stop", "restart"]},
+                "unit": {"type": "string"},
+                "user": {"type": "boolean"},
+                "path": {"type": "string"},
+                "limit": {"type": "integer"},
+                "confirm": {"type": "boolean"},
+                "display": {"type": "string"},
             },
             "required": ["action"],
         },
     },
+    # --- 7. Fallback Screenshot (Strictly Opt-In) ---
     {
-        "name": "switch_workspace",
-        "description": "Switch the active Lunar DE virtual workspace (1-based number 1..4, or 'next'/'prev').",
+        "name": "take_screenshot",
+        "description": "Fallback screenshot capture (maim/ffmpeg). Prefer ui_snapshot / ui_click (AT-SPI2) first — use take_screenshot only for raw canvas/3D/game apps or when the user explicitly requests an image.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "workspace": {
-                    "description": "Target 1-based workspace number (1..4), or 'next' / 'prev'.",
-                },
+                "monitor": {"type": "string"},
+                "window": {"type": "string"},
+                "grid": {"type": "boolean"},
+                "grid_step": {"type": "integer"},
+                "show_cursor": {"type": "boolean"},
+                "format": {"type": "string", "enum": ["png", "jpeg"]},
+                "quality": {"type": "integer"},
+                "max_width": {"type": "integer"},
+                "include_image": {"type": "boolean"},
+                "output_path": {"type": "string"},
                 "display": {"type": "string"},
             },
-            "required": ["workspace"],
-        },
-    },
-    {
-        "name": "move_window_to_workspace",
-        "description": "Move a window (by window_id, title/class target, or active window) to a virtual workspace (1..4) or 'sticky' across all workspaces.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "workspace": {
-                    "description": "Target 1-based workspace number (1..4) or 'sticky' (0xFFFFFFFF).",
-                },
-                "window_id": {"type": "string", "description": "Optional hex/int X11 window ID."},
-                "target": {"type": "string", "description": "Optional case-insensitive substring matching window title or WM_CLASS."},
-                "follow": {"type": "boolean", "description": "If true, also switch to the target workspace after moving."},
-                "display": {"type": "string"},
-            },
-            "required": ["workspace"],
         },
     },
 ]
 
 
-_DISPLAY_RE = re.compile(r":[0-9]+(\.[0-9]+)?")
-
-
-def resolve_display(arg: str | None) -> str:
-    if arg and arg.strip():
-        cand = arg.strip()
-        if _DISPLAY_RE.fullmatch(cand):
-            return cand
-    env_disp = (os.environ.get("DISPLAY") or "").strip()
-    if env_disp and _DISPLAY_RE.fullmatch(env_disp):
-        return env_disp
-    return ":0"
-
-
-def run_cmd(cmd: list[str], display: str | None = None, timeout: int = 8) -> tuple[int, str, str]:
-    env = os.environ.copy()
-    if display:
-        env["DISPLAY"] = display
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except Exception as exc:
-        return 1, "", str(exc)
-
-
-def cfg_dir() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    d = base / "lunar-de"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-class _XClientMessageData(ctypes.Union):
-    _fields_ = [("b", ctypes.c_char * 20), ("s", ctypes.c_short * 10), ("l", ctypes.c_long * 5)]
-
-
-class _XClientMessageEvent(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_int),
-        ("serial", ctypes.c_ulong),
-        ("send_event", ctypes.c_int),
-        ("display", ctypes.c_void_p),
-        ("window", ctypes.c_ulong),
-        ("message_type", ctypes.c_ulong),
-        ("format", ctypes.c_int),
-        ("data", _XClientMessageData),
-    ]
-
-
-class _XEvent(ctypes.Union):
-    _fields_ = [("xclient", _XClientMessageEvent), ("pad", ctypes.c_long * 24)]
-
-
-_X11_ERR_CB: Any = None
-
-
-def _send_x11_client_message(
-    display: str,
-    target_win: int,
-    atom_name: str,
-    d0: int = 0,
-    d1: int = 0,
-    d2: int = 0,
-    propagate_to_root: bool = False,
-) -> bool:
-    global _X11_ERR_CB
-    try:
-        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
-        if _X11_ERR_CB is None:
-            err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-            _X11_ERR_CB = err_cb_type(lambda _d, _e: 0)
-            x11.XSetErrorHandler.argtypes = [err_cb_type]
-            x11.XSetErrorHandler.restype = ctypes.c_void_p
-            x11.XSetErrorHandler(_X11_ERR_CB)
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-        x11.XInternAtom.restype = ctypes.c_ulong
-        x11.XSendEvent.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_ulong,
-            ctypes.c_int,
-            ctypes.c_long,
-            ctypes.c_void_p,
-        ]
-        x11.XSendEvent.restype = ctypes.c_int
-        x11.XFlush.argtypes = [ctypes.c_void_p]
-        x11.XFlush.restype = ctypes.c_int
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.restype = ctypes.c_int
-        dpy = x11.XOpenDisplay(display.encode("utf-8"))
-        if not dpy:
-            return False
-        try:
-            root = x11.XDefaultRootWindow(dpy)
-            win = root if target_win == 0 else target_win
-            atom = x11.XInternAtom(dpy, atom_name.encode("utf-8"), 0)
-            xev = _XEvent()
-            xev.xclient.type = 33
-            xev.xclient.display = dpy
-            xev.xclient.window = win
-            xev.xclient.message_type = atom
-            xev.xclient.format = 32
-            xev.xclient.data.l[0] = d0
-            xev.xclient.data.l[1] = d1
-            xev.xclient.data.l[2] = d2
-            mask = ((1 << 20) | (1 << 19)) if propagate_to_root else 0
-            dest = root if propagate_to_root else win
-            x11.XSendEvent(dpy, dest, 0, mask, ctypes.byref(xev))
-            x11.XFlush(dpy)
-            return True
-        finally:
-            x11.XCloseDisplay(dpy)
-    except Exception:
-        return False
-
-
-def _get_panel_window(display: str) -> int:
-    rc, out, _ = run_cmd(["xprop", "-display", display, "-root", "_LUNAR_PANEL_WINDOW"], display=display)
-    if rc != 0 or "#" not in out:
-        return 0
-    m = re.search(r"0x[0-9a-fA-F]+", out.split("#", 1)[1])
-    return int(m.group(0), 16) if m else 0
+def _run_batch(steps: list[dict[str, Any]], stop_on_error: bool, display: str | None) -> dict[str, Any]:
+    t0 = time.monotonic()
+    results: list[dict[str, Any]] = []
+    ok_all = True
+    for idx, step in enumerate(steps):
+        op = str(step.get("op", "")).strip()
+        sargs = dict(step.get("args") or {})
+        if display and "display" not in sargs:
+            sargs["display"] = display
+        if op == "sleep":
+            secs = max(0.01, min(10.0, float(sargs.get("seconds", 0.2))))
+            time.sleep(secs)
+            res: dict[str, Any] = {"ok": True, "slept": secs}
+        elif op in {"key_press", "key_type", "mouse_click"}:
+            if op == "key_press":
+                res = x11_fast.key_press(str(sargs.get("key", "")), int(sargs.get("repeat", 1)), display=sargs.get("display"))
+            elif op == "key_type":
+                res = x11_fast.key_type(str(sargs.get("text", "")), paste=bool(sargs.get("paste", False)), enter=bool(sargs.get("enter", False)), display=sargs.get("display"))
+            else:
+                res = x11_fast.mouse_click(x=sargs.get("x"), y=sargs.get("y"), button=str(sargs.get("button", "left")), clicks=int(sargs.get("clicks", 1)), display=sargs.get("display"))
+        else:
+            res = handle_tool(op, sargs)
+        results.append({"step": idx, "op": op, "result": res})
+        if not res.get("ok", False):
+            ok_all = False
+            if stop_on_error:
+                break
+    return {
+        "ok": ok_all,
+        "completed": len(results),
+        "total": len(steps),
+        "duration_ms": round((time.monotonic() - t0) * 1000, 1),
+        "results": results,
+    }
 
 
 def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-    disp = resolve_display(args.get("display"))
+    disp = common.resolve_display(args.get("display"))
 
-    if name == "get_system_info":
-        _, mons, _ = run_cmd(["xrandr", "--listmonitors"], display=disp)
-        _, mem, _ = run_cmd(["free", "-h"])
-        _, vol, _ = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
-        _, mute, _ = run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
-        disk = shutil.disk_usage("/")
-        lw_tool = next(
-            (
-                p for p in (
-                    "/home/lunar/Lunar_DE/scripts/lunar-live-wallpaper",
-                    "/usr/bin/lunar-live-wallpaper",
-                    shutil.which("lunar-live-wallpaper") or "",
-                )
-                if p and Path(p).exists()
-            ),
-            "",
+    if name == "ui_snapshot":
+        return a11y.ui_snapshot(
+            scope=str(args.get("scope", "active")),
+            app=args.get("app"),
+            query=args.get("query"),
+            role=args.get("role"),
+            only_interactive=bool(args.get("only_interactive", True)),
+            only_visible=bool(args.get("only_visible", True)),
+            max_items=int(args.get("max_items", 80)),
+            max_depth=int(args.get("max_depth", 14)),
+            fmt=str(args.get("format", "compact")),
+            timeout=float(args.get("timeout", 4.0)),
+            display=disp,
         )
-        lw_status: Any = None
-        if lw_tool:
-            rc_lw, out_lw, _ = run_cmd([lw_tool, "status", "--json"], display=disp)
-            if rc_lw == 0 and out_lw:
-                try:
-                    lw_status = json.loads(out_lw)
-                except Exception:
-                    lw_status = out_lw
-        return {
+
+    if name == "ui_click":
+        return a11y.ui_action(
+            ref=args.get("ref"),
+            query=args.get("query"),
+            role=args.get("role"),
+            app=args.get("app"),
+            index=int(args.get("index", 0)),
+            scope=str(args.get("scope", "active")),
+            action="click",
+            button=str(args.get("button", "left")),
+            clicks=int(args.get("clicks", 1)),
+            display=disp,
+        )
+
+    if name == "ui_set_text":
+        return a11y.ui_set_text(
+            str(args.get("text", "")),
+            ref=args.get("ref"),
+            query=args.get("query"),
+            role=args.get("role"),
+            app=args.get("app"),
+            index=int(args.get("index", 0)),
+            scope=str(args.get("scope", "active")),
+            clear=bool(args.get("clear", True)),
+            enter=bool(args.get("enter", False)),
+            display=disp,
+        )
+
+    if name == "ui_action":
+        return a11y.ui_action(
+            ref=args.get("ref"),
+            query=args.get("query"),
+            role=args.get("role"),
+            app=args.get("app"),
+            index=int(args.get("index", 0)),
+            scope=str(args.get("scope", "active")),
+            action=str(args.get("action", "click")),
+            value=args.get("value"),
+            display=disp,
+        )
+
+    if name == "ui_wait_for":
+        return a11y.ui_wait_for(
+            query=args.get("query"),
+            role=args.get("role"),
+            app=args.get("app"),
+            scope=str(args.get("scope", "active")),
+            condition=str(args.get("condition", "exists")),
+            text_contains=args.get("text_contains"),
+            timeout=float(args.get("timeout", 5.0)),
+            display=disp,
+        )
+
+    if name == "ui_batch":
+        return _run_batch(list(args.get("steps") or []), bool(args.get("stop_on_error", True)), disp)
+
+    if name == "get_context":
+        t0 = time.monotonic()
+        wins = x11_fast.list_windows(disp)
+        act = x11_fast.get_active_window(disp)
+        ctx: dict[str, Any] = {
+            "ok": True,
             "display": disp,
-            "monitors": mons,
-            "memory": mem,
-            "disk_free_gb": round(disk.free / (1024**3), 1),
-            "disk_total_gb": round(disk.total / (1024**3), 1),
-            "audio_volume": vol,
-            "audio_mute": mute,
-            "live_wallpaper": lw_status,
+            "workspace": x11_fast.get_workspaces(disp),
+            "active_window": act,
+            "windows": wins.get("windows", []),
+            "monitors": common.list_monitors(disp),
+            "cursor": x11_fast.get_cursor(disp),
+            "a11y": a11y.status(disp),
+            "audio": media_sys.audio_control("status"),
+            "media": media_sys.media_control("status"),
         }
+        if args.get("include_ui"):
+            ctx["ui"] = a11y.ui_snapshot(scope="active", display=disp)
+        ctx["duration_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        return ctx
 
     if name == "list_windows":
-        rc, out, err = run_cmd(["xdotool", "search", "--onlyvisible", "--name", "."], display=disp)
-        if rc != 0 and not out:
-            return {"display": disp, "windows": [], "note": err or "No visible windows found"}
-        wins = []
-        for wid in out.splitlines():
-            wid = wid.strip()
-            if not wid:
-                continue
-            _, title, _ = run_cmd(["xdotool", "getwindowname", wid], display=disp)
-            if title and title not in ("lunar-panel", "lunar-popup", "lunar-wm"):
-                wins.append({"id": wid, "title": title})
-        return {"display": disp, "windows": wins}
-
-    if name == "launch_app":
-        query = str(args.get("name", "")).strip().lower()
-        if not query:
-            return {"ok": False, "error": "Empty app name"}
-        app_dirs = [
-            Path.home() / ".local/share/applications",
-            Path("/usr/share/applications"),
-            Path.home() / ".local/share/flatpak/exports/share/applications",
-            Path("/var/lib/flatpak/exports/share/applications"),
-            Path("/var/lib/snapd/desktop/applications"),
-        ]
-        for d in app_dirs:
-            if not d.exists():
-                continue
-            for p in sorted(d.glob("*.desktop")):
-                try:
-                    txt = p.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                app_name = ""
-                exec_cmd = ""
-                no_display = False
-                hidden = False
-                in_main = False
-                for raw in txt.splitlines():
-                    line = raw.strip()
-                    if line.startswith("[") and line.endswith("]"):
-                        if line == "[Desktop Entry]":
-                            in_main = True
-                        elif in_main:
-                            break
-                        continue
-                    if not in_main or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    k, v = k.strip(), v.strip()
-                    if k == "Name" and not app_name:
-                        app_name = v
-                    elif k == "Exec" and not exec_cmd:
-                        exec_cmd = v
-                    elif k == "NoDisplay":
-                        no_display = v.lower() == "true"
-                    elif k == "Hidden":
-                        hidden = v.lower() == "true"
-                if no_display or hidden or not app_name or not exec_cmd:
-                    continue
-                if query in app_name.lower() or query in p.stem.lower():
-                    for tok in ("--file-forwarding", "@@u", "@@"):
-                        exec_cmd = exec_cmd.replace(tok, "")
-                    exec_cmd = re.sub(r"(?<!%)%[fFuUdDnNickvm]", "", exec_cmd).strip()
-                    if not _DISPLAY_RE.fullmatch(disp):
-                        return {"ok": False, "error": f"Invalid display: {disp}"}
-                    if "flatpak run" in exec_cmd:
-                        extra = (
-                            f" --env=DISPLAY={shlex.quote(disp)}"
-                            " --env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb"
-                            " --env=ELECTRON_OZONE_PLATFORM_HINT=x11"
-                            " --env=NO_AT_BRIDGE=1 --env=GTK_A11Y=none"
-                            " --env=XDG_CURRENT_DESKTOP=Lunar"
-                            " --unset-env=WAYLAND_DISPLAY --unset-env=GTK_MODULES"
-                            " --unset-env=GTK3_MODULES --unset-env=QT_ACCESSIBILITY"
-                            " --unset-env=GIO_USE_VFS"
-                        )
-                        exec_cmd = exec_cmd.replace("flatpak run", f"flatpak run{extra}", 1)
-                    env = os.environ.copy()
-                    env["DISPLAY"] = disp
-                    for var in (
-                        "WAYLAND_DISPLAY",
-                        "GTK_MODULES",
-                        "GTK3_MODULES",
-                        "QT_ACCESSIBILITY",
-                        "GIO_USE_VFS",
-                    ):
-                        env.pop(var, None)
-                    env["GDK_BACKEND"] = "x11"
-                    env["QT_QPA_PLATFORM"] = "xcb"
-                    env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
-                    env["GTK_USE_PORTAL"] = "0"
-                    env["NO_AT_BRIDGE"] = "1"
-                    env["GTK_A11Y"] = "none"
-                    env["XDG_CURRENT_DESKTOP"] = "Lunar"
-                    subprocess.Popen(
-                        ["/bin/sh", "-c", exec_cmd],
-                        env=env,
-                        cwd=str(Path.home()),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                    return {"ok": True, "launched": app_name, "display": disp}
-        return {"ok": False, "error": f"No application matching '{query}' found."}
+        return x11_fast.list_windows(disp, include_hidden=bool(args.get("include_hidden", False)))
 
     if name == "window_action":
-        target = str(args.get("target", "")).strip()
-        action = str(args.get("action", "")).strip()
-        if target.isdigit():
-            wid = target
-        elif re.fullmatch(r"0[xX][0-9a-fA-F]+", target):
-            wid = str(int(target, 16))
-        else:
-            wid = ""
-        if not wid:
-            _, out, _ = run_cmd(["xdotool", "search", "--onlyvisible", "--name", "--", target], display=disp)
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            if not lines:
-                return {"ok": False, "error": f"No window matching '{target}'"}
-            wid = lines[0]
-        if action == "focus":
-            rc, _, err = run_cmd(["xdotool", "windowactivate", wid], display=disp)
-        elif action == "close":
-            rc, _, err = run_cmd(["xdotool", "windowclose", wid], display=disp)
-        elif action == "maximize":
-            rc, _, err = run_cmd(["xdotool", "windowactivate", "--sync", wid, "key", "Super_L+Up"], display=disp)
-        elif action == "snap_left":
-            rc, _, err = run_cmd(["xdotool", "windowactivate", "--sync", wid, "key", "Super_L+Left"], display=disp)
-        elif action == "snap_right":
-            rc, _, err = run_cmd(["xdotool", "windowactivate", "--sync", wid, "key", "Super_L+Right"], display=disp)
-        else:
-            return {"ok": False, "error": f"Unknown window_action: {action}"}
-        res: dict[str, Any] = {"ok": rc == 0, "window_id": wid, "action": action, "display": disp}
-        if rc != 0 and err:
-            res["error"] = err
-        return res
-
-    if name == "take_screenshot":
-        out_path = str(args.get("output_path") or f"/tmp/lunar-mcp-shot-{int(time.time())}.png")
-        _, dim_out, _ = run_cmd(["xdpyinfo", "-display", disp])
-        m = re.search(r"dimensions:\s+(\d+x\d+)", dim_out)
-        dim = m.group(1) if m else "1920x1080"
-        grab_input = disp if "." in disp.split(":")[-1] else f"{disp}.0"
-        rc, _, err = run_cmd(
-            ["ffmpeg", "-y", "-video_size", dim, "-f", "x11grab", "-i", grab_input, "-vframes", "1", out_path],
+        return x11_fast.window_action(
+            args.get("target"),
+            str(args.get("action", "focus")),
+            x=args.get("x"),
+            y=args.get("y"),
+            width=args.get("width"),
+            height=args.get("height"),
+            workspace=args.get("workspace"),
+            monitor=args.get("monitor"),
+            follow=bool(args.get("follow", False)),
             display=disp,
-            timeout=10,
         )
-        if rc == 0 and Path(out_path).exists():
-            return {"ok": True, "path": out_path, "dimensions": dim, "display": disp}
-        return {"ok": False, "error": err or "ffmpeg screenshot failed"}
 
-    if name == "set_volume":
-        ok = True
-        errors: list[str] = []
-        if "percent" in args and args["percent"] is not None:
-            pct = max(0, min(100, int(args["percent"])))
-            rc, _, err = run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"])
-            if rc != 0:
-                ok = False
-                errors.append(err or "pactl set-sink-volume failed")
-        if "mute" in args and args["mute"] is not None:
-            rc, _, err = run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if args["mute"] else "0"])
-            if rc != 0:
-                ok = False
-                errors.append(err or "pactl set-sink-mute failed")
-        rc_v, vol, err_v = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
-        if rc_v != 0:
-            ok = False
-            errors.append(err_v or "pactl get-sink-volume failed")
-        res = {"ok": ok, "volume": vol}
-        if errors:
-            res["error"] = "; ".join(errors)
-        return res
+    if name == "switch_workspace":
+        return x11_fast.switch_workspace(args.get("workspace"), display=disp)
 
-    if name == "set_wallpaper":
-        query = str(args.get("query", "")).strip()
-        lw_bin = next(
-            (
-                p
-                for p in (
-                    "/home/lunar/Lunar_DE/scripts/lunar-live-wallpaper",
-                    "/usr/bin/lunar-live-wallpaper",
-                    shutil.which("lunar-live-wallpaper") or "",
-                )
-                if p and Path(p).exists()
-            ),
-            "lunar-live-wallpaper",
+    if name == "move_window_to_workspace":
+        return x11_fast.move_window_to_workspace(
+            args.get("workspace"),
+            window_id=args.get("window_id"),
+            target=args.get("target"),
+            follow=bool(args.get("follow", False)),
+            display=disp,
         )
-        q_lower = query.lower()
-        if q_lower in ("live:off", "live:stop"):
-            rc, out, err = run_cmd([lw_bin, "stop"], display=disp, timeout=8)
-            return {"ok": rc == 0, "live_wallpaper": False, "message": out or err or "Stopped"}
-        if q_lower == "live:list":
-            rc, out, err = run_cmd([lw_bin, "list", "--json"], display=disp, timeout=8)
-            if rc == 0 and out:
-                try:
-                    items = json.loads(out)
-                    return {"ok": True, "count": len(items), "live_wallpapers": items}
-                except Exception:
-                    pass
-            return {"ok": rc == 0, "raw": out, "error": err}
-        if q_lower.startswith("live:"):
-            target = query[5:].strip()
-            if not target:
-                return {"ok": False, "error": "Missing live wallpaper target after 'live:'"}
-            rc, out, err = run_cmd([lw_bin, "set", target], display=disp, timeout=15)
-            return {"ok": rc == 0, "live_wallpaper": target, "message": out or err}
-        wp_dirs = [
-            Path("/usr/share/lunar-de/assets/wallpapers"),
-            Path("/usr/local/share/lunar-de/assets/wallpapers"),
-            Path("/home/lunar/Lunar_DE/assets/wallpapers"),
-            Path("/usr/share/backgrounds"),
-            Path.home() / "Pictures",
-        ]
-        all_wps: list[Path] = []
-        seen: set[str] = set()
-        for d in wp_dirs:
-            if not d.exists():
-                continue
-            for p in sorted(d.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png") and p.name not in seen:
-                    seen.add(p.name)
-                    all_wps.append(p.resolve())
-        if q_lower == "list":
-            return {"ok": True, "count": len(all_wps), "wallpapers": [p.name for p in all_wps[:50]]}
-        if query.upper() == "CYCLE_ALL":
-            run_cmd([lw_bin, "stop"], display=disp, timeout=6)
-            (cfg_dir() / "wallpaper").write_text("CYCLE_ALL\n", encoding="utf-8")
-            _send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 2, propagate_to_root=True)
-            panel_win = _get_panel_window(disp)
-            if panel_win:
-                _send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 6)
-            return {"ok": True, "wallpaper": "CYCLE_ALL"}
-        matched = Path(query).resolve() if Path(query).is_file() else None
-        if not matched:
-            q_low = q_lower.replace("_", " ")
-            for p in all_wps:
-                if q_low in p.stem.lower().replace("_", " "):
-                    matched = p
-                    break
-        if matched:
-            run_cmd([lw_bin, "stop"], display=disp, timeout=6)
-            (cfg_dir() / "wallpaper").write_text(str(matched) + "\n", encoding="utf-8")
-            _send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 2, propagate_to_root=True)
-            panel_win = _get_panel_window(disp)
-            if panel_win:
-                _send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 6)
-            return {"ok": True, "wallpaper": str(matched)}
-        return {"ok": False, "error": f"No wallpaper matching '{query}'"}
 
-    if name == "set_bar_layout":
-        layout = str(args.get("layout", "top")).strip().lower()
-        valid_layouts = ("top", "taskbar", "taskbar-top", "floating-dock", "classic-bottom", "compact-bottom")
-        if layout not in valid_layouts:
-            return {"ok": False, "error": f"layout must be one of: {', '.join(valid_layouts)}"}
-        cdir = cfg_dir()
-        cdir.mkdir(parents=True, exist_ok=True)
-        ini_path = cdir / "settings.ini"
-        ini_lines: list[str] = []
-        replaced = False
-        if ini_path.exists():
-            for line in ini_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if re.match(r"^\s*panel_layout\s*=", line, re.IGNORECASE):
-                    ini_lines.append(f"panel_layout={layout}")
-                    replaced = True
-                else:
-                    ini_lines.append(line)
-        if not replaced:
-            ini_lines.append(f"panel_layout={layout}")
-        tmp = ini_path.with_name(f"{ini_path.name}.tmp.{os.getpid()}")
-        tmp.write_text("\n".join(ini_lines) + "\n", encoding="utf-8")
-        os.replace(tmp, ini_path)
-        (cdir / "panel_layout").write_text(layout + "\n", encoding="utf-8")
-        _send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 6, 0, 0, propagate_to_root=True)
-        panel_win = _get_panel_window(disp)
-        if panel_win:
-            _send_x11_client_message(disp, panel_win, "_LUNAR_PANEL_ACTION", 12)
-        return {"ok": True, "layout": layout, "note": "Applied panel layout live."}
+    if name == "launch_app":
+        return media_sys.launch_app(str(args.get("name", "")), display=disp)
 
     if name == "send_input":
         target = str(args.get("target") or "").strip()
         if target:
-            tool = next(
-                (
-                    p for p in (
-                        "/home/lunar/Lunar_DE/scripts/lunar-win",
-                        "/usr/bin/lunar-win",
-                        shutil.which("lunar-win") or "",
-                    )
-                    if p and Path(p).exists()
-                ),
-                "lunar-win",
-            )
-            base = [tool, "--display", disp]
-            mode = str(args.get("mode") or "").strip()
-            if mode:
-                base += ["--mode", mode]
-            if args.get("click_x") is not None and args.get("click_y") is not None:
-                rc, _, err = run_cmd(
-                    base + ["click", target, str(int(args["click_x"])), str(int(args["click_y"]))],
-                    display=disp,
-                )
-                if rc != 0:
-                    return {"ok": False, "error": err or "lunar-win click failed"}
-            if args.get("key"):
-                key_spec = str(args["key"])
-                hold_s = args.get("hold_seconds")
-                if hold_s is not None and float(hold_s) > 0:
-                    rc, _, err = run_cmd(
-                        base + ["hold", target, key_spec, str(float(hold_s))],
-                        display=disp,
-                        timeout=max(8, int(float(hold_s)) + 5),
-                    )
-                else:
-                    rc, _, err = run_cmd(base + ["key", target, key_spec], display=disp)
-                if rc != 0:
-                    return {"ok": False, "error": err or "lunar-win key failed"}
-            if args.get("text"):
-                txt = str(args["text"])
-                tcmd = base + ["type", target, txt]
-                if args.get("enter"):
-                    tcmd.append("--enter")
-                rc, _, err = run_cmd(tcmd, display=disp, timeout=max(10, int(len(txt) * 0.05) + 8))
-                if rc != 0:
-                    return {"ok": False, "error": err or "lunar-win type failed"}
-            return {"ok": True, "display": disp, "target": target}
-
-        ok = True
-        errors: list[str] = []
-        if args.get("click_x") is not None and args.get("click_y") is not None:
-            rc, _, err = run_cmd(
-                ["xdotool", "mousemove", str(int(args["click_x"])), str(int(args["click_y"])), "click", "1"],
+            return x11_fast.send_background_input(
+                target,
+                key=args.get("key"),
+                hold_seconds=args.get("hold_seconds"),
+                text=args.get("text"),
+                enter=bool(args.get("enter", False)),
+                click_x=int(args["click_x"]) if args.get("click_x") is not None else None,
+                click_y=int(args["click_y"]) if args.get("click_y") is not None else None,
+                mode=str(args.get("mode") or "auto"),
                 display=disp,
             )
-            if rc != 0:
-                ok = False
-                errors.append(err or "xdotool click failed")
+        results: dict[str, Any] = {"ok": True, "display": disp}
+        if args.get("mouse_button_action"):
+            r = x11_fast.mouse_button(str(args["mouse_button_action"]), str(args.get("button", "left")), display=disp)
+            results["mouse_button"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        if args.get("drag"):
+            d = args["drag"]
+            r = x11_fast.mouse_drag(d["x1"], d["y1"], d["x2"], d["y2"], button=str(args.get("button", "left")), duration=float(d.get("duration", 0.25)), monitor=args.get("monitor"), display=disp)
+            results["drag"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        if args.get("move_x") is not None and args.get("move_y") is not None:
+            r = x11_fast.mouse_move(args["move_x"], args["move_y"], relative=bool(args.get("relative", False)), smooth=bool(args.get("smooth", False)), monitor=args.get("monitor"), display=disp)
+            results["move"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        if args.get("click_x") is not None and args.get("click_y") is not None:
+            r = x11_fast.mouse_click(x=args["click_x"], y=args["click_y"], button=str(args.get("button", "left")), clicks=int(args.get("clicks", 1)), modifiers=args.get("modifiers"), monitor=args.get("monitor"), display=disp)
+            results["click"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        if args.get("scroll_direction"):
+            r = x11_fast.mouse_scroll(str(args["scroll_direction"]), int(args.get("scroll_steps", 3)), monitor=args.get("monitor"), display=disp)
+            results["scroll"] = r
+            if not r.get("ok"):
+                results["ok"] = False
         if args.get("key"):
-            rc, _, err = run_cmd(["xdotool", "key", "--", str(args["key"])], display=disp)
-            if rc != 0:
-                ok = False
-                errors.append(err or "xdotool key failed")
-        if args.get("text"):
-            rc, _, err = run_cmd(["xdotool", "type", "--delay", "20", "--", str(args["text"])], display=disp)
-            if rc != 0:
-                ok = False
-                errors.append(err or "xdotool type failed")
-        res = {"ok": ok, "display": disp}
-        if errors:
-            res["error"] = "; ".join(errors)
-        return res
+            if args.get("hold_seconds") is not None and float(args["hold_seconds"]) > 0:
+                r = x11_fast.key_hold(str(args["key"]), float(args["hold_seconds"]), display=disp)
+            else:
+                r = x11_fast.key_press(str(args["key"]), int(args.get("repeat", 1)), display=disp)
+            results["key"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        if args.get("text") or args.get("enter"):
+            r = x11_fast.key_type(str(args.get("text") or ""), paste=bool(args.get("paste", False)), enter=bool(args.get("enter", False)), display=disp)
+            results["type"] = r
+            if not r.get("ok"):
+                results["ok"] = False
+        return results
 
-    if name == "gemini_live":
-        action = str(args.get("action", "status")).strip()
-        env_rt = os.environ.get("LUNAR_LIVE_TMP_DIR", "").strip()
-        xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        if env_rt:
-            live_dir = Path(env_rt)
-        elif xdg_rt and Path(xdg_rt).is_dir() and (
-            (Path(xdg_rt) / "lunar-live-state.json").exists() or not Path("/tmp/lunar-live-state.json").exists()
-        ):
-            live_dir = Path(xdg_rt)
-        else:
-            live_dir = Path("/tmp")
-        state_path = live_dir / "lunar-live-state.json"
-        cmd_path = live_dir / "lunar-live-cmd"
+    if name == "clipboard":
+        return media_sys.clipboard_op(str(args.get("action", "get")), str(args.get("text", "")), str(args.get("selection", "clipboard")), display=disp)
 
-        def _read_state() -> dict[str, Any]:
-            if state_path.exists():
-                try:
-                    return json.loads(state_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
-            return {"status": "not_running"}
+    if name == "audio_control":
+        return media_sys.audio_control(
+            str(args.get("action", "status")),
+            percent=args.get("percent"),
+            mute=args.get("mute"),
+            target=args.get("target"),
+            delta=args.get("delta"),
+        )
 
-        if action == "status":
-            return {"ok": True, "state": _read_state()}
+    if name == "media_control":
+        return media_sys.media_control(
+            str(args.get("action", "status")),
+            player=args.get("player"),
+            seek_seconds=args.get("seek_seconds"),
+        )
 
-        cmd_map = {
-            "start": "start_live",
-            "stop": "stop_live",
-            "toggle": "toggle_live",
-            "toggle_vision": "toggle_vision",
-        }
-        if action in cmd_map:
-            with cmd_path.open("a", encoding="utf-8") as fh:
-                fh.write(cmd_map[action] + "\n")
-            return {"ok": True, "sent": cmd_map[action], "state": _read_state()}
+    if name == "set_wallpaper":
+        return media_sys.set_wallpaper(str(args.get("query", "")), display=disp)
 
-        if action == "send_prompt":
-            prompt_text = str(args.get("prompt", "")).strip()
-            if not prompt_text:
-                return {"ok": False, "error": "Missing 'prompt' for action='send_prompt'"}
-            single_line = " ".join(prompt_text.splitlines()).strip()
-            with cmd_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"prompt:{single_line}\n")
-            return {"ok": True, "sent": "prompt", "prompt": single_line, "state": _read_state()}
-
-        return {"ok": False, "error": f"Unknown gemini_live action: {action}"}
-
-    def _find_lunar_bin(bname: str) -> str:
-        for cand in (
-            f"/home/lunar/Lunar_DE/scripts/{bname}",
-            f"/usr/local/bin/{bname}",
-            f"/usr/bin/{bname}",
-            shutil.which(bname) or "",
-        ):
-            if cand and Path(cand).exists():
-                return cand
-        return bname
+    if name == "set_bar_layout":
+        return media_sys.set_bar_layout(str(args.get("layout", "top")), display=disp)
 
     if name == "lunar_settings":
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        ini = (Path(xdg) if xdg else Path.home() / ".config") / "lunar-de" / "settings.ini"
+        return media_sys.lunar_settings(str(args.get("action", "get")), key=str(args.get("key", "")), value=str(args.get("value", "")), display=disp)
 
-        def _read_flat_ini(path: Path) -> tuple[list[str], dict[str, str]]:
-            raw_lines: list[str] = []
-            vals: dict[str, str] = {}
-            if path.is_file():
-                raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                for ln in raw_lines:
-                    s = ln.strip()
-                    if not s or s.startswith(("#", ";", "[")) or "=" not in s:
-                        continue
-                    rk, rv = s.split("=", 1)
-                    vals[rk.strip().lower()] = rv.strip()
-            return raw_lines, vals
+    if name == "lunar_desktop_tools":
+        return media_sys.lunar_desktop_tools(str(args.get("tool", "")), str(args.get("action", "")), args, display=disp)
 
-        raw_lines, vals = _read_flat_ini(ini)
-        act = str(args.get("action", "get")).strip()
-        k = str(args.get("key", "")).strip()
-        k_low = k.lower()
-        if act == "get":
-            if k:
-                return {"ok": True, "key": k, "value": vals.get(k_low, "")}
-            return {"ok": True, "settings": vals}
-        if act == "set":
-            if not k:
-                return {"ok": False, "error": "Missing key"}
-            v = str(args.get("value", "")).strip()
-            ini.parent.mkdir(parents=True, exist_ok=True)
-            out_lines: list[str] = []
-            replaced = False
-            for ln in raw_lines:
-                s = ln.strip()
-                if s and not s.startswith(("#", ";", "[")) and "=" in s:
-                    if s.split("=", 1)[0].strip().lower() == k_low:
-                        out_lines.append(f"{k_low}={v}")
-                        replaced = True
-                        continue
-                out_lines.append(ln)
-            if not replaced:
-                out_lines.append(f"{k_low}={v}")
-            tmp = ini.with_name(f"{ini.name}.tmp.{os.getpid()}")
-            tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-            os.replace(tmp, ini)
-            if k_low == "panel_layout":
-                (ini.parent / "panel_layout").write_text(v + "\n", encoding="utf-8")
-            _send_x11_client_message(disp, 0, "_LUNAR_WM_ACTION", 6, 0, 0, propagate_to_root=True)
-            pwin = _get_panel_window(disp)
-            if pwin:
-                _send_x11_client_message(disp, pwin, "_LUNAR_PANEL_ACTION", 12, 0, 0)
-            return {"ok": True, "key": k_low, "value": v}
-        return {"ok": False, "error": f"Unknown lunar_settings action: {act}"}
+    if name == "system_control":
+        return media_sys.system_control(str(args.get("action", "stats")), args, display=disp)
 
-    if name == "manage_background_apps":
-        import signal
-        act = str(args.get("action", "list")).strip()
-        if act == "list":
-            rc, out, err = run_cmd(["ps", "-u", str(os.getuid()), "-o", "pid=,%mem=,comm="])
-            procs = []
-            for ln in out.splitlines():
-                parts = ln.strip().split(None, 2)
-                if len(parts) >= 3:
-                    try:
-                        pid_val = int(parts[0])
-                    except ValueError:
-                        continue
-                    procs.append({"pid": pid_val, "name": parts[2], "mem": parts[1]})
-            return {"ok": rc == 0, "processes": procs[:45], "error": err}
-        sig = signal.SIGKILL if args.get("force") else signal.SIGTERM
-        protected = {
-            "lunar-wm",
-            "lunar-panel",
-            "lunar-session",
-            "xorg",
-            "picom",
-            "systemd",
-            "dbus-daemon",
-            "lunar-notify",
-        }
-        killed = []
-        if args.get("pid") is not None:
-            try:
-                p = int(args["pid"])
-            except (ValueError, TypeError):
-                return {"ok": False, "error": f"Invalid pid: {args.get('pid')}"}
-            if p <= 1:
-                return {"ok": False, "error": f"Refusing to terminate invalid/system PID {p}"}
-            if p == os.getpid():
-                return {"ok": False, "error": "Refusing to terminate MCP server process"}
-            try:
-                comm = Path(f"/proc/{p}/comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
-            except OSError:
-                comm = ""
-            if comm in protected:
-                return {"ok": False, "error": f"Refusing to terminate protected daemon '{comm}' (PID {p})"}
-            try:
-                os.kill(p, sig)
-                killed.append(p)
-            except OSError as exc:
-                return {"ok": False, "error": str(exc)}
-        elif args.get("name"):
-            needle = str(args["name"]).strip().lower()
-            if not needle:
-                return {"ok": False, "error": "Missing process name"}
-            rc, out, _ = run_cmd(["ps", "-u", str(os.getuid()), "-o", "pid=,comm="])
-            for ln in out.splitlines():
-                parts = ln.split(None, 1)
-                if len(parts) < 2:
-                    continue
-                try:
-                    p = int(parts[0])
-                except ValueError:
-                    continue
-                comm = parts[1].strip().lower()
-                if p <= 1 or p == os.getpid() or comm in protected:
-                    continue
-                if comm == needle or (len(needle) >= 3 and needle in comm):
-                    try:
-                        os.kill(p, sig)
-                        killed.append(p)
-                    except OSError:
-                        pass
-        return {"ok": True, "killed": killed}
-
-    if name == "capture_screen":
-        mode = str(args.get("mode", "screen")).strip()
-        tool = _find_lunar_bin("lunar-capture")
-        if mode in ("area", "record-area", "record"):
-            env = os.environ.copy()
-            if disp:
-                env["DISPLAY"] = disp
-            try:
-                proc = subprocess.Popen(
-                    [tool, mode],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return {"ok": True, "mode": mode, "pid": proc.pid, "launched": True}
-            except Exception as exc:
-                return {"ok": False, "mode": mode, "error": str(exc)}
-        rc, out, err = run_cmd([tool, mode], display=disp, timeout=10)
-        return {"ok": rc == 0, "mode": mode, "stdout": out, "error": err}
-
-    if name == "lunar_connect":
-        act = str(args.get("action", "status")).strip()
-        tool = _find_lunar_bin("lunar-connect")
-        cmd = [tool, act]
-        if act in ("status", "pair-info"):
-            cmd.append("--json")
-        rc, out, err = run_cmd(cmd, timeout=6)
-        try:
-            return {"ok": rc == 0, **json.loads(out)}
-        except Exception:
-            return {"ok": rc == 0, "stdout": out, "error": err}
-
-    if name == "open_sandbox":
-        act = str(args.get("action", "status")).strip()
-        tool = _find_lunar_bin("lunar-sandbox")
-        cmd = [tool, act]
-        if act == "scenarios":
-            cmd.append("--json")
-            if args.get("latest_only"):
-                cmd.append("--latest-only")
-        elif act == "status":
-            cmd.append("--json")
-        elif act == "start":
-            if args.get("monitors"):
-                cmd += ["--monitors", str(int(args["monitors"]))]
-            if args.get("scenario"):
-                cmd += ["--scenario", str(args["scenario"])]
-        elif act in ("run", "reset"):
-            if args.get("monitors"):
-                cmd += ["--monitors", str(int(args["monitors"]))]
-            if act == "run" and args.get("scenario"):
-                cmd.append(str(args["scenario"]))
-        rc, out, err = run_cmd(cmd, timeout=12)
-        try:
-            return {"ok": rc == 0, **json.loads(out)}
-        except Exception:
-            return {"ok": rc == 0, "stdout": out, "error": err}
-
-    if name == "switch_workspace":
-        def _read_root_cardinal(atom: str, default: int) -> int:
-            rc_p, out_p, _ = run_cmd(["xprop", "-display", disp, "-root", atom], display=disp)
-            if rc_p == 0 and "=" in out_p:
-                m = re.search(r"(\d+)", out_p.split("=", 1)[1])
-                if m:
-                    return int(m.group(1))
-            return default
-
-        num_desks = max(1, min(16, _read_root_cardinal("_NET_NUMBER_OF_DESKTOPS", 4)))
-        cur_desk = _read_root_cardinal("_NET_CURRENT_DESKTOP", 0)
-        raw_ws = args.get("workspace")
-        target_idx: int | None = None
-        if isinstance(raw_ws, int):
-            target_idx = raw_ws - 1
-        elif isinstance(raw_ws, str):
-            low = raw_ws.strip().lower()
-            if low == "next":
-                target_idx = (cur_desk + 1) % num_desks
-            elif low == "prev":
-                target_idx = (cur_desk + num_desks - 1) % num_desks
-            elif low.isdigit():
-                target_idx = int(low) - 1
-        if target_idx is None or target_idx < 0 or target_idx >= num_desks:
-            return {"ok": False, "error": f"Invalid workspace '{raw_ws}' (valid 1..{num_desks}, 'next', 'prev')"}
-        ok = _send_x11_client_message(disp, 0, "_NET_CURRENT_DESKTOP", target_idx, 0, 0, propagate_to_root=True)
-        return {
-            "ok": ok,
-            "previous_workspace": cur_desk + 1,
-            "workspace": target_idx + 1,
-            "num_workspaces": num_desks,
-        }
-
-    if name == "move_window_to_workspace":
-        def _read_root_cardinal(atom: str, default: int) -> int:
-            rc_p, out_p, _ = run_cmd(["xprop", "-display", disp, "-root", atom], display=disp)
-            if rc_p == 0 and "=" in out_p:
-                m = re.search(r"(\d+)", out_p.split("=", 1)[1])
-                if m:
-                    return int(m.group(1))
-            return default
-
-        num_desks = max(1, min(16, _read_root_cardinal("_NET_NUMBER_OF_DESKTOPS", 4)))
-        raw_ws = args.get("workspace")
-        sticky = False
-        target_desk: int | None = None
-        if isinstance(raw_ws, int):
-            if raw_ws == 0xFFFFFFFF:
-                sticky = True
-                target_desk = 0xFFFFFFFF
-            elif 1 <= raw_ws <= num_desks:
-                target_desk = raw_ws - 1
-        elif isinstance(raw_ws, str):
-            low = raw_ws.strip().lower()
-            if low in ("sticky", "all", "pin", "0xffffffff"):
-                sticky = True
-                target_desk = 0xFFFFFFFF
-            elif low.isdigit() and 1 <= int(low) <= num_desks:
-                target_desk = int(low) - 1
-        if target_desk is None:
-            return {"ok": False, "error": f"Invalid workspace '{raw_ws}' (valid 1..{num_desks} or 'sticky')"}
-
-        wid = 0
-        raw_wid = args.get("window_id")
-        if raw_wid is not None and str(raw_wid).strip():
-            try:
-                wid = int(str(raw_wid).strip(), 0)
-            except ValueError:
-                return {"ok": False, "error": f"Invalid window_id: {raw_wid}"}
-        elif args.get("target"):
-            needle = str(args["target"]).strip().lower()
-            rc_l, out_l, _ = run_cmd(["xprop", "-display", disp, "-root", "_NET_CLIENT_LIST"], display=disp)
-            if rc_l == 0 and "#" in out_l:
-                for hx in re.findall(r"0x[0-9a-fA-F]+", out_l.split("#", 1)[1]):
-                    rc_w, out_w, _ = run_cmd(["xprop", "-display", disp, "-id", hx, "_NET_WM_NAME", "WM_NAME", "WM_CLASS"], display=disp)
-                    if rc_w == 0 and needle in out_w.lower():
-                        wid = int(hx, 16)
-                        break
-        else:
-            rc_a, out_a, _ = run_cmd(["xprop", "-display", disp, "-root", "_NET_ACTIVE_WINDOW"], display=disp)
-            if rc_a == 0 and "#" in out_a:
-                m = re.search(r"0x[0-9a-fA-F]+", out_a.split("#", 1)[1])
-                if m:
-                    wid = int(m.group(0), 16)
-
-        if wid <= 0:
-            return {"ok": False, "error": "Could not resolve target window (provide window_id or target, or focus a window)"}
-
-        ok = _send_x11_client_message(disp, wid, "_NET_WM_DESKTOP", target_desk, 2, 0, propagate_to_root=True)
-        if ok and bool(args.get("follow", False)) and not sticky:
-            _send_x11_client_message(disp, 0, "_NET_CURRENT_DESKTOP", target_desk, 0, 0, propagate_to_root=True)
-        return {
-            "ok": ok,
-            "window_id": hex(wid),
-            "workspace": "sticky" if sticky else (target_desk + 1),
-            "sticky": sticky,
-            "followed": bool(args.get("follow", False)) and not sticky,
-        }
+    if name == "take_screenshot":
+        return media_sys.take_screenshot(
+            monitor=args.get("monitor"),
+            window=args.get("window"),
+            grid=bool(args.get("grid", False)),
+            grid_step=int(args.get("grid_step", 100)),
+            show_cursor=bool(args.get("show_cursor", False)),
+            fmt=str(args.get("format", "png")),
+            quality=int(args.get("quality", 85)),
+            max_width=int(args.get("max_width", 1400)),
+            include_image=bool(args.get("include_image", True)),
+            output_path=args.get("output_path"),
+            display=disp,
+        )
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
 def send_response(msg: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
 def main() -> int:
+    # Ensure accessibility env inside server process
+    os.environ["NO_AT_BRIDGE"] = "0"
+    os.environ["GTK_A11Y"] = "atspi"
+    os.environ["QT_ACCESSIBILITY"] = "1"
+    os.environ["ACCESSIBILITY_ENABLED"] = "1"
+
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -1135,28 +721,15 @@ def main() -> int:
             continue
 
         if not isinstance(req, dict):
-            send_response(
-                {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
-                }
-            )
+            send_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             continue
 
         req_id = req.get("id")
         method = req.get("method", "")
-        raw_params = req.get("params")
-        if raw_params is not None and not isinstance(raw_params, dict):
-            send_response(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
-                }
-            )
+        params = req.get("params") or {}
+        if not isinstance(params, dict):
+            send_response({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}})
             continue
-        params = raw_params or {}
 
         if method == "initialize":
             send_response(
@@ -1175,40 +748,34 @@ def main() -> int:
         elif method == "tools/list":
             send_response({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
         elif method == "tools/call":
-            tname = params.get("name", "")
-            raw_targs = params.get("arguments")
-            if raw_targs is not None and not isinstance(raw_targs, dict):
-                send_response(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32602, "message": "Invalid tool arguments: expected JSON object"},
-                    }
-                )
+            tname = str(params.get("name", ""))
+            targs = params.get("arguments") or {}
+            if not isinstance(targs, dict):
+                send_response({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid tool arguments"}})
                 continue
-            targs = raw_targs or {}
+            t0 = time.monotonic()
             try:
                 res = handle_tool(tname, targs)
             except Exception as exc:
                 res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            dur_ms = (time.monotonic() - t0) * 1000
+            inline_img = res.pop("_inline_image", None)
+            common.log_audit(tname, targs, bool(res.get("ok", True)), dur_ms, res.get("error"))
+            content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, separators=(",", ":"))}]
+            if inline_img and inline_img.get("data"):
+                content.append({"type": "image", "data": inline_img["data"], "mimeType": inline_img.get("mimeType", "image/png")})
             send_response(
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                        "content": content,
                         "isError": not res.get("ok", True),
                     },
                 }
             )
         elif req_id is not None:
-            send_response(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            )
+            send_response({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
     return 0
 
 

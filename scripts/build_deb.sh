@@ -18,7 +18,7 @@ for arg in "$@"; do
             ;;
     esac
 done
-VERSION="${VERSION:-${LUNAR_VERSION:-1.2.5}}"
+VERSION="${VERSION:-${LUNAR_VERSION:-1.2.10}}"
 WP_VERSION="${LUNAR_WP_VERSION:-1.0.12}"
 ARCH="amd64"
 PKG_NAME="lunar-de"
@@ -53,6 +53,8 @@ mkdir -p \
 install -m 0755 "${BUILD_DIR}/lunar-wm" "${STAGE_DIR}/usr/bin/lunar-wm"
 install -m 0755 "${BUILD_DIR}/lunar-panel" "${STAGE_DIR}/usr/bin/lunar-panel"
 install -m 0755 "${BUILD_DIR}/lunar-notify" "${STAGE_DIR}/usr/bin/lunar-notify"
+install -m 0755 "${BUILD_DIR}/lunar-gl-wallpaper" "${STAGE_DIR}/usr/bin/lunar-gl-wallpaper"
+install -m 0755 "${BUILD_DIR}/lunar-clip-daemon" "${STAGE_DIR}/usr/bin/lunar-clip-daemon"
 if [[ -x "${BUILD_DIR}/luna" ]]; then
     install -m 0755 "${BUILD_DIR}/luna" "${STAGE_DIR}/usr/bin/luna"
 fi
@@ -82,6 +84,8 @@ install -m 0755 "${ROOT_DIR}/scripts/lunar-theme-sync" "${STAGE_DIR}/usr/bin/lun
 install -m 0755 "${ROOT_DIR}/scripts/lunar-pip" "${STAGE_DIR}/usr/bin/lunar-pip"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-profiles" "${STAGE_DIR}/usr/bin/lunar-profiles"
 install -m 0755 "${ROOT_DIR}/scripts/lunar-gamemode" "${STAGE_DIR}/usr/bin/lunar-gamemode"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-services" "${STAGE_DIR}/usr/bin/lunar-services"
+install -m 0755 "${ROOT_DIR}/scripts/lunar-widgets" "${STAGE_DIR}/usr/bin/lunar-widgets"
 
 install -m 0644 "${ROOT_DIR}/config/lunar-displays.desktop" "${STAGE_DIR}/usr/share/applications/lunar-displays.desktop"
 install -m 0644 "${ROOT_DIR}/config/lunar-settings.desktop" "${STAGE_DIR}/usr/share/applications/lunar-settings.desktop"
@@ -121,6 +125,9 @@ fi
 if [[ -d "${ROOT_DIR}/antigravity-plugin/lunar-de" ]]; then
     cp -a "${ROOT_DIR}/antigravity-plugin/lunar-de" "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin/"
     chmod 0755 "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin/lunar-de/scripts/lunar_mcp.py"
+    if [[ -f "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin/lunar-de/scripts/backends/a11y_worker.py" ]]; then
+        chmod 0755 "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin/lunar-de/scripts/backends/a11y_worker.py"
+    fi
     cat > "${STAGE_DIR}/usr/share/lunar-de/antigravity-plugin/lunar-de/mcp_config.json" <<'EOF'
 {
   "mcpServers": {
@@ -181,8 +188,8 @@ Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Lunar Entertainment <lunar@users.noreply.github.com>
 Homepage: https://lunar-entertainment.github.io/Lunar_DE/
-Depends: libc6, libstdc++6, libdbus-1-3, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= ${WP_VERSION}), lunar-de-wallpapers-2 (>= ${WP_VERSION}), lunar-de-wallpapers-3 (>= ${WP_VERSION})
-Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcursor1, libxfixes3, libxi6, python3-nautilus, squashfs-tools
+Depends: libc6, libstdc++6, libdbus-1-3, libgl1, libx11-6, libxfixes3, libxrandr2, libxcb1, libxcb-util1, libxcb-ewmh2, libxcb-icccm4, libxcb-keysyms1, libxcb-randr0, libxkbcommon0, libjpeg-turbo8 | libjpeg8, libpng16-16t64 | libpng16-16, libfontconfig1, libfreetype6, picom, python3, python3-gi, python3-gi-cairo, python3-websockets, gir1.2-gtk-3.0, x11-xserver-utils, xdotool, pulseaudio-utils, lunar-de-wallpapers-1 (>= ${WP_VERSION}), lunar-de-wallpapers-2 (>= ${WP_VERSION}), lunar-de-wallpapers-3 (>= ${WP_VERSION})
+Recommends: ffmpeg, wmctrl, xclip, xinput, playerctl, libnotify-bin, mpv, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, gir1.2-vte-2.91, xserver-xephyr, libxcursor1, libxfixes3, libxi6, python3-nautilus, squashfs-tools, at-spi2-core, gir1.2-atspi-2.0
 Description: Minimal modular C++20 X11 Desktop Environment
  Lunar DE is built from scratch in C++20 directly on libxcb and libdbus-1,
  featuring multi-monitor RandR support, Aero Snap, 6 panel & dock layouts

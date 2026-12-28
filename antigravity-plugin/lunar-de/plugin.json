@@ -1,12 +1,12 @@
 {
   "name": "lunar-de",
-  "displayName": "Lunar DE PC Control",
-  "version": "1.0.0",
-  "description": "Control your Linux PC and Lunar DE from Antigravity: launch apps, manage windows, capture screenshots, adjust audio, switch wallpapers, and configure monitors or bar layouts.",
+  "displayName": "Lunar DE & Accessibility PC Control",
+  "version": "2.0.0",
+  "description": "Unified high-speed PC & Lunar DE control over MCP using a persistent AT-SPI2 accessibility worker and in-process libX11/libXtst — no screenshots needed for standard UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Take a screenshot of my desktop and tell me what's open",
-    "Switch my wallpaper to Cyber Synthwave and set volume to 50%",
-    "Launch Brave and snap it to the left half of my screen"
+    "Inspect the active window's UI elements with ui_snapshot",
+    "Get a fast desktop context snapshot (windows, workspaces, audio, media)",
+    "Switch my wallpaper to Cyber Synthwave and set volume to 50%"
   ]
 }
