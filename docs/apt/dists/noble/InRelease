@@ -4,39 +4,39 @@ Hash: SHA512
 Architectures: amd64
 Codename: noble
 Components: main
-Date: Mon, 28 Dec 2026 12:37:30 +0000
+Date: Mon, 28 Dec 2026 14:18:00 +0000
 Label: Lunar DE
 Origin: Lunar DE
 Suite: noble
 MD5Sum:
- 616542ca68d41aa079971717b049837c              138 Release
+ 17fef7e95d464b6ae59dd8c26dfd3a32              138 Release
  3db0dde9d5a3b61d1078f3ef4c275d84           132881 main/binary-amd64/Packages
- c7e6cd742a48dc07d9f67a36369826e2            11066 main/binary-amd64/Packages.gz
+ 50ad0bccd841708773dda50827395e4b            11066 main/binary-amd64/Packages.gz
 SHA1:
- 0b1a72893608665c339c4e9845b670e8987502d5              138 Release
+ 7c8bb9b4e939b5bd204aa330ca3c93d0ee0c3379              138 Release
  20fac3d96eaee6542be8634f1f44dda9a46f8952           132881 main/binary-amd64/Packages
- e9b5820083fd19175a95a466280c6b04ad7647b5            11066 main/binary-amd64/Packages.gz
+ 9597d4ea4b18002da6d6d409bba249ff303b5d34            11066 main/binary-amd64/Packages.gz
 SHA256:
- 2a033b7b33aaf7a3daa52d6bf3d4e3f0505f2690b53f4798f38e022d92c38137              138 Release
+ 994e5c3409681269abac1567881af41d72cde6a505a7f4dbf92a368fa701b290              138 Release
  5eca41ce42ea324ba6db492a4f34d9e4a22462c60ba22c26c13a4e348c08beb5           132881 main/binary-amd64/Packages
- a49e49f0a991b5cca3ae3d0f014e9017904f8aeb93a5723f10f1a8294e569c75            11066 main/binary-amd64/Packages.gz
+ 7e36f71ec434f124cdf7a59b9dd1871d8783326a3ee051e10c4e77253a361aaf            11066 main/binary-amd64/Packages.gz
 SHA512:
- 7723d077016f1c61491983bcdae22e9ca7b7d5c361cd00c2093e5b07893b7dd1622499e403164e29480fef8534153e923681164a448bf826a36b7d86cad648dd              138 Release
+ e1fb947ac17e3c991a787bd13164acb06a0905d38605151661e0ec7c7ad9dde92d54bb929736cc74f55c4f64811f5e7f03981dd9e20091ac80261cb73fc29105              138 Release
  81566be278cc14c26a745867307a2301981b19d8abf05b835f5b9497a6542a38cf443edb3157548d0860cfc6e3e921d27b70c82f11eac24cce269a4529be603d           132881 main/binary-amd64/Packages
- a5dd8d010b03cdc5427e14c4b19d91c383c166cf7ecdba2a1df57feaaa659d0b6b7d0bb89728e6b440afa3d2d9a48637f07f8559e7077e3ad4920dd603303825            11066 main/binary-amd64/Packages.gz
+ b99554162dee9130967f0032f06caee1b485d875445cbdf91906ea9e5d1f9b283b06dfbb6b0ca33c8d99e8ceb0000d626248cd549624026f998b7dbac219bd45            11066 main/binary-amd64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEl5uRxJ6IN2TZh4kTQI5scw+bP48FAmsyWAsACgkQQI5scw+b
-P4/+WRAAtRIc43r5wr1LTi1wsz6EvWhpJN2uoyO4Lg+sKiEkJunyzc3jej/2E6Hr
-TNMM+qmgVRpKDnXkbVNKcFz198RFgVRvt/x9UZzEHPPu72TWi8/mBlrvB34ZAIv3
-gSxsmDyyuYk9FsuEO3Vn0zsBD/QehNcLxIyfIKkg8JDGNwlN1hCgunJRh6Xu7J6j
-WfJVQ//DHHUNQBzX+8WNmlP7WhSmjn0nTbi48LXXmvPy8Ga3cGgoqZlcUEfi2eXG
-eS7I3aztkYwAR2g8HP0UE3PalZ7I/FOGyXWMjxByV47LxPlaNriYEn9m2+0v6Z9c
-Kd3LqmOs8V7ZDKjB99kovjbxvsOJo7szLcAO8Ju7gnavVweFQGsqq061zAToCb4w
-cMPAcbB4M3HrlV4mtv4iQgZ7gowGgHfuVX0vdRDmcDl0o/mVry5+rqQzgEWcZ/08
-IRhIrr2RbLyNNkUb61jXaAdRC0JH768AA5ZVBVfjIYrN7q0MhAsIsQIIpGa2hBeA
-zwz/lSgo+g3EIp41AcMM4xfLyui7zam7Yii5FbUk0UsWzb7P9sIiNwAQVBup15oL
-IsDKyo2Dzm8StjNbCDN4BSZSsL0vU5zlTFFitq41YyDIiKYzlHYDzQkBY1vQne8P
-rMDfcuKVOtaN3oGFgwgP91Ne54bpDExKETFwqMPcmO42FJyPgOk=
-=2na2
+iQIzBAEBCgAdFiEEl5uRxJ6IN2TZh4kTQI5scw+bP48FAmsyb5kACgkQQI5scw+b
+P4+ffg//boTBWC92i5rg2gTJbFZz4ieM2cyWhBqUibNUXFc2iPLzhIyI9u95xuTp
+Gjxmxgg0DlKcMsNXbw1uGCB4Z07yWuyXw8usZyyp4vp8af0cyrLFibwYMUXnF488
+7ARoZWxY6/ZSTNjJ3dhGNvmLx00wmwemxZydHi99NzERoiDG/XySDLnkyvgr1aUy
+RXW+3TJh8eGXzAwvw+UzjqKueHRxWvnZZE/pR73FQl4Bwz/bCIdS4qZC7+F2JNjA
+NR1/vMR6ONZoFO4/eNwo9U53jC0FR1xyn9s3ZBekBILTKajNMikgoaJtdedkrNWZ
+lko4tymAJlpeEZT7NDj+8EojWsSjlPt5J0z1PZO9tClOeh7FAC4PGw89pombKAIY
+cD+Ja3a6DNpIFX2jC1RGb+fY+blgEK7CHbisdrNAphUFsmgMaVqVIBuaG/Kqv2kP
+X836i4NPjZvn2PcTq+X67yuLcIt8v+70pXBgp/YSr/V4V1cIovV2q1Qkz2yyvY1b
+5dH3VETRn0IiyscbeZh1UNEIcW2FuCJpd81lR8686yen6cTtoL4th+abGK62TazW
+bePPHXDd8yZrSrxPVpgOd6z5B1sg0zpeR2+eSfl2BO0XEscIff2H4s8bXdWv86I+
+/x4V79cZhhIRPBguokpIcIl4hDqqoiQAi5t7WalCrZ7RKNsHeEM=
+=uqWt
 -----END PGP SIGNATURE-----
